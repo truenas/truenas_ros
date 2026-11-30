@@ -672,9 +672,9 @@ impl FsCore {
                     }
                 }
                 let mut values = done.into_bufs().into_iter();
-                for place in 0..Chain::SETS {
+                for (place, value) in out.values.iter_mut().enumerate() {
                     if has(ChainStep::Set(place)) {
-                        out.values[place] = values.next();
+                        *value = values.next();
                     }
                 }
             }
