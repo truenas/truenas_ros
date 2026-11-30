@@ -1,7 +1,7 @@
 use super::*;
 use std::path::PathBuf;
 use std::sync::OnceLock;
-use truenas_ros::sync_fs::{Mode, OFlag, OpenHow, StatxMask, ZfsSetattr};
+use truenas_ros::sync_fs::{Mode, OFlag, OpenHow, StatxMask, ZFS_SETATTR, ZfsSetattr};
 use truenas_ros::uring_fs::{Anchor, Chain, ChainStep, Personality, Reopen, ReopenAccess};
 
 /// A ZFS dataset to set on, or `None` to skip where `TRUENAS_ROS_REQUIRE_ZFS` allows it.
@@ -50,7 +50,7 @@ fn serve_a_chain(ds: &Path, name: &'static std::ffi::CStr, fs_chain_slots: bool)
                     file,
                     reopen: Some(Reopen::AsCaller(ReopenAccess::Read)),
                     truncate: None,
-                    set: Some(set),
+                    sets: [Some((ZFS_SETATTR, set)), None, None],
                     statx: Some(StatxMask::MODE),
                     sync: true,
                 };
@@ -59,7 +59,7 @@ fn serve_a_chain(ds: &Path, name: &'static std::ffi::CStr, fs_chain_slots: bool)
                         "refused {} mode {:?} set {:?} sync {:?} close {:?}",
                         done.was_refused(),
                         done.stat().map(|s| format!("{:o}", s.mode() & 0o7777)),
-                        done.step(ChainStep::Set),
+                        done.step(ChainStep::Set(0)),
                         done.step(ChainStep::Sync),
                         done.step(ChainStep::Close),
                     );

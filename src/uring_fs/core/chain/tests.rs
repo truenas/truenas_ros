@@ -57,10 +57,15 @@ fn on(file: &File) -> Chain {
         file: file.clone(),
         reopen: None,
         truncate: None,
-        set: None,
+        sets: [None, None, None],
         statx: None,
         sync: false,
     }
+}
+
+/// The sets of a chain with `value` alone, as the set of [`ZFS_SETATTR`] at the first place.
+fn zfs(value: Vec<u8>) -> [Option<(&'static CStr, Vec<u8>)>; Chain::SETS] {
+    [Some((ZFS_SETATTR, value)), None, None]
 }
 
 /// A completion of a step of a chain, and the ring's count in flight once it was routed.
@@ -169,13 +174,16 @@ fn a_failed_set_lets_the_fsync_and_the_close_run() {
         &mut r,
         Chain {
             reopen: Some(Reopen::AsRing(ReopenAccess::Write)),
-            set: Some(BAD_SET.to_vec()),
+            sets: zfs(BAD_SET.to_vec()),
             statx: Some(StatxMask::SIZE),
             sync: true,
             ..on(&f)
         },
     );
-    assert!(done.step(ChainStep::Set).expect("the set posts").is_err(), "{done:?}");
+    assert!(
+        done.step(ChainStep::Set(0)).expect("the set posts").is_err(),
+        "{done:?}"
+    );
     assert_eq!(done.step(ChainStep::Sync).map(|r| r.ok()), Some(Some(0)), "{done:?}");
     assert_eq!(done.step(ChainStep::Close).map(|r| r.ok()), Some(Some(0)), "{done:?}");
     assert!(
@@ -184,7 +192,11 @@ fn a_failed_set_lets_the_fsync_and_the_close_run() {
     );
     assert_eq!(done.stat().expect("the statx ran").size(), 5);
     assert!(!done.was_refused());
-    assert_eq!(done.into_value(), BAD_SET, "the value comes back");
+    assert_eq!(
+        done.into_values(),
+        [Some(BAD_SET.to_vec()), None, None],
+        "the value comes back"
+    );
     assert_eq!(tags(&posted), [TAG_CHAIN_SET, TAG_CHAIN_SYNC, TAG_CHAIN_END]);
     let held: Vec<u64> = posted.iter().map(|p| p.inflight).collect();
     assert_eq!(held, [1, 1, 0], "only the last completion ends the op in flight");
@@ -268,7 +280,7 @@ fn a_failed_ftruncate_stages_nothing_after_it_and_its_slot_is_emptied() {
             reopen: Some(Reopen::AsRing(ReopenAccess::Write)),
             // A negative length, which `do_truncate` in `fs/open.c` refuses.
             truncate: Some(u64::MAX),
-            set: Some(BAD_SET.to_vec()),
+            sets: zfs(BAD_SET.to_vec()),
             sync: true,
             ..on(&f)
         },
@@ -277,7 +289,7 @@ fn a_failed_ftruncate_stages_nothing_after_it_and_its_slot_is_emptied() {
         done.step(ChainStep::Truncate).expect("the ftruncate posts").is_err(),
         "{done:?}"
     );
-    for step in [ChainStep::Set, ChainStep::Sync, ChainStep::Close] {
+    for step in [ChainStep::Set(0), ChainStep::Sync, ChainStep::Close] {
         assert!(done.step(step).is_none(), "{step:?} ran after a failed size: {done:?}");
     }
     assert_eq!(tags(&posted), [TAG_CHAIN_END]);
@@ -297,14 +309,14 @@ fn a_step_that_fails_at_prep_after_the_reopen_posts_the_reopen_alone() {
         &mut r,
         Chain {
             reopen: Some(Reopen::AsRing(ReopenAccess::Write)),
-            set: Some(vec![0; too_large()]),
+            sets: zfs(vec![0; too_large()]),
             statx: Some(StatxMask::SIZE),
             sync: true,
             ..on(&f)
         },
     );
     assert_eq!(err(done.step(ChainStep::Reopen)), Some(Errno::ECANCELED), "{done:?}");
-    for step in [ChainStep::Set, ChainStep::Sync, ChainStep::Close] {
+    for step in [ChainStep::Set(0), ChainStep::Sync, ChainStep::Close] {
         assert!(done.step(step).is_none(), "{step:?}: {done:?}");
     }
     assert!(done.stat().is_none());
@@ -326,7 +338,7 @@ fn a_step_that_fails_at_prep_after_the_size_leaves_no_file_in_the_slot() {
         Chain {
             reopen: Some(Reopen::AsRing(ReopenAccess::Write)),
             truncate: Some(2),
-            set: Some(vec![0; too_large()]),
+            sets: zfs(vec![0; too_large()]),
             sync: true,
             ..on(&f)
         },
@@ -350,13 +362,13 @@ fn a_step_that_fails_at_prep_after_the_size_leaves_no_file_in_the_slot() {
     let (done, posted) = run(
         &mut r,
         Chain {
-            set: Some(vec![0; too_large()]),
+            sets: zfs(vec![0; too_large()]),
             statx: Some(StatxMask::SIZE),
             sync: true,
             ..on(&rw)
         },
     );
-    assert!(done.step(ChainStep::Set).expect("the set posts").is_err());
+    assert!(done.step(ChainStep::Set(0)).expect("the set posts").is_err());
     assert_eq!(tags(&posted), [TAG_CHAIN_SET, TAG_CHAIN_STATX, TAG_CHAIN_END]);
     let held: Vec<u64> = posted.iter().map(|p| p.inflight).collect();
     assert_eq!(held, [1, 1, 0]);
@@ -392,7 +404,7 @@ fn a_slot_is_taken_again_after_each_way_a_chain_ends() {
         let failing = match n % 3 {
             0 => Chain {
                 reopen: Some(Reopen::AsRing(ReopenAccess::Write)),
-                set: Some(BAD_SET.to_vec()),
+                sets: zfs(BAD_SET.to_vec()),
                 ..on(&f)
             },
             1 => Chain {
@@ -402,7 +414,7 @@ fn a_slot_is_taken_again_after_each_way_a_chain_ends() {
             },
             _ => Chain {
                 reopen: Some(Reopen::AsRing(ReopenAccess::Write)),
-                set: Some(vec![0; too_large()]),
+                sets: zfs(vec![0; too_large()]),
                 ..on(&f)
             },
         };
@@ -435,7 +447,7 @@ fn a_refused_stage_of_the_rest_empties_the_slot() {
     let chain = Chain {
         reopen: Some(Reopen::AsRing(ReopenAccess::Write)),
         truncate: Some(2),
-        set: Some(BAD_SET.to_vec()),
+        sets: zfs(BAD_SET.to_vec()),
         sync: true,
         ..on(&f)
     };
@@ -447,7 +459,7 @@ fn a_refused_stage_of_the_rest_empties_the_slot() {
     let done = out.borrow_mut().take().expect("ended");
     assert!(done.was_refused(), "{done:?}");
     let busy = Some(Errno::EBUSY);
-    for step in [ChainStep::Set, ChainStep::Sync, ChainStep::Close] {
+    for step in [ChainStep::Set(0), ChainStep::Sync, ChainStep::Close] {
         assert_eq!(err(done.step(step)), busy, "{step:?}: {done:?}");
     }
     assert_eq!(len_of(&p), 2, "the size worked before the refusal");
@@ -465,7 +477,7 @@ fn a_chain_with_no_reopen_names_the_callers_file() {
         &mut r,
         Chain {
             truncate: Some(2),
-            set: Some(BAD_SET.to_vec()),
+            sets: zfs(BAD_SET.to_vec()),
             statx: Some(StatxMask::SIZE),
             sync: true,
             ..on(&rw)
@@ -473,7 +485,7 @@ fn a_chain_with_no_reopen_names_the_callers_file() {
     );
     assert_eq!(len_of(&p), 2);
     assert_eq!(done.stat().expect("the statx ran").size(), 2);
-    assert!(done.step(ChainStep::Set).expect("the set posts").is_err());
+    assert!(done.step(ChainStep::Set(0)).expect("the set posts").is_err());
     assert_eq!(done.step(ChainStep::Sync).map(|r| r.ok()), Some(Some(0)));
     assert!(done.step(ChainStep::Reopen).is_none() && done.step(ChainStep::Close).is_none());
     assert_eq!(tags(&posted), [TAG_CHAIN_END, TAG_CHAIN_SET, TAG_CHAIN_END]);
@@ -488,7 +500,7 @@ fn chains_past_a_full_op_table_are_refused_and_one_after_works() {
     let out: Rc<RefCell<Vec<ChainDone>>> = Rc::default();
     let reopening = || Chain {
         reopen: Some(Reopen::AsRing(ReopenAccess::Write)),
-        set: Some(BAD_SET.to_vec()),
+        sets: zfs(BAD_SET.to_vec()),
         ..on(&f)
     };
     // Staged and not yet submitted, so each holds its op slot.
@@ -507,11 +519,11 @@ fn chains_past_a_full_op_table_are_refused_and_one_after_works() {
     for done in refused {
         assert!(done.was_refused());
         let busy = Some(Errno::EBUSY);
-        for step in [ChainStep::Reopen, ChainStep::Set, ChainStep::Close] {
+        for step in [ChainStep::Reopen, ChainStep::Set(0), ChainStep::Close] {
             assert_eq!(err(done.step(step)), busy, "{step:?}");
         }
         assert!(done.step(ChainStep::Truncate).is_none() && done.step(ChainStep::Sync).is_none());
-        assert_eq!(done.into_value(), BAD_SET);
+        assert_eq!(done.into_values(), [Some(BAD_SET.to_vec()), None, None]);
     }
     pump(&mut r, || ended.get() == OPS);
     assert_eq!(r_free(&r), OPS);
@@ -531,7 +543,8 @@ fn r_free(r: &Rig) -> u32 {
     r.fs.op_free.len() as u32
 }
 
-/// A ring without the chain slots refuses a chain with a marked `EINVAL`, its value back, and keeps no state for one.
+/// A ring without the chain slots refuses a chain with a marked `EINVAL`, its value back at its place, and keeps no
+/// state for one.
 #[test]
 fn a_ring_without_the_slots_refuses_a_chain_and_keeps_nothing_for_one() {
     let eng = Engine::new(64, POOL).expect("engine");
@@ -547,14 +560,15 @@ fn a_ring_without_the_slots_refuses_a_chain_and_keeps_nothing_for_one() {
         &mut r,
         Chain {
             reopen: Some(Reopen::AsRing(ReopenAccess::Write)),
-            set: Some(BAD_SET.to_vec()),
+            sets: [None, Some((ZFS_SETATTR, BAD_SET.to_vec())), None],
             ..on(&f)
         },
     );
     assert!(done.was_refused());
-    assert_eq!(err(done.step(ChainStep::Set)), Some(Errno::EINVAL));
+    assert_eq!(err(done.step(ChainStep::Set(1))), Some(Errno::EINVAL));
+    assert!(done.step(ChainStep::Set(0)).is_none());
     assert!(posted.is_empty());
-    assert_eq!(done.into_value(), BAD_SET);
+    assert_eq!(done.into_values(), [None, Some(BAD_SET.to_vec()), None]);
 }
 
 /// The teardown drain cancels chains in flight and ends once the last completion of each is reaped, counting each as
@@ -569,7 +583,7 @@ fn the_teardown_drain_ends_with_chains_in_flight() {
         let chain = Chain {
             reopen: Some(Reopen::AsRing(ReopenAccess::Write)),
             truncate: (n % 2 == 0).then_some(5),
-            set: Some(BAD_SET.to_vec()),
+            sets: zfs(BAD_SET.to_vec()),
             statx: Some(StatxMask::SIZE),
             sync: true,
             ..on(&f)
@@ -595,7 +609,7 @@ fn every_step_but_the_reopen_and_the_last_is_hard_linked() {
     let (f, _) = held(&r, "f", b"bytes");
     let full = Chain {
         reopen: Some(Reopen::AsCaller(ReopenAccess::Write)),
-        set: Some(BAD_SET.to_vec()),
+        sets: zfs(BAD_SET.to_vec()),
         statx: Some(StatxMask::SIZE),
         sync: true,
         ..on(&f)
@@ -655,7 +669,7 @@ fn a_cancelled_statx_or_set_still_ends_the_chain_at_its_last_step() {
         let o = Rc::clone(&out);
         let chain = Chain {
             reopen,
-            set: Some(BAD_SET.to_vec()),
+            sets: zfs(BAD_SET.to_vec()),
             statx: Some(StatxMask::SIZE),
             sync: true,
             ..on(&file)
@@ -681,7 +695,7 @@ fn a_cancelled_statx_or_set_still_ends_the_chain_at_its_last_step() {
         }
         assert_eq!(hand(TAG_CHAIN_END, 0), 0);
         let done = out.borrow_mut().take().expect("ended at its last step");
-        assert_eq!(err(done.step(ChainStep::Set)), Some(Errno::ECANCELED));
+        assert_eq!(err(done.step(ChainStep::Set(0))), Some(Errno::ECANCELED));
         assert!(done.stat().is_none());
         r.eng.reset_staging();
     }
@@ -705,13 +719,13 @@ fn a_step_failed_as_a_cancel_is_still_followed_by_the_rest() {
             fixed: slot.then_some(POOL + OPS - 1),
             raw_fd: gone.unwrap_or_else(|| f.fd.as_raw_fd()),
             pers: r.me.0,
-            value: (value.as_ptr() as u64, value.len() as u32),
+            set: (ZFS_SETATTR.as_ptr() as u64, value.as_ptr() as u64, value.len() as u32),
             stat: std::ptr::addr_of_mut!(*stat) as u64,
             mask: StatxMask::SIZE.bits(),
             len: 0,
             reopen: None,
         };
-        stage_link(&mut r.eng, 0, 0, &[Step::Set, Step::Statx, Step::Sync], &fill).expect("stage");
+        stage_link(&mut r.eng, 0, 0, &[Step::Set(0), Step::Statx, Step::Sync], &fill).expect("stage");
         let mut got = Vec::new();
         while got.len() < 2 {
             r.eng.ring.submit_and_wait(1).expect("submit");
@@ -729,4 +743,232 @@ fn a_step_failed_as_a_cancel_is_still_followed_by_the_rest() {
         }
         drop((value, f));
     }
+}
+
+/// The value of the xattr `name` of the file at `p`, or `None` where it has none.
+fn xattr(p: &Path, name: &CStr) -> Option<Vec<u8>> {
+    let path = CString::new(p.as_os_str().as_encoded_bytes()).expect("a path with no NUL");
+    let mut buf = [0u8; 64];
+    // SAFETY: a NUL-terminated path and name, and a buffer of the length given.
+    let n = unsafe { libc::getxattr(path.as_ptr(), name.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
+    (n >= 0).then(|| buf[..n as usize].to_vec())
+}
+
+/// Sets run in the order of their places, and each comes back at its place. A set with another after it ends a link of
+/// its own. The last set goes with the statx, the fsync and the close, and the chain is one op in flight throughout. A
+/// set that fails stops the sets after it, and the statx, the fsync and the close still run.
+#[test]
+fn sets_run_in_order_and_a_failed_one_stops_those_after_it() {
+    let mut r = rig();
+    let (f, p) = held(&r, "f", b"bytes");
+    let op = next_op_slot(&r);
+    let (done, posted) = run(
+        &mut r,
+        Chain {
+            reopen: Some(Reopen::AsRing(ReopenAccess::Read)),
+            sets: [
+                Some((c"user.first", b"one".to_vec())),
+                Some((c"user.first", b"two".to_vec())),
+                Some((c"user.last", b"three".to_vec())),
+            ],
+            statx: Some(StatxMask::SIZE),
+            sync: true,
+            ..on(&f)
+        },
+    );
+    for place in 0..Chain::SETS {
+        assert_eq!(
+            done.step(ChainStep::Set(place)).map(|r| r.ok()),
+            Some(Some(0)),
+            "set {place}: {done:?}"
+        );
+    }
+    assert_eq!(done.step(ChainStep::Close).map(|r| r.ok()), Some(Some(0)), "{done:?}");
+    assert_eq!(
+        xattr(&p, c"user.first").as_deref(),
+        Some(&b"two"[..]),
+        "the second place set last"
+    );
+    assert_eq!(xattr(&p, c"user.last").as_deref(), Some(&b"three"[..]));
+    // The last set's link skips the completion of its statx, which is not first in it.
+    assert_eq!(
+        tags(&posted),
+        [
+            TAG_CHAIN_END,
+            TAG_CHAIN_END,
+            TAG_CHAIN_SET,
+            TAG_CHAIN_SYNC,
+            TAG_CHAIN_END
+        ]
+    );
+    let held: Vec<u64> = posted.iter().map(|p| p.inflight).collect();
+    assert_eq!(held, [1, 1, 1, 1, 0], "each link is staged before the last ends");
+    assert_eq!(done.stat().expect("the statx ran").size(), 5);
+    assert_eq!(
+        done.into_values(),
+        [Some(b"one".to_vec()), Some(b"two".to_vec()), Some(b"three".to_vec())]
+    );
+    assert!(!slot_holds_a_file(&mut r, op));
+
+    let op = next_op_slot(&r);
+    let (done, posted) = run(
+        &mut r,
+        Chain {
+            reopen: Some(Reopen::AsRing(ReopenAccess::Read)),
+            sets: [
+                Some((ZFS_SETATTR, BAD_SET.to_vec())),
+                Some((c"user.after", b"x".to_vec())),
+                None,
+            ],
+            statx: Some(StatxMask::SIZE),
+            sync: true,
+            ..on(&f)
+        },
+    );
+    assert!(
+        done.step(ChainStep::Set(0)).expect("the set posts").is_err(),
+        "{done:?}"
+    );
+    assert!(
+        done.step(ChainStep::Set(1)).is_none(),
+        "a set after a failed one ran: {done:?}"
+    );
+    assert_eq!(xattr(&p, c"user.after"), None);
+    assert_eq!(done.step(ChainStep::Sync).map(|r| r.ok()), Some(Some(0)), "{done:?}");
+    assert_eq!(done.step(ChainStep::Close).map(|r| r.ok()), Some(Some(0)), "{done:?}");
+    assert_eq!(done.stat().expect("the statx ran").size(), 5);
+    // The failed set ends its link, and the statx, first in the next, posts.
+    assert_eq!(
+        tags(&posted),
+        [TAG_CHAIN_END, TAG_CHAIN_STATX, TAG_CHAIN_SYNC, TAG_CHAIN_END]
+    );
+    assert_eq!(done.into_values(), [Some(BAD_SET.to_vec()), Some(b"x".to_vec()), None]);
+    assert!(!slot_holds_a_file(&mut r, op));
+}
+
+/// The name an SQE of a set names.
+fn name_of(sqe: &IoUringSqe) -> &'static CStr {
+    // SAFETY: a set names one of the `'static` names its chain was given.
+    unsafe { CStr::from_ptr(sqe.addr as *const libc::c_char) }
+}
+
+/// A set with another after it ends its link, and the core stages the next link from its completion. When the next set
+/// is the last, that link holds it with the statx, the fsync and the close. After a set that failed, it holds those
+/// three alone. A completion handed in by hand stands for the first set's.
+#[test]
+fn a_set_with_another_after_it_ends_its_link() {
+    let skip = IOSQE_CQE_SKIP_SUCCESS;
+    let hard = IOSQE_IO_HARDLINK | IOSQE_IO_LINK;
+    let fixed = IOSQE_FIXED_FILE;
+    for fails in [false, true] {
+        let mut r = rig();
+        let (f, _) = held(&r, "f", b"bytes");
+        let op = next_op_slot(&r);
+        let chain = Chain {
+            reopen: Some(Reopen::AsCaller(ReopenAccess::Read)),
+            sets: [Some((c"user.a", b"1".to_vec())), Some((c"user.b", b"2".to_vec())), None],
+            statx: Some(StatxMask::SIZE),
+            sync: true,
+            ..on(&f)
+        };
+        FsConn::new(&mut r.fs, &mut r.eng, OWNER).chain(r.me, chain, |_, _| {});
+        let first = r.eng.staged_sqes();
+        let flags: Vec<u8> = first.iter().map(|s| s.flags).collect();
+        assert_eq!(
+            flags,
+            [IOSQE_IO_LINK | IOSQE_ASYNC | skip, fixed],
+            "reopen, the first set"
+        );
+        assert_eq!(name_of(&first[1]), c"user.a");
+        let generation = r.fs.ops[op as usize].generation as u32;
+        let res = if fails { -libc::EPERM } else { 0 };
+        let reaped = r.fs.on_cqe(&mut r.eng, TAG_CHAIN_END, op, generation, res);
+        assert!(
+            matches!(reaped, ReapedFs::None),
+            "the next link is staged, so nothing is delivered"
+        );
+        let next = &r.eng.staged_sqes()[2..];
+        let flags: Vec<u8> = next.iter().map(|s| s.flags).collect();
+        if fails {
+            assert_eq!(flags, [hard, hard | fixed, 0], "statx, fsync, close");
+        } else {
+            assert_eq!(
+                flags,
+                [hard | fixed, hard | skip, hard | fixed, 0],
+                "set, statx, fsync, close"
+            );
+            assert_eq!(name_of(&next[0]), c"user.b");
+        }
+        r.eng.reset_staging();
+    }
+}
+
+/// The core refuses to stage the set after another, as a full submission queue whose flush moves nothing answers. The
+/// chain then answers the refusal, marked, for the steps of that link. The core empties the slot that the reopen
+/// filled, as no close ran.
+#[test]
+fn a_refused_stage_of_the_set_after_another_empties_the_slot() {
+    let mut r = rig();
+    let (f, p) = held(&r, "f", b"bytes");
+    let op = next_op_slot(&r);
+    let out: Rc<RefCell<Option<ChainDone>>> = Rc::default();
+    let o = Rc::clone(&out);
+    let chain = Chain {
+        reopen: Some(Reopen::AsRing(ReopenAccess::Read)),
+        sets: [Some((c"user.a", b"1".to_vec())), Some((c"user.b", b"2".to_vec())), None],
+        sync: true,
+        ..on(&f)
+    };
+    FsConn::new(&mut r.fs, &mut r.eng, OWNER).chain(r.me, chain, move |d, _| *o.borrow_mut() = Some(d));
+    // Staged and in the kernel's hands before the seam is set, so only the link after the first set meets it.
+    r.eng.ring.submit().expect("submit");
+    r.eng.stage_seam.refuse_next = true;
+    pump(&mut r, || out.borrow().is_some());
+    let done = out.borrow_mut().take().expect("ended");
+    assert!(done.was_refused(), "{done:?}");
+    assert_eq!(done.step(ChainStep::Set(0)).map(|r| r.ok()), Some(Some(0)), "{done:?}");
+    let busy = Some(Errno::EBUSY);
+    for step in [ChainStep::Set(1), ChainStep::Sync, ChainStep::Close] {
+        assert_eq!(err(done.step(step)), busy, "{step:?}: {done:?}");
+    }
+    assert_eq!(xattr(&p, c"user.a").as_deref(), Some(&b"1"[..]));
+    assert_eq!(xattr(&p, c"user.b"), None);
+    assert!(!slot_holds_a_file(&mut r, op), "the core emptied the slot");
+    assert_eq!(r.eng.inflight, 0);
+    assert_eq!(done.into_values(), [Some(b"1".to_vec()), Some(b"2".to_vec()), None]);
+}
+
+/// When the core refuses to stage the first link of a chain, the chain gives each value back at its place. A place with
+/// no set stays empty, and each step the chain had answers the refusal.
+#[test]
+fn a_chain_refused_at_its_first_stage_gives_each_value_back_at_its_place() {
+    let mut r = rig();
+    let (f, _) = held(&r, "f", b"bytes");
+    let out: Rc<RefCell<Option<ChainDone>>> = Rc::default();
+    let o = Rc::clone(&out);
+    let chain = Chain {
+        reopen: Some(Reopen::AsRing(ReopenAccess::Read)),
+        sets: [None, Some((c"user.b", b"2".to_vec())), Some((c"user.c", b"3".to_vec()))],
+        sync: true,
+        ..on(&f)
+    };
+    r.eng.stage_seam.refuse_next = true;
+    FsConn::new(&mut r.fs, &mut r.eng, OWNER).chain(r.me, chain, move |d, _| *o.borrow_mut() = Some(d));
+    deliver_pool_completions(&mut r.fs, &mut r.eng);
+    let done = out.borrow_mut().take().expect("refused at once");
+    assert!(done.was_refused(), "{done:?}");
+    let busy = Some(Errno::EBUSY);
+    for step in [
+        ChainStep::Reopen,
+        ChainStep::Set(1),
+        ChainStep::Set(2),
+        ChainStep::Sync,
+        ChainStep::Close,
+    ] {
+        assert_eq!(err(done.step(step)), busy, "{step:?}: {done:?}");
+    }
+    assert!(done.step(ChainStep::Set(0)).is_none() && done.step(ChainStep::Set(3)).is_none());
+    assert_eq!(done.into_values(), [None, Some(b"2".to_vec()), Some(b"3".to_vec())]);
+    assert_eq!(r_free(&r), OPS);
+    assert_eq!(r.eng.inflight, 0);
 }

@@ -543,7 +543,7 @@ mod tests {
             file: File::new(crate::sync::Arc::new(std::os::fd::OwnedFd::from(fd))),
             reopen: Some(Reopen::AsCaller(ReopenAccess::Read)),
             truncate: None,
-            set: Some(b"value".to_vec()),
+            sets: [Some((c"user.value", b"value".to_vec())), None, None],
             statx: None,
             sync: true,
         };
@@ -560,7 +560,7 @@ mod tests {
             ),
             "{done:?}"
         );
-        assert_eq!(done.into_value(), b"value");
+        assert_eq!(done.into_values(), [Some(b"value".to_vec()), None, None]);
     }
 
     /// `FsConfig` is checked before a ring is created. An op table wider than `user_data`'s 24-bit slot field
