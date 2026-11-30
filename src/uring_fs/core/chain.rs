@@ -1,6 +1,6 @@
-//! A chain of steps on one file, staged as one link of io_uring ([`FsConn::chain`]): a reopen into a slot of the
-//! ring's registered table, an `ftruncate`, a set of [`ZFS_SETATTR`], a statx, an fsync and a close, each present or
-//! not, in that order.
+//! A chain of steps on one file, staged as links of io_uring ([`FsConn::chain`]). The first steps are a reopen into a
+//! slot of the ring's registered table and an `ftruncate`. Then come up to [`Chain::SETS`] sets of xattrs, a statx, an
+//! fsync and a close. Each step is present or not, and they run in that order.
 //!
 //! **How a link ends decides how the chain is counted.** Of these steps only a failed reopen or close ends a link
 //! (`req_set_fail` in `io_uring/openclose.c`), but a step cancelled on its worker ends one too (`io_wq_submit_work` in
@@ -16,11 +16,16 @@
 //! `ftruncate`'s completion once it worked, since a failed `ftruncate` stops nothing after it, and a refused size must
 //! set nothing.
 //!
+//! **A set with another after it runs alone.** The core stages each set after the first from the completion of the
+//! one before, once that set worked. So a set that fails stops the sets after it. A hard link would run them, and a
+//! plain one would cancel the statx, the fsync and the close too. After a set that fails the core stages those three
+//! alone. A link so holds one set at most, and the last set goes with the statx, the fsync and the close.
+//!
 //! **No slot is left to the caller.** Op slot `i` reopens into slot `base + i` of the registered table, so a chain that
-//! has an op has a slot. A chain that ends before its close once its reopen worked, by a failed `ftruncate`, a close
-//! cancelled before it ran or a refused stage of the rest, leaves a file there, which the core empties at once
-//! ([`Ring::clear_file`](crate::uring::ring::Ring::clear_file)) before the op slot goes back. A failed reopen, and a
-//! failure at prep of a link the reopen heads, leave it empty.
+//! has an op has a slot. A chain can end before its close once its reopen worked. A failed `ftruncate`, a close
+//! cancelled before it ran or a refused stage of a later link ends it so. It then leaves a file in the slot, which the
+//! core empties at once ([`Ring::clear_file`](crate::uring::ring::Ring::clear_file)) before the op slot goes back. A
+//! failed reopen, and a failure at prep of a link the reopen heads, leave it empty.
 
 use super::*;
 use crate::uring::sys::{IORING_OP_CLOSE, IOSQE_CQE_SKIP_SUCCESS, IOSQE_FIXED_FILE, IOSQE_IO_HARDLINK, IoUringSqe};
@@ -37,12 +42,19 @@ pub struct Chain {
     pub reopen: Option<Reopen>,
     /// The length to `ftruncate` the file to.
     pub truncate: Option<u64>,
-    /// The value of [`ZFS_SETATTR`] to set, given back by [`ChainDone::into_value`].
-    pub set: Option<Vec<u8>>,
-    /// The fields to statx of `file`, read after the set, which [`ChainDone::stat`] gives.
+    /// The xattrs to set, each a name and a value, run in the order of their places. A set that fails stops the sets
+    /// after it, and [`ChainDone::into_values`] gives each value back at its place.
+    pub sets: [Option<(&'static CStr, Vec<u8>)>; Chain::SETS],
+    /// The fields to statx of `file`, read after the sets, which [`ChainDone::stat`] gives.
     pub statx: Option<StatxMask>,
     /// Whether to `fsync` the file.
     pub sync: bool,
+}
+
+impl Chain {
+    /// The most sets a chain takes. That is the most xattrs that one change of metadata writes. An example is the
+    /// attributes in [`ZFS_SETATTR`], then the ACL that guards a folder and the ACL it gives to new files.
+    pub const SETS: usize = 3;
 }
 
 /// Who a chain's reopen opens the file as.
@@ -69,16 +81,35 @@ impl Reopen {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChainStep {
     /// The reopen into the op's slot.
-    Reopen = 0,
+    Reopen,
     /// The `ftruncate`.
-    Truncate = 1,
-    /// The set of [`ZFS_SETATTR`].
-    Set = 2,
+    Truncate,
+    /// The set at this place of [`Chain::sets`].
+    Set(usize),
     /// The `fsync`.
-    Sync = 3,
+    Sync,
     /// The close of the op's slot, which every chain with a reopen ends with.
-    Close = 4,
+    Close,
 }
+
+impl ChainStep {
+    /// Where its result goes in [`ChainDone`], or `None` for a set past [`Chain::SETS`].
+    fn index(self) -> Option<usize> {
+        match self {
+            ChainStep::Reopen => Some(0),
+            ChainStep::Truncate => Some(1),
+            ChainStep::Set(place) => (place < Chain::SETS).then_some(2 + place),
+            ChainStep::Sync => Some(2 + Chain::SETS),
+            ChainStep::Close => Some(3 + Chain::SETS),
+        }
+    }
+}
+
+/// The results a chain keeps, one for each [`ChainStep`].
+const RESULTS: usize = 4 + Chain::SETS;
+
+// `FsConn::chain` marks each step a chain has with a bit of a `u8`.
+const _: () = assert!(RESULTS <= 8);
 
 /// The result of a step that posted nothing.
 const NOT_RAN: i32 = i32::MIN;
@@ -86,18 +117,20 @@ const NOT_RAN: i32 = i32::MIN;
 /// What a chain answered, handed to its callback once its last completion arrives.
 #[derive(Debug)]
 pub struct ChainDone {
-    res: [i32; 5],
+    res: [i32; RESULTS],
     stat: StatxRaw,
     refused: bool,
-    value: Vec<u8>,
+    values: [Option<Vec<u8>>; Chain::SETS],
 }
 
 impl ChainDone {
-    /// What `step` answered, or `None` for a step that posted nothing: the chain did not have it, it is the reopen that
-    /// worked, whose completion is skipped, or it never ran, since a failed reopen ended the chain or a failed
-    /// `ftruncate` kept the rest from being staged. Every step the core refused to run answers its refusal.
+    /// What `step` answered, or `None` for a step that posted nothing. A step posts nothing when the chain did not have
+    /// it, or when it is a reopen that worked, whose completion is skipped. It also posts nothing when it never ran. A
+    /// failed reopen ends the chain. A failed `ftruncate` keeps the rest from being staged, and a failed set keeps the
+    /// sets after it from being staged. Every step the core refused to run answers its refusal. A set past
+    /// [`Chain::SETS`] answers `None`.
     pub fn step(&self, step: ChainStep) -> Option<crate::Result<i32>> {
-        let res = self.res[step as usize];
+        let res = self.res[step.index()?];
         (res != NOT_RAN).then(|| map_res(res).map_err(Into::into))
     }
 
@@ -106,25 +139,25 @@ impl ChainDone {
         (self.stat.stx_mask != 0).then(|| Statx::from_raw(self.stat))
     }
 
-    /// Whether this crate refused to run the chain, or the rest of it after its size, rather than the kernel answering:
-    /// a marked `EBUSY` for a full op table or submission queue, worth a retry, or a marked `EINVAL` for a chain with no
-    /// step, no personality, or on a ring without the slots.
+    /// Whether this crate refused to run the chain, or a later link of it, rather than the kernel answering. A marked
+    /// `EBUSY` is for a full op table or submission queue, and is worth a retry. A marked `EINVAL` is for a chain with
+    /// no step or no personality, or on a ring without the slots.
     pub fn was_refused(&self) -> bool {
         self.refused
     }
 
-    /// The value the set was given, back for its next use.
-    pub fn into_value(self) -> Vec<u8> {
-        self.value
+    /// The value of each set, back at its place for its next use.
+    pub fn into_values(self) -> [Option<Vec<u8>>; Chain::SETS] {
+        self.values
     }
 }
 
-/// The steps a link of a chain stages.
+/// The steps a link of a chain stages, a set by its place.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Step {
     Reopen,
     Truncate,
-    Set,
+    Set(u8),
     Statx,
     Sync,
     Close,
@@ -133,14 +166,15 @@ enum Step {
 impl Step {
     /// Where its result goes in [`ChainDone`], or `None` for the statx.
     fn index(self) -> Option<usize> {
-        Some(match self {
-            Step::Reopen => ChainStep::Reopen as usize,
-            Step::Truncate => ChainStep::Truncate as usize,
-            Step::Set => ChainStep::Set as usize,
-            Step::Sync => ChainStep::Sync as usize,
-            Step::Close => ChainStep::Close as usize,
+        let step = match self {
+            Step::Reopen => ChainStep::Reopen,
+            Step::Truncate => ChainStep::Truncate,
+            Step::Set(place) => ChainStep::Set(usize::from(place)),
+            Step::Sync => ChainStep::Sync,
+            Step::Close => ChainStep::Close,
             Step::Statx => return None,
-        })
+        };
+        step.index()
     }
 }
 
@@ -189,48 +223,87 @@ pub(crate) struct Chains {
 /// A chain's state beside its op slot.
 struct ChainEntry {
     /// What each step answered, by [`ChainStep`], or [`NOT_RAN`].
-    res: [i32; 5],
+    res: [i32; RESULTS],
     /// The personality the steps on the file run as.
     pers: u16,
     /// The mask of the statx.
     mask: u32,
-    set: bool,
+    /// The name of each set by its place. The value of the first place is in the op slot's own value field, as for
+    /// any xattr op. The values of the other places are in `values`.
+    names: [Option<&'static CStr>; Chain::SETS],
+    values: [Option<Vec<u8>>; Chain::SETS - 1],
+    /// A bit for the place of each set not yet staged.
+    pending: u8,
+    /// The place of the set in the link in flight, whose completion with more to come gives its result.
+    current: u8,
+    /// The statx, the fsync and the close are not yet staged.
+    tail: bool,
     statx: bool,
     sync: bool,
     /// The chain reopened into its slot, so it closes it last.
     reopens: bool,
-    /// The rest is staged once the `ftruncate` worked.
-    rest: bool,
     /// The last step of the link in flight, whose completion is the one tagged [`TAG_CHAIN_END`].
     end: Step,
-    /// The core refused to stage the rest after the size.
+    /// The core refused to stage a later link.
     refused: bool,
 }
 
 impl ChainEntry {
     fn new() -> ChainEntry {
         ChainEntry {
-            res: [NOT_RAN; 5],
+            res: [NOT_RAN; RESULTS],
             pers: 0,
             mask: 0,
-            set: false,
+            names: [None; Chain::SETS],
+            values: Default::default(),
+            pending: 0,
+            current: 0,
+            tail: false,
             statx: false,
             sync: false,
             reopens: false,
-            rest: false,
             end: Step::Close,
             refused: false,
         }
     }
 
-    /// The steps after the reopen and the size.
-    fn rest_steps(&self) -> Steps {
+    /// The next link after the reopen and the size. A set with another after it goes alone, and the last set goes with
+    /// the statx, the fsync and the close. With no set left those three go alone, once, and then nothing is left.
+    fn next_link(&mut self) -> Steps {
         let mut s = Steps::new();
-        s.push_if(self.set, Step::Set);
-        s.push_if(self.statx, Step::Statx);
-        s.push_if(self.sync, Step::Sync);
-        s.push_if(self.reopens, Step::Close);
+        if self.pending != 0 {
+            let place = self.pending.trailing_zeros() as u8;
+            self.pending &= !(1 << place);
+            self.current = place;
+            s.push_if(true, Step::Set(place));
+            if self.pending != 0 {
+                return s;
+            }
+        }
+        if std::mem::take(&mut self.tail) {
+            s.push_if(self.statx, Step::Statx);
+            s.push_if(self.sync, Step::Sync);
+            s.push_if(self.reopens, Step::Close);
+        }
         s
+    }
+
+    /// The name and the value of the set in `steps` as its SQE names them, with `first` the value of the first place.
+    /// A link holds one set at most.
+    fn set_operands(&self, first: Option<&Vec<u8>>, steps: &Steps) -> (u64, u64, u32) {
+        let Some(place) = steps.as_slice().iter().find_map(|s| match s {
+            Step::Set(place) => Some(usize::from(*place)),
+            _ => None,
+        }) else {
+            return (0, 0, 0);
+        };
+        let name = self.names[place].map_or(0, |n| n.as_ptr() as u64);
+        let value = match place {
+            0 => first,
+            _ => self.values[place - 1].as_ref(),
+        };
+        let (ptr, len) = value.map_or((0, 0), |v| (v.as_ptr() as u64, v.len() as u32));
+        (name, ptr, len)
     }
 }
 
@@ -247,7 +320,8 @@ struct Fill {
     /// The file the caller gave, which the statx reads and, with no reopen, every step names.
     raw_fd: RawFd,
     pers: u16,
-    value: (u64, u32),
+    /// The name and the value of the link's set ([`ChainEntry::set_operands`]).
+    set: (u64, u64, u32),
     stat: u64,
     mask: u32,
     len: u64,
@@ -264,7 +338,7 @@ fn stage_link(eng: &mut Engine, op_slot: u32, gen32: u32, steps: &[Step], f: &Fi
         let tag = match step {
             _ if last => TAG_CHAIN_END,
             Step::Reopen => TAG_CHAIN_REOPEN,
-            Step::Set => TAG_CHAIN_SET,
+            Step::Set(_) => TAG_CHAIN_SET,
             Step::Statx => TAG_CHAIN_STATX,
             Step::Sync => TAG_CHAIN_SYNC,
             Step::Truncate | Step::Close => {
@@ -302,11 +376,10 @@ fn stage_link(eng: &mut Engine, op_slot: u32, gen32: u32, steps: &[Step], f: &Fi
                 sqe.off_addr2 = f.len;
                 sqe.personality = f.pers;
             }
-            Step::Set => {
+            Step::Set(_) => {
                 sqe.opcode = IORING_OP_FSETXATTR;
                 on_file(sqe);
-                sqe.addr = ZFS_SETATTR.as_ptr() as u64;
-                (sqe.off_addr2, sqe.len) = f.value;
+                (sqe.addr, sqe.off_addr2, sqe.len) = f.set;
                 sqe.personality = f.pers;
             }
             Step::Statx => {
@@ -354,26 +427,30 @@ impl FsCore {
             file,
             reopen,
             truncate,
-            set,
+            sets,
             statx,
             sync,
         } = chain;
         let file = file.fd;
-        let has_set = set.is_some();
-        let empty = reopen.is_none() && truncate.is_none() && set.is_none() && statx.is_none() && !sync;
+        // A refusal gives the values back in the order of their places ([`FsCore::chain_done`]).
+        let values_of = |sets: [Option<(&'static CStr, Vec<u8>)>; Chain::SETS]| {
+            sets.into_iter().flatten().map(|(_, value)| value).collect()
+        };
+        let empty =
+            reopen.is_none() && truncate.is_none() && sets.iter().all(Option::is_none) && statx.is_none() && !sync;
         if self.chains.is_none() || pers == 0 || empty {
-            self.refuse(eng, waiter, Errno::EINVAL, true, set.into_iter().collect(), Some(file));
+            self.refuse(eng, waiter, Errno::EINVAL, true, values_of(sets), Some(file));
             return;
         }
         let dir = match reopen.map(|_| self.proc_fd_dir()).transpose() {
             Ok(dir) => dir,
             Err(err) => {
-                self.refuse(eng, waiter, err, false, set.into_iter().collect(), Some(file));
+                self.refuse(eng, waiter, err, false, values_of(sets), Some(file));
                 return;
             }
         };
         let Some(op_slot) = self.pop_op() else {
-            self.refuse(eng, waiter, Errno::EBUSY, true, set.into_iter().collect(), Some(file));
+            self.refuse(eng, waiter, Errno::EBUSY, true, values_of(sets), Some(file));
             return;
         };
         let waiter = self.park(op_slot, waiter);
@@ -396,34 +473,40 @@ impl FsCore {
             };
             (dir, e.park_fd_name(raw_fd), how, open_pers)
         });
-        let value = match set {
-            Some(v) => {
-                let v = e.value.insert(v);
-                (v.as_ptr() as u64, v.len() as u32)
-            }
-            None => (0, 0),
-        };
         let chains = self.chains.as_mut().expect("screened above");
         let fixed = reopen.map(|_| chains.base + op_slot);
         let stat = chains.stats[op_slot as usize].get();
         // SAFETY: the slot's last chain has ended, so no statx writes its buffer.
         unsafe { (*stat).stx_mask = 0 };
         let c = &mut chains.entries[op_slot as usize];
-        c.res = [NOT_RAN; 5];
+        c.names = [None; Chain::SETS];
+        c.values = Default::default();
+        c.pending = 0;
+        for (place, set) in sets.into_iter().enumerate() {
+            let Some((name, value)) = set else {
+                continue;
+            };
+            c.names[place] = Some(name);
+            c.pending |= 1 << place;
+            match place {
+                0 => e.value = Some(value),
+                _ => c.values[place - 1] = Some(value),
+            }
+        }
+        c.res = [NOT_RAN; RESULTS];
         c.pers = pers;
         c.mask = statx.map_or(0, |m| m.bits());
-        c.set = has_set;
+        c.tail = true;
         c.statx = statx.is_some();
         c.sync = sync;
         c.reopens = reopen.is_some();
-        c.rest = truncate.is_some();
         c.refused = false;
         let mut steps = Steps::new();
         steps.push_if(reopen.is_some(), Step::Reopen);
         if truncate.is_some() {
             steps.push_if(true, Step::Truncate);
         } else {
-            for &s in c.rest_steps().as_slice() {
+            for &s in c.next_link().as_slice() {
                 steps.push_if(true, s);
             }
         }
@@ -432,19 +515,24 @@ impl FsCore {
             fixed,
             raw_fd,
             pers,
-            value,
+            set: c.set_operands(e.value.as_ref(), &steps),
             stat: stat as u64,
             mask: c.mask,
             len: truncate.unwrap_or(0),
             reopen,
         };
         if let Err(err) = stage_link(eng, op_slot, gen32, steps.as_slice(), &fill) {
+            // A refusal gives the values back in the order of their places, so those beside the slot join the op's.
+            let mut bufs: Vec<Vec<u8>> = e.value.take().into_iter().collect();
+            bufs.extend(c.values.iter_mut().filter_map(Option::take));
+            e.bufs = bufs;
             self.fail_op(eng, op_slot, err);
         }
     }
 
     /// One completion of a chain. A step with more to come records its result, and the one that ends a link, its last
-    /// or a failed reopen, stages the rest after a size or ends the chain, emptying the slot a file was left in.
+    /// or a failed reopen, stages the next link or ends the chain, emptying the slot a file was left in. The next link
+    /// follows a size that worked and any set, the sets after it dropped when it failed.
     pub(super) fn on_chain_cqe(&mut self, eng: &mut Engine, tag: u8, op_slot: u32, gen32: u32, res: i32) -> ReapedFs {
         let live = self.ops.get(op_slot as usize).is_some_and(|entry| {
             entry.generation as u32 == gen32 && entry.state.state == (FsOpState::InFlight { tag: TAG_CHAIN_END })
@@ -457,46 +545,62 @@ impl FsCore {
         let c = &mut chains.entries[op_slot as usize];
         match tag {
             TAG_CHAIN_SET => {
-                c.res[ChainStep::Set as usize] = res;
+                if let Some(i) = Step::Set(c.current).index() {
+                    c.res[i] = res;
+                }
                 return ReapedFs::None;
             }
             TAG_CHAIN_SYNC => {
-                c.res[ChainStep::Sync as usize] = res;
+                if let Some(i) = ChainStep::Sync.index() {
+                    c.res[i] = res;
+                }
                 return ReapedFs::None;
             }
             // A statx first in its link, or cancelled, or cancelled behind a cancelled step, posts with more to come.
             // Its buffer says whether it ran.
             TAG_CHAIN_STATX => return ReapedFs::None,
             // The reopen posts only when it failed, which ended the link and left the slot empty.
-            TAG_CHAIN_REOPEN => c.res[ChainStep::Reopen as usize] = res,
+            TAG_CHAIN_REOPEN => {
+                if let Some(i) = ChainStep::Reopen.index() {
+                    c.res[i] = res;
+                }
+            }
             _ => {
                 if let Some(i) = c.end.index() {
                     c.res[i] = res;
                 }
-                let mut left = c.reopens && c.end == Step::Close && res != 0;
-                if c.end == Step::Truncate && std::mem::take(&mut c.rest) {
-                    left = c.reopens;
-                    let steps = c.rest_steps();
-                    if res == 0 && steps.len > 0 {
-                        c.end = steps.as_slice()[steps.len - 1];
-                        let e = &self.ops[op_slot as usize].state;
-                        let fill = Fill {
-                            fixed: c.reopens.then_some(slot),
-                            raw_fd: e.file.as_ref().map_or(-1, |f| f.as_raw_fd()),
-                            pers: c.pers,
-                            value: e.value.as_ref().map_or((0, 0), |v| (v.as_ptr() as u64, v.len() as u32)),
-                            stat,
-                            mask: c.mask,
-                            len: 0,
-                            reopen: None,
-                        };
-                        match stage_link(eng, op_slot, gen32, steps.as_slice(), &fill) {
-                            Ok(()) => return ReapedFs::None,
-                            Err(err) => {
-                                c.refused = true;
-                                for i in steps.as_slice().iter().filter_map(|s| s.index()) {
-                                    c.res[i] = -(err as i32);
-                                }
+                // Worked out before a later link moves `end` on, so a refused stage of that link empties the slot.
+                let left = c.reopens && !(c.end == Step::Close && res == 0);
+                let goes_on = match c.end {
+                    Step::Truncate => res == 0,
+                    Step::Set(_) => {
+                        if res != 0 {
+                            c.pending = 0;
+                        }
+                        true
+                    }
+                    _ => false,
+                };
+                let steps = if goes_on { c.next_link() } else { Steps::new() };
+                if steps.len > 0 {
+                    c.end = steps.as_slice()[steps.len - 1];
+                    let e = &self.ops[op_slot as usize].state;
+                    let fill = Fill {
+                        fixed: c.reopens.then_some(slot),
+                        raw_fd: e.file.as_ref().map_or(-1, |f| f.as_raw_fd()),
+                        pers: c.pers,
+                        set: c.set_operands(e.value.as_ref(), &steps),
+                        stat,
+                        mask: c.mask,
+                        len: 0,
+                        reopen: None,
+                    };
+                    match stage_link(eng, op_slot, gen32, steps.as_slice(), &fill) {
+                        Ok(()) => return ReapedFs::None,
+                        Err(err) => {
+                            c.refused = true;
+                            for i in steps.as_slice().iter().filter_map(|s| s.index()) {
+                                c.res[i] = -(err as i32);
                             }
                         }
                     }
@@ -535,20 +639,30 @@ impl FsCore {
 
     /// What a chain answered, from the [`FsDone`] its reap or its refusal gave and, for a reap, the entry beside its op
     /// slot. `present` has a bit for each [`ChainStep`] the chain had, which a refusal answers for.
-    fn chain_done(&self, done: FsDone, present: u8) -> ChainDone {
+    ///
+    /// A reap gives the value of the first place in the op's value field and takes the others out of the entry. A
+    /// refusal gives every value in its buffers, in the order of their places.
+    fn chain_done(&mut self, done: FsDone, present: u8) -> ChainDone {
+        let has = |step: ChainStep| step.index().is_some_and(|i| present & (1 << i) != 0);
         let mut out = ChainDone {
-            res: [NOT_RAN; 5],
+            res: [NOT_RAN; RESULTS],
             stat: zeroed_statx(),
             refused: done.was_refused(),
-            value: Vec::new(),
+            values: Default::default(),
         };
-        match (done.result, &self.chains) {
+        match (done.result, &mut self.chains) {
             (Ok(op_slot), Some(chains)) if !out.refused => {
-                let c = &chains.entries[op_slot as usize];
+                let c = &mut chains.entries[op_slot as usize];
                 out.res = c.res;
                 // SAFETY: every link of the chain has posted its last completion, so no statx writes the buffer.
                 out.stat = unsafe { *chains.stats[op_slot as usize].get() };
                 out.refused = c.refused;
+                for (place, value) in c.values.iter_mut().enumerate() {
+                    out.values[place + 1] = value.take();
+                }
+                if has(ChainStep::Set(0)) {
+                    out.values[0] = Some(done.into_value());
+                }
             }
             (result, _) => {
                 let err = result.err().unwrap_or(Errno::EIO);
@@ -557,20 +671,26 @@ impl FsCore {
                         *res = -(err as i32);
                     }
                 }
+                let mut values = done.into_bufs().into_iter();
+                for place in 0..Chain::SETS {
+                    if has(ChainStep::Set(place)) {
+                        out.values[place] = values.next();
+                    }
+                }
             }
         }
-        out.value = done.into_value();
         out
     }
 }
 
 impl<'a> FsConn<'a> {
-    /// Run the steps of `chain` as `who`, as one link of io_uring, and fire `on_done` once its last completion arrives,
-    /// with what each step answered ([`ChainDone::step`]) and the statx ([`ChainDone::stat`]).
+    /// Run the steps of `chain` as `who`, as links of io_uring. Fire `on_done` once its last completion arrives, with
+    /// what each step answered ([`ChainDone::step`]) and the statx ([`ChainDone::stat`]).
     ///
-    /// A failed step lets every later one run, the fsync and the close among them, but for a failed reopen, which ends
-    /// the chain, and a failed `ftruncate`, which keeps the rest from running, so a refused size sets nothing. A reopen
-    /// checks as [`FsConn::reopen_proc`] says. A failed statx is seen only as a missing [`ChainDone::stat`].
+    /// A failed step lets every later one run, the fsync and the close among them, with three exceptions. A failed
+    /// reopen ends the chain. A failed `ftruncate` keeps the rest from running, so a refused size sets nothing. A
+    /// failed set keeps the sets after it from running. A reopen checks as [`FsConn::reopen_proc`] says. A failed
+    /// statx is seen only as a missing [`ChainDone::stat`].
     ///
     /// It runs only on a ring of a server with
     /// [`fs_chain_slots`](crate::net::server::ServerConfig::fs_chain_slots), and is refused with a marked `EINVAL`
@@ -579,11 +699,14 @@ impl<'a> FsConn<'a> {
     where
         F: FnOnce(ChainDone, &mut FsConn<'_>) + 'static,
     {
-        let present = u8::from(chain.reopen.is_some()) << ChainStep::Reopen as u8
-            | u8::from(chain.truncate.is_some()) << ChainStep::Truncate as u8
-            | u8::from(chain.set.is_some()) << ChainStep::Set as u8
-            | u8::from(chain.sync) << ChainStep::Sync as u8
-            | u8::from(chain.reopen.is_some()) << ChainStep::Close as u8;
+        let bit = |step: ChainStep, has: bool| step.index().map_or(0, |i| u8::from(has) << i);
+        let mut present = bit(ChainStep::Reopen, chain.reopen.is_some())
+            | bit(ChainStep::Truncate, chain.truncate.is_some())
+            | bit(ChainStep::Sync, chain.sync)
+            | bit(ChainStep::Close, chain.reopen.is_some());
+        for (place, set) in chain.sets.iter().enumerate() {
+            present |= bit(ChainStep::Set(place), set.is_some());
+        }
         let w = self.waiter(move |done: FsDone, conn: &mut FsConn<'_>| {
             let done = conn.fs.chain_done(done, present);
             on_done(done, conn)

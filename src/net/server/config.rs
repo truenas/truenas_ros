@@ -102,11 +102,11 @@ pub struct ServerConfig {
     pub fs_body_chunk: usize,
     /// Give each op slot of the embedded fs reactor a slot of the registered table of its own past the pool, which
     /// multishot accept never fills, so [`FsConn::chain`](crate::uring_fs::FsConn::chain) has a slot to reopen into
-    /// whenever it has an op, and keep beside each op slot what a chain needs while it runs, about 290 bytes, a statx
-    /// buffer among them. Off (the default), a chain is refused. The table then holds `pool_size` plus the whole op
-    /// table, and the kernel refuses one larger than `RLIMIT_NOFILE` as the ring is set up (`io_sqe_files_register` in
-    /// `io_uring/rsrc.c`), so a server that turns this on raises that limit first
-    /// ([`raise_nofile_limit`](crate::fd::raise_nofile_limit)).
+    /// whenever it has an op, and keep beside each op slot what a chain needs while it runs. That is about 400 bytes,
+    /// with a statx buffer and the names and values of the chain's sets. Off (the default), a chain is refused. The
+    /// table then holds `pool_size` plus the whole op table. The kernel refuses a table larger than `RLIMIT_NOFILE` as
+    /// the ring is set up (`io_sqe_files_register` in `io_uring/rsrc.c`). So a server that turns this on raises that
+    /// limit first ([`raise_nofile_limit`](crate::fd::raise_nofile_limit)).
     #[cfg(feature = "uring-fs")]
     pub fs_chain_slots: bool,
     /// Draw file-body chunk buffers from a registered provided-buffer ring (`true`, the default), or have each read

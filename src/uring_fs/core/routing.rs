@@ -300,8 +300,8 @@ impl FsCore {
         if tag & 0x80 == 0 || tag == TAG_CANCEL || tag == TAG_WAKE || tag == TAG_FILE_LEASE || chain_mid(tag) {
             return;
         }
-        // A chain ends at its reopen or its link's last step, and stages nothing more here, so the rest of a size is
-        // left unrun and its slot to the ring's teardown.
+        // A chain ends here at its reopen or at the last step of its link, and stages nothing more. The rest of a size
+        // and the sets after a set stay unrun, and the ring's teardown deals with its slot.
         let tag = if tag == TAG_CHAIN_REOPEN { TAG_CHAIN_END } else { tag };
         let Some(done) = self.take_op(tag, op_slot, gen32) else {
             return;
