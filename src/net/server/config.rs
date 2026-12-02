@@ -118,19 +118,6 @@ pub struct ServerConfig {
     /// framer's buffer can briefly reach this plus one chunk read before the over-cap check closes the connection.
     /// Default 1 MiB.
     pub max_request_bytes: usize,
-    /// How many bytes the first read of a message may take when its framer answers [`Framing::Need`] from an empty
-    /// buffer. The read takes whatever the peer has already sent, up to this many bytes and never more than
-    /// `max_request_bytes`. A message that arrives whole then costs one read instead of two, one for its length and one
-    /// for the rest. Bytes past the end of the message stay buffered for the next message, as they do after a
-    /// [`Framing::More`] read.
-    ///
-    /// `Need` promises a framer that the read takes exactly what it asked for. This setting is therefore only for a
-    /// framer that frames from whatever is buffered, as [`length_prefix_header`](super::length_prefix_header) does. A
-    /// framer that relies on the exact read, to leave the rest of the stream unread, must keep the default of 0.
-    ///
-    /// [`Framing::Need`]: super::Framing::Need
-    /// [`Framing::More`]: super::Framing::More
-    pub read_ahead: usize,
     /// Draw receive buffers from a registered provided-buffer ring (`true`, the default), or have every connection own
     /// its receive buffer.
     ///
@@ -177,6 +164,10 @@ pub struct ServerConfig {
     /// way take as the rest of them arrives, one message at most for each connection. Its
     /// [`max_receipt_time`](ServerConfig::max_receipt_time) does not run while it waits. `None`, the default, sets no
     /// cap, and 0 is refused, since it would hold every placed body back for good.
+    ///
+    /// A recycled reply counts until it is sent. A slow reader can keep the ring at the cap.
+    /// [`send_timeout`](ServerConfig::send_timeout) and [`max_send_backlog`](ServerConfig::max_send_backlog) do not
+    /// close a slow reader.
     pub held_cap: Option<usize>,
     /// How a read answers a buffer pool that is genuinely exhausted, at its registered bound with every buffer lent.
     /// `Some(backoff)` (the default, 10 ms) parks the read and retries it a `backoff` later on a kernel `TIMEOUT`, so
@@ -326,7 +317,6 @@ impl Default for ServerConfig {
             #[cfg(feature = "uring-fs")]
             fs_body_pool: true,
             max_request_bytes: 1024 * 1024,
-            read_ahead: 0,
             recv_pool: true,
             recv_lease_depth: 4,
             recv_buffer_bytes: 256 * 1024,
@@ -530,6 +520,7 @@ impl ServerConfig {
             ("keepalive", self.keepalive),
             ("tcp_user_timeout", self.tcp_user_timeout),
         ] {
+            // A zero clock lets the sweep cancel an op as soon as it is armed.
             if matches!(d, Some(d) if d.is_zero()) {
                 return Err(Error::Validation(format!("{name} must be non-zero")));
             }
@@ -556,7 +547,6 @@ impl ServerConfig {
     pub(crate) fn to_core(self) -> crate::net::core::config::CoreConfig {
         crate::net::core::config::CoreConfig {
             max_request_bytes: self.max_request_bytes,
-            read_ahead: self.read_ahead,
             body_placement_threshold: self.body_placement_threshold,
             max_send_coalesce: self.max_send_coalesce,
             max_send_backlog: self.max_send_backlog,

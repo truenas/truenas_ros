@@ -156,7 +156,7 @@ http = ["net-server", "dep:httparse"]
 # 101 validation). Head tokenizing is `httparse`, like `http`. Needs only
 # the role-agnostic `net-core` (the framer is direction-neutral); a
 # consumer pairs it with `net-client` to actually dial. Checked against
-# libwebsockets (`/CODE/libwebsockets`) rather than the RFC prose alone.
+# libwebsockets rather than the RFC prose alone.
 ws = ["net-core", "dep:httparse", "dep:openssl"]
 # The io_uring filesystem reactor: files opened into a fixed-descriptor
 # pool, every op stamped with a registered personality (kernel-enforced

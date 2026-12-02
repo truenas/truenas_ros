@@ -18,13 +18,8 @@ use std::os::fd::{AsRawFd, OwnedFd};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-/// Build a `__kernel_timespec` from a duration, clamping so an over-large value can't wrap `tv_sec` negative - the
-/// kernel rejects that and cancels the timeout's linked op, inverting "never" into "instantly".
 pub(super) fn ts_of(d: Duration) -> KernelTimespec {
-    KernelTimespec {
-        tv_sec: d.as_secs().min(i64::MAX as u64) as i64,
-        tv_nsec: d.subsec_nanos() as i64,
-    }
+    KernelTimespec::relative(d)
 }
 
 /// Create a non-blocking client stream socket for `domain` and apply the `cfg`'s TCP options (skipped for unix),

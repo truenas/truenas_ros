@@ -3,7 +3,7 @@ use super::*;
 // ---- the reply side, replies built in storage claimed from the pool -------
 
 /// How a reply built in storage claimed from the pool is sent.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum Sent {
     /// Inline, as one `SendBuf::recycled` segment of a vectored reply.
     Marked,
@@ -13,6 +13,10 @@ enum Sent {
     MarkedDeferred,
     /// Inline, as a plain owned reply, which is freed once sent.
     Plain,
+    /// Inline as an empty `SendBuf::recycled` buffer.
+    SingleEmpty,
+    /// An empty reply through a `Deferred`.
+    MarkedDeferredEmpty,
 }
 
 /// Answer `warmup` and then `measured` requests on one connection. Each reply is built in storage claimed from the
@@ -55,6 +59,16 @@ fn reply_cost(warmup: usize, measured: usize, sent: Sent) -> Option<(usize, usiz
                     Response::Defer(permit)
                 }
                 Sent::Plain => Response::Reply(reply),
+                Sent::SingleEmpty => {
+                    reply.clear();
+                    Response::ReplyBuf(SendBuf::recycled(reply))
+                }
+                Sent::MarkedDeferredEmpty => {
+                    reply.clear();
+                    let (deferred, permit) = req.responder.defer();
+                    deferred.reply_recycled(reply);
+                    Response::Defer(permit)
+                }
             }
         },
     };
@@ -81,10 +95,13 @@ fn reply_cost(warmup: usize, measured: usize, sent: Sent) -> Option<(usize, usiz
         let mut s = TcpStream::connect(v4).expect("connect");
         s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
         let mut got = [0u8; 4 + ANSWER.len()];
+        let answers = !matches!(sent, Sent::SingleEmpty | Sent::MarkedDeferredEmpty);
         let mut ask = |s: &mut TcpStream| {
             s.write_all(&[0, 0, 0, 1, b'q']).expect("request");
-            s.read_exact(&mut got).expect("reply");
-            assert_eq!(&got[4..], ANSWER, "intact");
+            if answers {
+                s.read_exact(&mut got).expect("reply");
+                assert_eq!(&got[4..], ANSWER, "intact");
+            }
         };
         for _ in 0..warmup {
             ask(&mut s);
@@ -92,6 +109,12 @@ fn reply_cost(warmup: usize, measured: usize, sent: Sent) -> Option<(usize, usiz
         let before = (MED_ALLOCS.load(Ordering::Relaxed), ALL_ALLOCS.load(Ordering::Relaxed));
         for _ in 0..measured {
             ask(&mut s);
+        }
+        if !answers {
+            // Wait for the close. The server handles every request before it reads the FIN.
+            s.shutdown(std::net::Shutdown::Write).expect("half-close");
+            let mut sink = Vec::new();
+            s.read_to_end(&mut sink).expect("drain to EOF");
         }
         let cost = (
             MED_ALLOCS.load(Ordering::Relaxed) - before.0,
@@ -164,6 +187,36 @@ fn a_single_buffer_reply_from_the_pool_allocates_nothing() {
     assert!(
         vectored >= 60,
         "64 vectored replies cost {vectored} allocations, so the count no longer sees a segment list"
+    );
+}
+
+#[test]
+fn an_empty_reply_from_the_pool_gives_its_storage_back() {
+    let _turn = MEASURING.lock().unwrap_or_else(|e| e.into_inner());
+    // The window includes the fixed cost of the teardown. The test checks the cost per request.
+    const FEW: usize = 4;
+    const MANY: usize = 64;
+    for sent in [Sent::SingleEmpty, Sent::MarkedDeferredEmpty] {
+        let Some((_, few)) = reply_cost(8, FEW, sent) else {
+            return; // io_uring unavailable
+        };
+        let Some((_, many)) = reply_cost(8, MANY, sent) else {
+            return;
+        };
+        let per_request = many.saturating_sub(few) as f64 / (MANY - FEW) as f64;
+        assert!(
+            per_request < 0.25,
+            "an empty {sent:?} reply from the pool allocates {per_request:.2} per request: \
+             {FEW} cost {few}, {MANY} cost {many}"
+        );
+    }
+    // This control fails if the window measured nothing.
+    let Some((_, plain)) = reply_cost(8, MANY, Sent::Plain) else {
+        return;
+    };
+    assert!(
+        plain >= 60,
+        "{MANY} unmarked replies cost {plain} allocations, so the rows above may have measured an empty window"
     );
 }
 

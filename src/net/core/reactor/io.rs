@@ -228,6 +228,16 @@ impl<U> Reactor<U> {
         self.submit_send(slot, generation)
     }
 
+    /// Return the recycled storage of a `SendBuf` that is never queued.
+    #[cfg(feature = "net-server")]
+    pub(crate) fn send_home_unqueued(&self, mut buf: crate::net::core::protocol::SendBuf) {
+        if let Some(v) = buf.recycled_mut()
+            && let Some(pool) = self.body_pool.as_ref()
+        {
+            pool.borrow_mut().give(std::mem::take(v));
+        }
+    }
+
     /// Start sending the queued responses if the send side is idle.
     #[inline]
     pub(crate) fn kick_send(&mut self, slot: u32, generation: u32) -> errno::Result<()> {
@@ -299,7 +309,7 @@ impl<U> Reactor<U> {
         //
         // A continuation cancelled with partial progress re-arms with a fresh clock, so a trickling peer costs one
         // extra period per fired clock before a zero-progress cancel closes it.
-        self.stamp_recv(slot, op, false)
+        self.stamp_recv(slot, op, false, &mut None)
     }
 
     #[allow(clippy::too_many_arguments)] // one frame step unpacked, not an API
@@ -365,11 +375,12 @@ impl<U> Reactor<U> {
         // in-message (`Framing::MoreInMessage`). `buffered() == 0` alone cannot answer it, since between a streaming
         // codec's windows the buffer is empty while the request is under way.
         let idle = op == Op::RecvHeader && !in_message && buffered == 0;
+        let mut armed_at = None;
         // SECURITY: a message is under way, so its total-receipt budget runs from here - the one place that knows the
         // read belongs to a message already begun.
         #[cfg(feature = "net-server")]
         if !idle {
-            self.stamp_receipt(slot)?;
+            self.stamp_receipt(slot, &mut armed_at)?;
         }
         // Claimed at the body's declared size, so a miss records the bytes actually needed, and held, so the licence
         // survives however many maintenance ticks a slow receipt spans.
@@ -430,7 +441,7 @@ impl<U> Reactor<U> {
             sqe.op_flags = flags;
             stamp_select(sqe, select);
         })?;
-        self.stamp_recv(slot, op, idle)
+        self.stamp_recv(slot, op, idle, &mut armed_at)
     }
 
     pub(crate) fn submit_send(&mut self, slot: u32, generation: u32) -> errno::Result<()> {
@@ -535,7 +546,7 @@ impl<U> Reactor<U> {
             sqe.len = want as u32;
             sqe.op_flags = libc::MSG_WAITALL as u32;
         })?;
-        self.stamp_recv(slot, op, false)
+        self.stamp_recv(slot, op, false, &mut None)
     }
 
     /// Hand back a file-body buffer whose pump read will not queue it.
@@ -581,17 +592,19 @@ impl<U> Reactor<U> {
             // fallback below, though only a pooled server's buffer-select recv completes `-ENOBUFS`.
             self.mark_buf_stats();
             stat!(self, recv_shortage_parks);
-            let conn = self.table.conn_mut(slot);
-            if conn.recv_retry_armed {
+            if self.table.conn(slot).recv_retry_armed {
                 return Ok(false);
             }
-            conn.recv_retry_armed = true;
+            // Do not stop the receipt budget here. This park repeats at each shortage. A stop here extends the budget
+            // each time.
             let ts = std::ptr::addr_of!(self.pads.recv_retry) as u64;
             self.stage(pack(Op::RecvRetry, slot, generation), move |sqe| {
                 sqe.opcode = IORING_OP_TIMEOUT;
                 sqe.addr = ts;
                 sqe.len = 1; // exactly one timespec, per the kernel
             })?;
+            // Latch only after the timer is staged. A latch without a timer parks the connection for good.
+            self.table.conn_mut(slot).recv_retry_armed = true;
             return Ok(false);
         }
         self.table.conn_mut(slot).set_recv_owned();

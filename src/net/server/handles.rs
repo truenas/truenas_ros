@@ -227,13 +227,12 @@ impl Deferred {
     /// back to the pool, as a [`SendBuf::recycled`](crate::net::server::SendBuf::recycled) segment's does in a reply
     /// given inline. The reply counts in [`BodyRecycler::held`](crate::net::server::BodyRecycler::held) from this call,
     /// before the loop has it. Consumes the handle.
-    pub fn reply_recycled(self, bytes: Vec<u8>) {
-        // An empty reply goes as `Done` and its storage is freed there, so it adds nothing the loop would take off. The
-        // add comes before the send, so the loop never takes off a figure not yet added.
-        if !bytes.is_empty() {
-            self.out.shared.handed.fetch_add(bytes.capacity(), Ordering::Relaxed);
-        }
-        self.deliver(bytes, Injected::ReplyRecycled);
+    pub fn reply_recycled(mut self, bytes: Vec<u8>) {
+        // Only the loop can return storage to the pool. An empty reply goes this way too. Add to `handed` before the
+        // send. The loop must not subtract first.
+        self.out.shared.handed.fetch_add(bytes.capacity(), Ordering::Relaxed);
+        self.done = true;
+        self.out.send(Injected::ReplyRecycled(self.token, bytes));
     }
 
     fn deliver(mut self, bytes: Vec<u8>, reply: fn(Token, Vec<u8>) -> Injected) {

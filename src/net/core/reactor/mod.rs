@@ -73,8 +73,8 @@ pub(crate) struct Reactor<U> {
     pub(crate) stats: Arc<StatsInner>,
     /// Kernel-touched stream timeout pads (stable boxed addresses).
     pub(crate) pads: Box<KernelPads>,
-    /// The `CLOCK_MONOTONIC` time in nanoseconds for this loop turn ([`tick_clock`](Self::tick_clock)). Every
-    /// connection deadline is stamped from it, and the sweep compares deadlines against it.
+    /// The `CLOCK_MONOTONIC` time in nanoseconds at the start of this loop turn ([`tick_clock`](Self::tick_clock)).
+    /// Only the sweep uses it.
     pub(crate) now: u64,
     /// The connection clocks, converted once from `cfg`.
     pub(crate) clocks: crate::net::core::config::Clocks,
@@ -145,10 +145,7 @@ impl<U> Reactor<U> {
     /// are supplied by the thin wrappers below; everything mechanical lives in the engine.
     pub(crate) fn from_parts(engine: Engine, pool_size: u32, cfg: CoreConfig, mut pads: Box<KernelPads>) -> Reactor<U> {
         if let Some(d) = cfg.sweep_period() {
-            pads.sweep = KernelTimespec {
-                tv_sec: d.as_secs() as i64,
-                tv_nsec: i64::from(d.subsec_nanos()),
-            };
+            pads.sweep = KernelTimespec::relative(d);
         }
         let clocks = cfg.clocks();
         let mut reactor = Reactor {

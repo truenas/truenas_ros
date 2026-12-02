@@ -320,11 +320,21 @@ where
                     // As `Reply`, marked so its storage goes home once sent, and off the hand-off's figure as the
                     // queueing puts it on the ring's count.
                     self.unhand(bytes.capacity());
-                    self.core
-                        .table
-                        .conn_mut(token.slot)
-                        .enqueue_reply(SendBuf::recycled(bytes));
-                    self.core.kick_send(token.slot, token.generation as u32)?;
+                    if bytes.is_empty() {
+                        // Nothing to send. Complete as `Done` does.
+                        if let Some(pool) = self.core.body_pool.as_ref() {
+                            pool.borrow_mut().give(bytes);
+                        }
+                        let conn = self.core.table.conn_mut(token.slot);
+                        conn.outstanding = conn.outstanding.saturating_sub(1);
+                        self.pump(token.slot, token.generation as u32)?;
+                    } else {
+                        self.core
+                            .table
+                            .conn_mut(token.slot)
+                            .enqueue_reply(SendBuf::recycled(bytes));
+                        self.core.kick_send(token.slot, token.generation as u32)?;
+                    }
                 }
                 Injected::ReplyClose(_, bytes) => {
                     // The worker speaks last: queue its final PDU (nothing, when empty) and flush-close - the deferred

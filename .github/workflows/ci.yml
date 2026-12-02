@@ -268,7 +268,7 @@ jobs:
     # The filter selects by PATH, and every model lives in a module named
     # `loom_tests`, so the module segment is what matches and a model's own
     # `loom_` prefix does not change the count. Keep the prefix anyway:
-    # `CLAUDE.md` states it, and it is what makes the name alone say whether
+    # `AGENTS.md` states it, and it is what makes the name alone say whether
     # a `loom_tests` entry is a model. The count is a tripwire on the total,
     # not a census - moving a model to a plain `tests` module drops it out
     # of the filter and reddens the lane, which is the intended reaction.

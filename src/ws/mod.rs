@@ -9,8 +9,8 @@
 //! the consumer's. A framer cannot send, so every frame, control frames included, is delivered whole and answered from
 //! the pump.
 //!
-//! §5.1's mask rule is the only asymmetry between the directions. Behaviour is checked against libwebsockets
-//! (`/CODE/libwebsockets`), and this parser is stricter than its client on purpose.
+//! §5.1's mask rule is the only asymmetry between the directions. Behaviour is checked against libwebsockets, and
+//! this parser is stricter than its client on purpose.
 //!
 //! - **Any RSV bit is refused**, since this crate negotiates no extension. lws-client accepts RSV2/3 with
 //!   permessage-deflate on (`client-parser-ws.c:281-290`).

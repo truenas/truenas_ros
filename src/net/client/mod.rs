@@ -229,8 +229,6 @@ where
         };
         // `CloseReason` has no client-only variant, so a local close reports `ShuttingDown`.
         if has_queued {
-            // Read the clock, so the flush's send deadline runs from now and not from the last wait.
-            self.core.tick_clock();
             self.core.table.conn_mut(slot).close_on_flush = Some(CloseReason::ShuttingDown);
             let _ = self.core.drive_flush_close(slot, generation as u32);
         } else {

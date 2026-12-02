@@ -535,11 +535,13 @@ fn a_deferred_recycled_reply_counts_from_its_hand_off() {
                 // Closed in the loop's drain ahead of the reply, so the reply reaches no request.
                 req.responder.push_handle().close();
             }
-            let room = if reply.is_empty() { 0 } else { reply.capacity() };
+            // Claimed storage counts from the hand-off. This includes an empty reply.
+            let room = reply.capacity();
+            let empty = reply.is_empty();
             let (deferred, permit) = req.responder.defer();
             deferred.reply_recycled(reply);
             h_handed.borrow_mut().push((r.held(), room));
-            if room > 0 && !spill {
+            if !empty && !spill {
                 // Reached in the same drain right after the reply, so the hook sees it queued and not yet sent.
                 control.send(Box::new(room));
             }
@@ -583,7 +585,7 @@ fn a_deferred_recycled_reply_counts_from_its_hand_off() {
             }
             // An empty reply sends nothing, so the next reply is the probe's.
             send_framed(&mut s, b"empty")?;
-            assert_eq!(held(&mut s)?, 0, "an empty reply adds nothing");
+            assert_eq!(held(&mut s)?, 0, "the empty reply's storage was not given home");
             send_framed(&mut s, b"spill")?;
             let mut rest = Vec::new();
             s.read_to_end(&mut rest)?;

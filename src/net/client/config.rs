@@ -140,7 +140,6 @@ impl ClientConfig {
         CoreConfig {
             max_request_bytes: self.max_reply_bytes,
             // A client reads replies to its own requests, so it reads exactly what its framer asks for.
-            read_ahead: 0,
             body_placement_threshold: self.body_placement_threshold,
             max_send_coalesce: self.max_send_coalesce,
             max_send_backlog: self.max_send_backlog,

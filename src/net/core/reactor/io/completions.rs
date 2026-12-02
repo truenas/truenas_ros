@@ -272,16 +272,6 @@ impl<U> Reactor<U> {
                 exact,
                 in_message,
             } => {
-                // When the role opts in (`ServerConfig::read_ahead`), the first read of a message also takes bytes that
-                // are already sent after the length its framer asked for. The read stops at `max_request_bytes`.
-                // Without that limit, a peer that pipelines small messages could be closed as `TooLarge` by `pump_gate`
-                // for bytes that the read took on its own.
-                let ahead = self.cfg.read_ahead.min(self.cfg.max_request_bytes);
-                let (want, exact) = if exact && !in_message && buffered == 0 && want < ahead {
-                    (ahead, false)
-                } else {
-                    (want, exact)
-                };
                 #[cfg(feature = "net-server")]
                 if self.read_waits(slot, false, want)? {
                     return Ok(Enacted::Done);
