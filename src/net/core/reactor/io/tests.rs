@@ -44,6 +44,24 @@ fn reactor_with_peer(
     peer: ClientAddr,
     max_send_coalesce: usize,
 ) -> Option<Reactor<()>> {
+    reactor_with_cfg(
+        |cfg| {
+            cfg.max_receipt_time = max_receipt_time;
+            cfg.request_timeout = request_timeout;
+            cfg.force_async = force_async;
+        },
+        peer,
+        max_send_coalesce,
+    )
+}
+
+/// The reactor of [`reactor_with_one_conn`], with its configuration edited by `edit`.
+#[cfg(feature = "net-server")]
+fn reactor_with_cfg(
+    edit: impl FnOnce(&mut CoreConfig),
+    peer: ClientAddr,
+    max_send_coalesce: usize,
+) -> Option<Reactor<()>> {
     let engine = match crate::uring::engine::Engine::new(64, 8) {
         Ok(e) => e,
         Err(crate::Error::Errno(e)) if crate::uring::setup_unavailable(e) => {
@@ -51,31 +69,26 @@ fn reactor_with_peer(
         }
         Err(e) => panic!("engine: {e}"),
     };
-    let cfg = CoreConfig {
+    let mut cfg = CoreConfig {
         max_request_bytes: MAX,
+        read_ahead: 0,
         body_placement_threshold: None,
         max_send_coalesce: 1,
         max_send_backlog: 8,
         max_in_flight_requests: 4,
         idle_timeout: None,
-        request_timeout,
-        max_receipt_time,
-        receipt_window_bytes: crate::net::server::ServerConfig::default().receipt_window_bytes,
+        request_timeout: None,
+        max_receipt_time: None,
         send_timeout: None,
         tls_handshake_timeout: None,
         recv_shortage_retry: None,
-        force_async,
-        zc_threshold: usize::MAX,
-        zc_max_pinned: 0,
-        zc_linger: std::time::Duration::ZERO,
+        force_async: ForceAsync::empty(),
     };
+    edit(&mut cfg);
     let pads = Box::new(KernelPads {
         deadline: KernelTimespec::default(),
         accept_retry: KernelTimespec::default(),
-        idle_timeout: KernelTimespec::default(),
-        send_timeout: KernelTimespec::default(),
-        request_timeout: KernelTimespec::default(),
-        max_receipt_time: KernelTimespec::default(),
+        sweep: KernelTimespec::default(),
         tls_handshake: KernelTimespec::default(),
         recv_retry: KernelTimespec::default(),
         maintain: KernelTimespec::default(),
@@ -139,14 +152,14 @@ fn a_new_body_read_waits_behind_held_ones() {
     let (g0, g1) = (r.table.generation(0), r.table.generation(1));
 
     pool.borrow_mut().hold(100);
-    assert!(r.hold_back(0, g0 as u32).unwrap(), "at the cap it waits");
+    assert!(r.hold_back(0).unwrap(), "at the cap it waits");
     pool.borrow_mut().unhold(100);
     pool.borrow_mut().hold_back(HeldBack::Turn);
     assert!(
-        r.hold_back(1, g1 as u32).unwrap(),
+        r.hold_back(1).unwrap(),
         "under the cap, a newcomer still waits behind them"
     );
-    assert!(r.hold_back(0, g0 as u32).unwrap(), "still waiting");
+    assert!(r.hold_back(0).unwrap(), "still waiting");
     let read = |slot, generation| HeldBack::Read { slot, generation };
     assert_eq!(
         pool.borrow().held_back(),
@@ -154,72 +167,228 @@ fn a_new_body_read_waits_behind_held_ones() {
         "once each, in the order they came"
     );
     r.held_turn = Some(0);
-    assert!(!r.hold_back(0, g0 as u32).unwrap(), "its turn goes on");
+    assert!(!r.hold_back(0).unwrap(), "its turn goes on");
     assert_eq!(r.held_turn, None, "and only the once");
 }
 
-/// A budget retired and replaced inside one dispatch: the predecessor's expiry must not be charged to the
-/// successor.
-///
-/// The retire only stages its cancel, and the re-arm runs before the reap loop reaches the old timer's `-ETIME`, which
-/// carries the same `user_data`, so the flag alone cannot tell the two expiries apart.
+/// Every close reason a test reactor's hook saw, in order.
 #[cfg(feature = "net-server")]
-#[test]
-fn a_retired_receipt_budget_is_not_charged_to_its_successor() {
-    let Some(mut r) = reactor_with_one_conn(Some(Duration::from_secs(30)), None) else {
-        return;
-    };
-    r.arm_receipt_deadline(0, 0).expect("arm");
-    r.cancel_receipt_deadline(0, 0).expect("retire");
-    r.arm_receipt_deadline(0, 0).expect("the successor's budget");
-    assert!(r.table.conn(0).receipt_deadline_armed, "armed again");
+type Closes = std::rc::Rc<std::cell::RefCell<Vec<CloseReason>>>;
 
-    // The retired timer's expiry, reaped after the re-arm.
-    r.on_receipt_deadline(0, 0, -libc::ETIME).expect("stale expiry");
-    assert!(
-        r.table.slot_matches_cqe(0, 0),
-        "a peer that finished inside its budget was closed"
-    );
-    assert!(
-        r.table.conn(0).receipt_deadline_armed,
-        "the successor's budget was spent by its predecessor"
-    );
-
-    // And the successor's own expiry still bites: the flag it armed is spent, and the connection is winding down.
-    r.on_receipt_deadline(0, 0, -libc::ETIME).expect("live expiry");
-    assert!(
-        !r.table.conn(0).receipt_deadline_armed && r.table.conn(0).closing,
-        "the live budget stopped reclaiming a stalled peer"
-    );
+/// The reactor of [`reactor_with_one_conn`] with the clocks that `edit` sets. Its clock reads ten seconds, and its
+/// close hook records every close.
+#[cfg(feature = "net-server")]
+fn clock_reactor(edit: impl FnOnce(&mut CoreConfig)) -> Option<(Reactor<()>, Closes)> {
+    let tcp = ClientAddr::Inet("127.0.0.1:1".parse::<std::net::SocketAddr>().unwrap());
+    let mut r = reactor_with_cfg(edit, tcp, 1)?;
+    r.now = 10 * SEC;
+    let closes = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let seen = std::rc::Rc::clone(&closes);
+    r.on_close = Some(Box::new(move |_, reason, _| seen.borrow_mut().push(reason)));
+    Some((r, closes))
 }
 
-/// The same interleaving on the kTLS splice watchdog, where it is worse: `splice_watermark` equals
-/// `splice_remaining` at every arm, so a stale expiry reaching the live path takes `Next::Cancel` and cancels the
-/// *successor's* splice - a healthy multi-GB transfer killed at its first record, and the watchdog disarmed behind
-/// it.
+#[cfg(feature = "net-server")]
+const SEC: u64 = 1_000_000_000;
+
+/// How many cancels of `target` are staged.
+#[cfg(feature = "net-server")]
+fn cancels_of(r: &Reactor<()>, target: u64) -> usize {
+    r.engine
+        .staged_sqes()
+        .iter()
+        .filter(|sqe| sqe.opcode == IORING_OP_ASYNC_CANCEL && sqe.addr == target)
+        .count()
+}
+
+/// Arm a 16-byte body read on slot 0. A body read is an active transfer, so it carries the request clock.
+#[cfg(feature = "net-server")]
+fn arm_body_read(r: &mut Reactor<()>) {
+    r.submit_recv(0, 0, Op::RecvBody, 16, true, false, true).expect("arm");
+}
+
+/// A read whose clock has not run out is left alone, and the sweep keeps watching it. Once the clock runs out, the
+/// sweep cancels the read once, by its own `user_data`. The cancelled read then closes the connection as a request
+/// timeout, not as a receive error.
 #[cfg(feature = "net-server")]
 #[test]
-fn a_retired_splice_watchdog_does_not_cancel_the_next_body() {
-    let Some(mut r) = reactor_with_one_conn(None, Some(Duration::from_secs(30))) else {
+fn a_read_whose_clock_ran_out_is_cancelled_and_closes_as_a_request_timeout() {
+    let Some((mut r, closes)) = clock_reactor(|c| c.request_timeout = Some(Duration::from_secs(1))) else {
         return;
     };
-    {
-        let conn = r.table.conn_mut(0);
-        conn.splicing = true;
-        conn.splice_remaining = 1 << 20;
-    }
-    r.arm_splice_deadline(0, 0).expect("arm");
-    r.cancel_splice_deadline(0, 0).expect("body done");
-    // The next body on the same connection.
-    r.table.conn_mut(0).splice_remaining = 1 << 20;
-    r.arm_splice_deadline(0, 0).expect("the successor's watchdog");
-    assert!(r.table.conn(0).splice_deadline_armed, "armed again");
+    let read = pack(Op::RecvBody, 0, 0);
+    arm_body_read(&mut r);
+    assert!(r.sweep_armed, "a deadline arms the sweep");
+    r.now += SEC / 2;
+    r.on_sweep().expect("sweep");
+    assert_eq!(cancels_of(&r, read), 0, "a read inside its clock is cancelled");
+    assert!(r.sweep_armed, "the sweep stopped watching a live deadline");
+    r.now += SEC;
+    r.on_sweep().expect("sweep");
+    assert_eq!(cancels_of(&r, read), 1, "a read past its clock is not cancelled");
+    r.on_sweep().expect("sweep");
+    assert_eq!(cancels_of(&r, read), 1, "a read already cancelled is cancelled again");
+    assert!(!r.sweep_armed, "the sweep runs on with nothing left to watch");
+    r.on_recv_complete(0, 0, -libc::ECANCELED, Op::RecvBody)
+        .expect("complete");
+    assert_eq!(*closes.borrow(), [CloseReason::RequestTimeout]);
+}
 
-    r.on_splice_deadline(0, 0, -libc::ETIME).expect("stale expiry");
+/// A cancelled exact read that had consumed bytes completes short, just as a FIN in the middle of a frame does. When
+/// the sweep's flag is set, the read resumes from where it stopped with a fresh clock. Without the flag, it is the
+/// truncation it looks like.
+#[cfg(feature = "net-server")]
+#[test]
+fn a_read_cut_off_by_its_clock_resumes_and_a_truncated_one_closes() {
+    let request = |c: &mut CoreConfig| c.request_timeout = Some(Duration::from_secs(1));
+    let Some((mut r, closes)) = clock_reactor(request) else {
+        return;
+    };
+    arm_body_read(&mut r);
+    r.now += 2 * SEC;
+    r.on_sweep().expect("sweep");
+    let before = r.engine.staged_sqes().len();
+    r.on_recv_complete(0, 0, 5, Op::RecvBody).expect("short");
     assert!(
-        r.table.conn(0).splice_deadline_armed,
-        "the successor's watchdog was disarmed by its predecessor"
+        closes.borrow().is_empty(),
+        "a read cut off by its clock closed: {closes:?}"
     );
+    let resumed: Vec<_> = r.engine.staged_sqes()[before..]
+        .iter()
+        .filter(|sqe| sqe.user_data == pack(Op::RecvBody, 0, 0))
+        .map(|sqe| sqe.len)
+        .collect();
+    assert_eq!(resumed, [11], "the read resumes for what it still wants");
+    let conn = r.table.conn(0);
+    assert!(
+        conn.recving && !conn.recv_timed_out,
+        "the resumed read is not armed afresh"
+    );
+    assert_eq!(conn.recv_due, r.now + SEC, "the resumed read runs on the old clock");
+
+    let (mut r, closes) = clock_reactor(request).expect("ring was available");
+    arm_body_read(&mut r);
+    r.on_recv_complete(0, 0, 5, Op::RecvBody).expect("short");
+    assert_eq!(*closes.borrow(), [CloseReason::TruncatedMessage]);
+}
+
+/// A read that completes in full while the sweep cancels it was not cut off. Its completion clears the flag, and the
+/// cancel finds nothing.
+#[cfg(feature = "net-server")]
+#[test]
+fn a_read_that_completes_as_its_clock_runs_out_is_not_cut_off() {
+    let Some((mut r, closes)) = clock_reactor(|c| c.request_timeout = Some(Duration::from_secs(1))) else {
+        return;
+    };
+    arm_body_read(&mut r);
+    r.now += 2 * SEC;
+    r.on_sweep().expect("sweep");
+    assert!(matches!(
+        r.on_recv_complete(0, 0, 16, Op::RecvBody).expect("whole"),
+        RecvStep::Deliver
+    ));
+    assert!(!r.table.conn(0).recv_timed_out, "the mark outlived the read it was for");
+    assert!(closes.borrow().is_empty(), "{closes:?}");
+}
+
+/// An idle read on a connection that owes its peer a reply is not really idle, so its clock starts again. Once nothing
+/// is owed, the clock runs out and the read closes the connection as an idle timeout.
+#[cfg(feature = "net-server")]
+#[test]
+fn an_idle_read_that_owes_a_reply_is_not_idle() {
+    let Some((mut r, closes)) = clock_reactor(|c| c.idle_timeout = Some(Duration::from_secs(1))) else {
+        return;
+    };
+    let read = pack(Op::RecvHeader, 0, 0);
+    r.submit_recv(0, 0, Op::RecvHeader, 4, true, false, false).expect("arm");
+    assert!(r.table.conn(0).recv_idle, "a header read with nothing buffered is idle");
+    r.table.conn_mut(0).outstanding = 1;
+    r.now += 2 * SEC;
+    r.on_sweep().expect("sweep");
+    assert_eq!(cancels_of(&r, read), 0, "a read owed a reply was reaped as idle");
+    assert_eq!(
+        r.table.conn(0).recv_due,
+        r.now + SEC,
+        "its idle clock did not start again"
+    );
+    r.table.conn_mut(0).outstanding = 0;
+    r.now += 2 * SEC;
+    r.on_sweep().expect("sweep");
+    assert_eq!(cancels_of(&r, read), 1, "an idle read past its clock is not cancelled");
+    r.on_recv_complete(0, 0, -libc::ECANCELED, Op::RecvHeader)
+        .expect("complete");
+    assert_eq!(*closes.borrow(), [CloseReason::IdleTimeout]);
+}
+
+/// A send that reaches the peer restarts the idle clock of a read parked in the meantime. The connection then gets a
+/// full idle period after its last reply, not one measured from when the read was armed.
+#[cfg(feature = "net-server")]
+#[test]
+fn a_send_starts_the_idle_clock_again() {
+    let Some((mut r, _closes)) = clock_reactor(|c| c.idle_timeout = Some(Duration::from_secs(1))) else {
+        return;
+    };
+    r.submit_recv(0, 0, Op::RecvHeader, 4, true, false, false).expect("arm");
+    r.table.conn_mut(0).enqueue_reply(b"reply".to_vec());
+    r.submit_send(0, 0).expect("send");
+    r.now += SEC * 9 / 10;
+    r.on_send_complete(0, 0, 5).expect("sent");
+    assert_eq!(r.table.conn(0).recv_due, r.now + SEC);
+}
+
+/// A message's receipt budget starts at its first read. A later read does not restart it, and delivery retires it. A
+/// budget that runs past its deadline closes the connection as a receipt timeout.
+#[cfg(feature = "net-server")]
+#[test]
+fn a_receipt_budget_runs_from_a_messages_first_read_to_its_delivery() {
+    let Some((mut r, closes)) = clock_reactor(|c| c.max_receipt_time = Some(Duration::from_secs(1))) else {
+        return;
+    };
+    // Chunk reads of one message in progress, armed the way a `More` scan arms them.
+    let chunk = |r: &mut Reactor<()>| {
+        r.submit_recv(0, 0, Op::RecvHeader, 64, false, false, true)
+            .expect("arm")
+    };
+    chunk(&mut r);
+    let first = r.table.conn(0).receipt_due;
+    assert_eq!(first, r.now + SEC);
+    r.on_recv_complete(0, 0, 1, Op::RecvHeader).expect("a byte");
+    r.now += SEC / 2;
+    chunk(&mut r);
+    assert_eq!(
+        r.table.conn(0).receipt_due,
+        first,
+        "a later read of the message restarted its budget"
+    );
+    r.retire_receipt(0);
+    assert_eq!(r.table.conn(0).receipt_due, 0, "delivery left the budget running");
+    r.on_recv_complete(0, 0, 1, Op::RecvHeader).expect("a byte");
+    chunk(&mut r);
+    assert_eq!(
+        r.table.conn(0).receipt_due,
+        r.now + SEC,
+        "the next message has no budget of its own"
+    );
+    r.now += 2 * SEC;
+    r.on_sweep().expect("sweep");
+    assert_eq!(*closes.borrow(), [CloseReason::ReceiptTimeout]);
+}
+
+/// A send whose clock has run out is cancelled by its own `user_data`. The cancelled send then closes the connection as
+/// a send timeout.
+#[cfg(feature = "net-server")]
+#[test]
+fn a_send_whose_clock_ran_out_closes_as_a_send_timeout() {
+    let Some((mut r, closes)) = clock_reactor(|c| c.send_timeout = Some(Duration::from_secs(1))) else {
+        return;
+    };
+    r.table.conn_mut(0).enqueue_reply(b"reply".to_vec());
+    r.submit_send(0, 0).expect("send");
+    r.now += 2 * SEC;
+    r.on_sweep().expect("sweep");
+    assert_eq!(cancels_of(&r, pack(Op::Send, 0, 0)), 1);
+    r.on_send_complete(0, 0, -libc::ECANCELED).expect("complete");
+    assert_eq!(*closes.borrow(), [CloseReason::SendTimeout]);
 }
 
 const MAX: usize = 1024 * 1024;
@@ -432,428 +601,4 @@ fn a_send_carries_iosqe_async_only_for_its_own_class() {
         let flags = staged_send_flags(wrong).expect("ring was available");
         assert_eq!(flags & IOSQE_ASYNC, 0, "a send must stay unflagged under {wrong:?}");
     }
-}
-
-/// A reactor that sends gathers of 64 bytes and up zero-copy, with one connection at slot 0 whose peer is `peer`.
-#[cfg(feature = "net-server")]
-fn zero_copy_reactor(peer: ClientAddr, max_send_coalesce: usize) -> Option<Reactor<()>> {
-    let mut r = reactor_with_peer(None, None, ForceAsync::empty(), peer, max_send_coalesce)?;
-    r.cfg.zc_threshold = 64;
-    r.cfg.zc_max_pinned = 1 << 20;
-    r.cfg.zc_linger = Duration::from_secs(1);
-    Some(r)
-}
-
-#[cfg(feature = "net-server")]
-fn tcp_peer() -> ClientAddr {
-    ClientAddr::Inet("127.0.0.1:1".parse::<std::net::SocketAddr>().unwrap())
-}
-
-/// The send SQE a zero-copy reactor stages once `prepare` has set its connection up, `None` without io_uring.
-#[cfg(feature = "net-server")]
-fn first_send(peer: ClientAddr, coalesce: usize, prepare: impl FnOnce(&mut Reactor<()>)) -> Option<IoUringSqe> {
-    let mut r = zero_copy_reactor(peer, coalesce)?;
-    prepare(&mut r);
-    r.submit_send(0, 0).expect("stage the send");
-    Some(r.engine.staged_sqe(0))
-}
-
-/// A zero-copy reactor whose connection has one 100-byte zero-copy send waiting for its notification.
-#[cfg(feature = "net-server")]
-fn one_zero_copy_send_owed() -> Option<Reactor<()>> {
-    let mut r = zero_copy_reactor(tcp_peer(), 1)?;
-    r.table.conn_mut(0).enqueue_reply(vec![7; 100]);
-    r.submit_send(0, 0).expect("stage the send");
-    r.on_send_zc_complete(0, 0, 100, IORING_CQE_F_MORE).expect("the result");
-    assert_eq!((r.zc_pinned, r.zc_owed), (100, 1));
-    Some(r)
-}
-
-#[cfg(feature = "net-server")]
-#[test]
-fn zero_copy_is_staged_only_above_the_threshold_on_plain_tcp() {
-    let Some(sqe) = first_send(tcp_peer(), 1, |r| r.table.conn_mut(0).enqueue_reply(vec![7; 100])) else {
-        return;
-    };
-    assert_eq!(sqe.opcode, IORING_OP_SEND_ZC);
-    assert_eq!(sqe.ioprio, IORING_SEND_ZC_REPORT_USAGE);
-    assert_eq!(
-        sqe.user_data,
-        pack(Op::SendZc, 0, 0),
-        "the sequence rides in the generation field"
-    );
-    assert_eq!((sqe.addr3, sqe.pad2), (0, 0), "io_send_zc_prep refuses either");
-    assert_eq!(sqe.op_flags, (libc::MSG_WAITALL | libc::MSG_NOSIGNAL) as u32);
-    let gather = first_send(tcp_peer(), 8, |r| {
-        r.table.conn_mut(0).enqueue_reply(vec![7; 50]);
-        r.table.conn_mut(0).enqueue_reply(vec![8; 50]);
-    })
-    .expect("ring was available");
-    assert_eq!(gather.opcode, IORING_OP_SENDMSG_ZC, "a gather of 100 bytes");
-
-    // Each of these keeps the SQE a server without zero-copy stages.
-    let copies = |sqe: IoUringSqe, why: &str| {
-        assert_eq!(sqe.opcode, IORING_OP_SEND, "{why}");
-        assert_eq!(sqe.ioprio, 0, "{why}");
-        assert_eq!(sqe.user_data, pack(Op::Send, 0, 0), "{why}");
-    };
-    let reply = |r: &mut Reactor<()>| r.table.conn_mut(0).enqueue_reply(vec![7; 100]);
-    copies(
-        first_send(tcp_peer(), 1, |r| r.table.conn_mut(0).enqueue_reply(vec![7; 63])).unwrap(),
-        "below the threshold",
-    );
-    copies(
-        first_send(ClientAddr::Unix { cred: None }, 1, reply).unwrap(),
-        "an AF_UNIX peer",
-    );
-    copies(
-        first_send(tcp_peer(), 1, |r| {
-            r.table.conn_mut(0).install_ktls();
-            reply(r);
-        })
-        .unwrap(),
-        "kTLS",
-    );
-    copies(
-        first_send(tcp_peer(), 1, |r| {
-            let mut zc = Box::new(crate::net::core::conn::ZcLedger::new(1000));
-            zc.off = true;
-            r.table.conn_mut(0).zc = Some(zc);
-            reply(r);
-        })
-        .unwrap(),
-        "a connection turned back to copying",
-    );
-    copies(
-        first_send(tcp_peer(), 1, |r| {
-            r.cfg.zc_max_pinned = 99;
-            reply(r);
-        })
-        .unwrap(),
-        "past max_pinned",
-    );
-    // The reply is queued before the tail, since a PDU enqueued behind an active one is diverted into it and would
-    // leave nothing armed - which would read as a copy for the threshold's reason rather than the tail's.
-    #[cfg(feature = "uring-fs")]
-    copies(
-        first_send(tcp_peer(), 1, |r| {
-            reply(r);
-            let fd: std::os::fd::OwnedFd = std::fs::File::open("/dev/null").expect("open").into();
-            let file = crate::uring_fs::File::new(crate::sync::Arc::new(fd));
-            r.table.conn_mut(0).install_file_tail(file, 0, 20);
-        })
-        .unwrap(),
-        "a file body in flight",
-    );
-    let mut off = reactor_with_one_conn(None, None).unwrap();
-    reply(&mut off);
-    off.submit_send(0, 0).unwrap();
-    copies(off.engine.staged_sqe(0), "zero-copy off");
-}
-
-#[cfg(feature = "net-server")]
-#[test]
-fn a_refused_zero_copy_send_is_resent_with_a_copy() {
-    for (res, flags) in [
-        (-libc::EOPNOTSUPP, IORING_CQE_F_MORE),
-        (-libc::ENOMEM, IORING_CQE_F_MORE),
-        (-libc::EINVAL, 0),
-    ] {
-        let Some(mut r) = zero_copy_reactor(tcp_peer(), 1) else {
-            return;
-        };
-        r.table.conn_mut(0).enqueue_reply(vec![7; 100]);
-        r.submit_send(0, 0).unwrap();
-        r.on_send_zc_complete(0, 0, res, flags).unwrap();
-        let again = r.engine.staged_sqe(1);
-        assert_eq!(again.opcode, IORING_OP_SEND, "res {res}: not sent again with a copy");
-        assert_eq!(again.user_data, pack(Op::Send, 0, 0), "res {res}");
-        assert!(!r.table.conn(0).closing, "res {res}: a refusal closed the connection");
-        assert!(r.table.conn(0).zc.as_deref().unwrap().off, "res {res}");
-        let fallbacks = r.stats.zero_copy_fallbacks.load(std::sync::atomic::Ordering::Relaxed);
-        assert_eq!(fallbacks, 1, "res {res}");
-        assert_eq!(
-            r.zc_owed,
-            u64::from(flags != 0),
-            "res {res}: only F_MORE owes a notification"
-        );
-    }
-    // Any other failure closes, as a plain send's does.
-    let Some(mut r) = zero_copy_reactor(tcp_peer(), 1) else {
-        return;
-    };
-    r.table.conn_mut(0).enqueue_reply(vec![7; 100]);
-    r.submit_send(0, 0).unwrap();
-    r.on_send_zc_complete(0, 0, -libc::EPIPE, IORING_CQE_F_MORE).unwrap();
-    assert!(r.table.conn(0).closing);
-}
-
-#[cfg(feature = "net-server")]
-#[test]
-fn a_copy_report_turns_zero_copy_off_for_the_connection() {
-    let Some(mut r) = one_zero_copy_send_owed() else {
-        return;
-    };
-    r.on_send_zc_notif(0, 0, IORING_NOTIF_USAGE_ZC_COPIED as i32).unwrap();
-    assert_eq!((r.zc_pinned, r.zc_owed), (0, 0));
-    assert!(r.table.conn(0).zc.as_deref().unwrap().off);
-    assert_eq!(r.stats.zero_copy_copied.load(std::sync::atomic::Ordering::Relaxed), 1);
-    r.table.conn_mut(0).enqueue_reply(vec![7; 100]);
-    r.submit_send(0, 0).unwrap();
-    let next = r.engine.staged_sqes().pop().unwrap();
-    assert_eq!(
-        next.opcode, IORING_OP_SEND,
-        "a connection the kernel copies for keeps copying"
-    );
-}
-
-#[cfg(feature = "net-server")]
-#[test]
-fn a_closing_connection_holds_its_close_until_notified() {
-    let Some(mut r) = one_zero_copy_send_owed() else {
-        return;
-    };
-    let before = r.engine.staged_sqes().len();
-    r.close_conn(0, 0, CloseReason::PeerClosed).unwrap();
-    let staged = r.engine.staged_sqes().split_off(before);
-    assert!(
-        staged.iter().all(|s| s.opcode != IORING_OP_CLOSE),
-        "a CLOSE went out while the kernel may still read the pages"
-    );
-    let linger = staged
-        .iter()
-        .find(|s| s.user_data == pack(Op::ZcLinger, 0, 0))
-        .expect("the socket gets TCP_USER_TIMEOUT");
-    assert_eq!(linger.opcode, IORING_OP_URING_CMD);
-    assert_eq!(linger.off_addr2, u64::from(SOCKET_URING_OP_SETSOCKOPT));
-    let level_and_name = (libc::IPPROTO_TCP as u32 as u64) | ((libc::TCP_USER_TIMEOUT as u32 as u64) << 32);
-    assert_eq!(linger.addr, level_and_name);
-    // SAFETY: `addr3` points at the ledger's linger value, which lives while the connection does.
-    assert_eq!(
-        unsafe { *(linger.addr3 as *const u32) },
-        1000,
-        "the linger in milliseconds"
-    );
-
-    // The setsockopt reaps first: the notification is still owed, so still no CLOSE.
-    let before = r.engine.staged_sqes().len();
-    r.on_zc_linger(0, 0).unwrap();
-    assert_eq!(r.engine.staged_sqes().len(), before);
-    // The notification lets it go.
-    r.on_send_zc_notif(0, 0, 0).unwrap();
-    let close = r.engine.staged_sqes().pop().unwrap();
-    assert_eq!(close.opcode, IORING_OP_CLOSE);
-    assert_eq!(close.file_index, 1);
-}
-
-/// The reset count reports resets that went out, not resets the ring refused.
-#[cfg(feature = "net-server")]
-#[test]
-fn a_reset_the_ring_refuses_is_not_counted() {
-    use std::sync::atomic::Ordering::Relaxed;
-    let Some(mut r) = one_zero_copy_send_owed() else {
-        return;
-    };
-    assert_eq!(r.stats.zero_copy_resets.load(Relaxed), 0);
-    r.engine.stage_seam.refuse_next = true;
-    let refused = r.reset_owing();
-    assert!(matches!(refused, Err(crate::errno::Errno::EBUSY)), "{refused:?}");
-    assert_eq!(
-        r.stats.zero_copy_resets.load(Relaxed),
-        0,
-        "a reset the kernel never saw was counted"
-    );
-    r.reset_owing().expect("the reset stages");
-    assert_eq!(r.stats.zero_copy_resets.load(Relaxed), 1);
-    assert_eq!(
-        r.engine.staged_sqes().pop().expect("an SQE").user_data,
-        pack(Op::ZcReset, 0, 0)
-    );
-}
-
-/// A zero-copy reactor whose connection has two 100-byte zero-copy sends waiting for notifications, and the
-/// `user_data` of the second.
-#[cfg(feature = "net-server")]
-fn two_zero_copy_sends_waiting_for_notifications() -> Option<(Reactor<()>, u64)> {
-    let mut r = one_zero_copy_send_owed()?;
-    r.table.conn_mut(0).enqueue_reply(vec![8; 100]);
-    r.submit_send(0, 0).expect("stage the second send");
-    let second = r.engine.staged_sqes().pop().expect("the second send's SQE").user_data;
-    r.on_send_zc_complete(0, 1, 100, IORING_CQE_F_MORE)
-        .expect("the second result");
-    assert_eq!((r.zc_pinned, r.zc_owed), (200, 2));
-    Some((r, second))
-}
-
-/// A held `CLOSE` waits for the last notification and for the `TCP_USER_TIMEOUT` setsockopt, in either order.
-#[cfg(feature = "net-server")]
-#[test]
-fn a_held_close_waits_for_every_notification_and_for_the_linger() {
-    let Some((mut r, second)) = two_zero_copy_sends_waiting_for_notifications() else {
-        return;
-    };
-    // Each send carries its own sequence, or the ledger credits one notification against another send's bytes.
-    assert_eq!(
-        second,
-        pack(Op::SendZc, 0, 1),
-        "the second zero-copy send did not carry the next sequence"
-    );
-
-    // The setsockopt reaps first, then one of the two notifications: still one send owed, so still no CLOSE.
-    r.close_conn(0, 0, CloseReason::PeerClosed).expect("close");
-    r.on_zc_linger(0, 0).expect("the setsockopt");
-    let before = r.engine.staged_sqes().len();
-    r.on_send_zc_notif(0, 0, 0).expect("the first notification");
-    let staged = r.engine.staged_sqes().split_off(before);
-    assert!(
-        staged.iter().all(|s| s.opcode != IORING_OP_CLOSE),
-        "a CLOSE went out while a second send was still owed"
-    );
-    r.on_send_zc_notif(0, 1, 0).expect("the second notification");
-    assert_eq!(r.engine.staged_sqes().pop().expect("the CLOSE").opcode, IORING_OP_CLOSE);
-
-    // The other order: both notifications arrive while the setsockopt is still in flight. Nothing is owed, but the
-    // held CLOSE must come after the command that is reading the ledger's linger value.
-    let Some((mut r, _)) = two_zero_copy_sends_waiting_for_notifications() else {
-        return;
-    };
-    r.close_conn(0, 0, CloseReason::PeerClosed).expect("close");
-    let before = r.engine.staged_sqes().len();
-    r.on_send_zc_notif(0, 0, 0).expect("the first notification");
-    r.on_send_zc_notif(0, 1, 0).expect("the second notification");
-    let staged = r.engine.staged_sqes().split_off(before);
-    assert!(
-        staged.iter().all(|s| s.opcode != IORING_OP_CLOSE),
-        "a CLOSE went out with the TCP_USER_TIMEOUT setsockopt still in flight"
-    );
-    r.on_zc_linger(0, 0).expect("the setsockopt");
-    assert_eq!(r.engine.staged_sqes().pop().expect("the CLOSE").opcode, IORING_OP_CLOSE);
-}
-
-#[cfg(feature = "net-server")]
-#[test]
-fn a_stop_resets_only_the_sockets_that_still_owe() {
-    let Some(mut r) = one_zero_copy_send_owed() else {
-        return;
-    };
-    r.reset_owing().unwrap();
-    let reset = r.engine.staged_sqes().pop().unwrap();
-    assert_eq!(reset.opcode, IORING_OP_CONNECT);
-    assert_eq!(reset.user_data, pack(Op::ZcReset, 0, 0));
-    assert_eq!((reset.fd, reset.flags), (0, IOSQE_FIXED_FILE));
-    // SAFETY: `addr` is the static `AF_UNSPEC` sockaddr.
-    let family = unsafe { (*(reset.addr as *const libc::sockaddr)).sa_family };
-    assert_eq!(family, libc::AF_UNSPEC as libc::sa_family_t);
-
-    r.on_send_zc_notif(0, 0, 0).unwrap();
-    let before = r.engine.staged_sqes().len();
-    r.reset_owing().unwrap();
-    assert_eq!(
-        r.engine.staged_sqes().len(),
-        before,
-        "a socket that owes nothing was reset"
-    );
-}
-
-/// A `TCP_USER_TIMEOUT` completion for an incarnation the slot has left reaches nothing, and the completion of the
-/// current one releases the held `CLOSE`.
-#[cfg(feature = "net-server")]
-#[test]
-fn a_zero_copy_linger_for_a_past_incarnation_reaches_nothing() {
-    let Some(mut r) = one_zero_copy_send_owed() else {
-        return;
-    };
-    // The teardown holds the CLOSE and sets TCP_USER_TIMEOUT, so a linger is in flight on this incarnation.
-    r.close_conn(0, 0, CloseReason::PeerClosed).expect("hold the close");
-    assert!(r.table.conn(0).zc.as_deref().expect("the ledger").linger_inflight);
-    let stale = r.table.generation_low(0);
-
-    // The slot recycles into the state a stale linger would walk into a CLOSE: a held CLOSE, its own linger in
-    // flight, and nothing owed.
-    r.table.free(0);
-    r.table.install(0, Connection::new(tcp_peer(), (), 1));
-    let generation = r.table.generation_low(0);
-    assert_ne!(generation, stale, "the recycle must bump the generation");
-    {
-        let mut zc = Box::new(crate::net::core::conn::ZcLedger::new(1000));
-        zc.close_held = true;
-        zc.linger_inflight = true;
-        r.table.conn_mut(0).zc = Some(zc);
-    }
-
-    let before = r.engine.staged_sqes().len();
-    r.on_zc_linger(0, stale).expect("the stale linger");
-    assert_eq!(
-        r.engine.staged_sqes().len(),
-        before,
-        "a stale linger released the new connection's held CLOSE"
-    );
-    {
-        let zc = r.table.conn(0).zc.as_deref().expect("the ledger");
-        assert!(
-            zc.linger_inflight,
-            "a stale linger cleared a setsockopt still in flight"
-        );
-        assert!(zc.close_held, "a stale linger took the hold off the CLOSE");
-    }
-
-    // The control: this incarnation's own completion means the kernel has read the value, so the CLOSE may go.
-    r.on_zc_linger(0, generation).expect("this incarnation's linger");
-    {
-        let zc = r.table.conn(0).zc.as_deref().expect("the ledger");
-        assert!(!zc.linger_inflight);
-        assert!(!zc.close_held, "the hold is released as the CLOSE is staged");
-    }
-    let close = r.engine.staged_sqes().pop().expect("the CLOSE");
-    assert_eq!(close.opcode, IORING_OP_CLOSE);
-    assert_eq!(close.file_index, 1);
-}
-
-/// A zero-copy send the ring refuses owes nothing, since no completion will ever name it.
-#[cfg(feature = "net-server")]
-#[test]
-fn a_zero_copy_send_the_ring_refuses_owes_nothing() {
-    let Some(mut r) = zero_copy_reactor(tcp_peer(), 1) else {
-        return;
-    };
-    r.table.conn_mut(0).enqueue_reply(vec![7; 100]);
-    r.engine.stage_seam.refuse_next = true;
-    assert_eq!(r.submit_send(0, 0), Err(crate::errno::Errno::EBUSY));
-    assert_eq!((r.zc_owed, r.zc_pinned, r.engine.inflight), (0, 0, 0));
-    let zc = r.table.conn(0).zc.as_deref().expect("admission made the ledger");
-    assert!(!zc.owes());
-    assert_eq!(zc.admit(), Some(0), "the refused sequence is free again");
-}
-
-/// The cap counts a send's armed bytes once the ring takes it, so the next admission in the same loop sees them.
-#[cfg(feature = "net-server")]
-#[test]
-fn the_cap_counts_a_staged_zero_copy_send_before_its_result() {
-    let Some(mut r) = zero_copy_reactor(tcp_peer(), 1) else {
-        return;
-    };
-    r.cfg.zc_max_pinned = 150;
-    r.table.install(1, Connection::new(tcp_peer(), (), 1));
-    for slot in 0..2 {
-        r.table.conn_mut(slot).enqueue_reply(vec![7; 100]);
-        r.submit_send(slot, 0).expect("stage the send");
-    }
-    let ops: Vec<u8> = r.engine.staged_sqes().iter().map(|s| s.opcode).collect();
-    assert_eq!(
-        ops,
-        [IORING_OP_SEND_ZC, IORING_OP_SEND],
-        "the second send passed the cap"
-    );
-    assert_eq!((r.zc_pinned, r.zc_owed), (100, 1));
-}
-
-/// The stop drain starts the linger once only notifications are left, and also when the owed count is too high, so
-/// that a count gone wrong ends in the reset rather than in a wait with no deadline.
-#[cfg(feature = "net-server")]
-#[test]
-fn the_stop_drain_lingers_when_the_owed_count_is_too_high() {
-    use crate::net::core::reactor::zero_copy::only_notifications_left;
-    assert!(only_notifications_left(1, 1));
-    assert!(only_notifications_left(1, 2));
-    assert!(!only_notifications_left(2, 1));
 }

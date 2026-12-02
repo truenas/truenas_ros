@@ -43,7 +43,7 @@ truenas_ros = { version = "0.1", default-features = false, features = ["sync-fs"
 
 Three more are opt-in. An io_uring stack lives alongside the blocking
 bindings: `net-server` / `net-client` (stream roles over a shared reactor
-core, with kernel-TLS, splice, and peer-credential support), `http` (an
+core, with kernel-TLS and peer-credential support), `http` (an
 HTTP/1.1 codec over the server's protocol seam - a framer and a vocabulary,
 not a server; combined with `uring-fs`, its handler may also be handed the
 reactor's per-request fs facade via `protocol_fs`, so an HTTP service serves
@@ -61,11 +61,11 @@ poll loop), so no handler is ever installed and the reactors never see one.
 forked before the daemon starts threads and so has to be chosen deliberately.
 
 `uring-fs` covers opens, vectored positional I/O (`preadv2` / `pwritev2`),
-a positional read into the spare room of one buffer (`pread_spare`),
-`splice` from a pipe into a file, sync, the metadata and extended-attribute
-ops, cache advice (`fadvise`), the directory-entry family, and directory
-listing and subtree walks - off-loop through a blocking handle, or on the
-reactor thread through completion callbacks. Beyond plain syscall wrappers it
+a positional read into the spare room of one buffer (`pread_spare`), sync,
+the metadata and extended-attribute ops, cache advice (`fadvise`), the
+directory-entry family, and directory listing and subtree walks - off-loop
+through a blocking handle, or on the reactor thread through completion
+callbacks. Beyond plain syscall wrappers it
 provides what a storage
 service needs and cannot easily build itself: path resolution the caller cannot
 weaken (`open_confined`), confined `mkdir -p` (`mkdir_path`), `O_TMPFILE`
@@ -214,7 +214,6 @@ variable that CI arms, turning the skip back into a hard failure:
 | `TRUENAS_ROS_REQUIRE_IO_URING` | the io_uring suites (`test/net_*.rs`, `test/uring_fs.rs`, `test/http_live.rs`), which otherwise skip when a ring cannot be created |
 | `TRUENAS_ROS_REQUIRE_KTLS` | the kernel-TLS data path, which needs the `tls` ULP *and* an OpenSSL built with `enable-ktls` |
 | `TRUENAS_ROS_REQUIRE_PEERCRED` | `unix_peercred`, which needs Linux >= 6.18.16 |
-| `TRUENAS_ROS_REQUIRE_ZERO_COPY` | the zero-copy send tests (`test/net_server/zero_copy.rs`), which skip when the kernel refuses a zero-copy send, as it does past `RLIMIT_MEMLOCK` for a ring created without `CAP_IPC_LOCK` |
 | `TRUENAS_ROS_REQUIRE_ZFS` | the ACL suites needing a provisioned ACL-typed ZFS dataset (`test/zfs.rs`) |
 | `TRUENAS_ROS_REQUIRE_SECRETMEM` | the `secrets` tests (`test/secrets.rs`), which need `CONFIG_SECRETMEM` |
 | `TRUENAS_ROS_REQUIRE_AUDIT` | the audit tests (`test/audit.rs`), which need a `NETLINK_AUDIT` socket |

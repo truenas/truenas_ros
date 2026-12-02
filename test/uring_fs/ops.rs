@@ -2,68 +2,6 @@ use super::*;
 
 // ---------------------------------------------------------------------------
 
-/// A close-on-exec pipe, returned `(read end, write end)`. Both are plain descriptors the caller closes;
-/// `splice_from_pipe` never adopts either.
-fn pipe_pair() -> (libc::c_int, libc::c_int) {
-    let mut fds = [0 as libc::c_int; 2];
-    // SAFETY: `pipe2` writes exactly two descriptors into `fds`.
-    let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
-    assert_eq!(rc, 0, "pipe2: {}", std::io::Error::last_os_error());
-    (fds[0], fds[1])
-}
-
-/// `splice_from_pipe` moves pipe bytes into a file with no userspace buffer, honouring the destination offset - and
-/// reports a short move as a count rather than an error, which is what the resubmit contract rests on.
-///
-/// Bites three ways: drop the destination offset and the seeded bytes are overwritten at 0; leave `splice_off_in` at 0
-/// instead of -1 and the kernel refuses a pipe source with `ESPIPE`; put the pipe in `sqe.fd` instead of `splice_fd_in`
-/// and it moves nothing.
-#[test]
-fn splice_from_a_pipe_lands_at_the_offset_and_reports_short_moves() {
-    with_fs(test_cfg(), |h, me, dir, _stop| {
-        let anchor = Anchor::open(dir.as_path()).expect("anchor");
-        let f = h.open(me, &anchor, "spliced.bin", creat_rw()).expect("open");
-
-        // Seed 16 bytes so a splice at offset 4 has to land *inside* existing content: an ignored offset shows up as
-        // clobbered leading bytes.
-        let (n, _) = h.pwritev2(me, &f, vec![vec![b'.'; 16]], 0, RwFlags::empty());
-        assert_eq!(n.expect("seed"), 16);
-
-        let (rd, wr) = pipe_pair();
-        let body = b"SPLICED";
-        // SAFETY: writing our own buffer to our own pipe's write end.
-        let w = unsafe { libc::write(wr, body.as_ptr().cast(), body.len()) };
-        assert_eq!(w, body.len() as isize, "seed the pipe");
-        // Close the write end so the pipe is at EOF once drained, making both the short move and the follow-up zero
-        // deterministic.
-        // SAFETY: our own descriptor, not used again.
-        unsafe { libc::close(wr) };
-
-        // Ask for far more than the pipe holds.
-        let moved = h.splice_from_pipe(me, &f, rd, 4, 4096).expect("splice");
-        assert_eq!(
-            moved,
-            body.len() as u64,
-            "a pipe delivers what it has; short is progress, not failure"
-        );
-
-        // Drained: the next move is a clean zero, not an error.
-        let eof = h.splice_from_pipe(me, &f, rd, 11, 4096).expect("splice eof");
-        assert_eq!(eof, 0, "drained pipe with the write end closed");
-        // SAFETY: our own descriptor, not used again.
-        unsafe { libc::close(rd) };
-
-        h.fsync(me, &f).expect("fsync");
-        h.close(f).expect("close");
-
-        let disk = std::fs::read(dir.join("spliced.bin")).expect("std read");
-        assert_eq!(disk.len(), 16, "a splice inside the file cannot extend it");
-        assert_eq!(&disk[..4], b"....", "bytes before the offset are intact");
-        assert_eq!(&disk[4..11], body, "the body landed at the offset");
-        assert_eq!(&disk[11..], b".....", "bytes after are intact");
-    });
-}
-
 #[test]
 fn round_trip_write_fsync_read() {
     with_fs(test_cfg(), |h, me, dir, _stop| {

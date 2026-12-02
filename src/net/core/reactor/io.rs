@@ -1,15 +1,14 @@
-//! The core half of the per-connection request data plane: recv/send submission, the send-kick and flush-close drivers,
-//! the kTLS recv continuation, the body-splice submit/poll/deadline helpers, and the two pure recv-classification
-//! helpers. No consumer code runs here (the framer and body handler are role state), so this is fully core.
+//! The core half of the per-connection request data plane. It holds recv and send submission, the send-kick and
+//! flush-close drivers, the kTLS recv continuation, and the two pure helpers that classify recv completions. No
+//! consumer code runs here, because the framer and the body handler belong to the role.
 
 use super::Reactor;
-use crate::errno::{self, Errno};
+use crate::errno;
 use crate::net::core::conn::{Op, RecvOutcome, pack};
 use crate::net::core::handles::stat;
 use crate::net::core::protocol::{CloseReason, Framing};
 use crate::uring::force_async::ForceAsync;
 use crate::uring::sys::*;
-use std::os::fd::RawFd;
 
 /// Bytes to request per chunked (`Framing::More`) recv.
 const RECV_CHUNK: usize = 4096;
@@ -74,16 +73,6 @@ pub enum FrameStep {
         /// Body length of the framed message.
         body_len: usize,
     },
-    /// Splice the message body straight from the socket to a consumer fd (zero-copy), keeping only the `header_len`
-    /// header bytes in the buffer.
-    SpliceBody {
-        /// Header length (fully buffered).
-        header_len: usize,
-        /// Body length to splice to `fd`.
-        body_len: usize,
-        /// Consumer-owned destination fd (borrowed; e.g. a pipe write end).
-        fd: RawFd,
-    },
 }
 
 /// The shared body of [`Framing::Need`] and [`Framing::NeedInMessage`]: an exact read of `n`, with `in_message` the
@@ -113,9 +102,8 @@ fn need_step(n: usize, buffered: usize, max_request_bytes: usize, in_message: bo
 ///
 /// Pure, so it is fuzzed apart from the loop (`fuzz/fuzz_targets/framing_arithmetic.rs`) against this contract for
 /// every input. A [`FrameStep::Deliver`] has a `header_len + body_len` that does not overflow and is `<= buffered`. A
-/// placing [`FrameStep::ReadBody`] has `header_len <= buffered < header_len + body_len`. A [`FrameStep::SpliceBody`]
-/// has `buffered == header_len` and a sum that does not overflow. Any verdict that would breach a cap or overflow
-/// becomes [`FrameStep::Close`].
+/// placing [`FrameStep::ReadBody`] has `header_len <= buffered < header_len + body_len`. Any verdict that would breach
+/// a cap or overflow becomes [`FrameStep::Close`].
 pub fn frame_step(
     verdict: Framing,
     buffered: usize,
@@ -166,39 +154,6 @@ pub fn frame_step(
                 }
             }
         }
-        Framing::SpliceBody {
-            header_len,
-            body_len,
-            fd,
-        } => {
-            if header_len == 0 || body_len == 0 {
-                // A splice needs a header (the frame that triggered it) and some body to move; an empty body would
-                // splice zero bytes and misread as EOF. Use `Complete` for empty-body frames.
-                return FrameStep::Close(CloseReason::Malformed);
-            }
-            // Only the header is buffered, so only the header is bounded by the request cap; the body is spliced
-            // straight to `fd` and never enters the buffer (splicing bodies larger than `max_request_bytes` -- multi-GB
-            // streams - is the whole point).
-            if header_len > max_request_bytes {
-                return FrameStep::Close(CloseReason::TooLarge);
-            }
-            // `consume` drains `frame_len().min(buffered)` and `frame_len` is a saturating_add, so an overflowing sum
-            // can't misdrain - reject it anyway to keep the cursor arithmetic exact.
-            if header_len.checked_add(body_len).is_none() {
-                return FrameStep::Close(CloseReason::TooLarge);
-            }
-            // A well-formed splice framer reads its header with exact `Framing::Need`, so the whole header - and
-            // nothing past it - is buffered when it returns `SpliceBody`. A `More`-style over-read leaves body bytes in
-            // `buf` that can't be spliced; close rather than tear the body across buffer and socket.
-            if buffered != header_len {
-                return FrameStep::Close(CloseReason::Malformed);
-            }
-            FrameStep::SpliceBody {
-                header_len,
-                body_len,
-                fd,
-            }
-        }
     }
 }
 
@@ -223,15 +178,6 @@ pub(crate) enum SendStep {
     Pump,
 }
 
-/// The step [`Reactor::on_splice_recv_complete`] hands its role wrapper.
-#[derive(Clone, Copy)]
-pub(crate) enum SpliceStep {
-    /// Nothing more to do (closed, tearing down, EAGAIN-polled, or resubmitted).
-    Done,
-    /// The whole body spliced: pump for the next frame.
-    Pump,
-}
-
 /// The verdict [`Reactor::pump_gate`] hands the role pump: whether to consult the framer this iteration or stop (any
 /// close it needed it performed itself).
 #[derive(Clone, Copy)]
@@ -246,7 +192,7 @@ pub(crate) enum Gate {
 /// body handler); every other framing action is enacted in core.
 #[derive(Clone, Copy)]
 pub(crate) enum Enacted {
-    /// The step was fully enacted in core (read armed, closed, or spliced).
+    /// The step was fully enacted in core (read armed or closed).
     Done,
     /// The whole message is buffered: the role must deliver it, then loop.
     Deliver,
@@ -261,7 +207,29 @@ impl<U> Reactor<U> {
         conn.is_ktls() && conn.ktls_record_type() != Some(TLS_RECORD_TYPE_DATA)
     }
 
+    /// Queue `bytes` as the reply to a delivered request, and start sending if the send side is idle. The reply counts
+    /// against the read-ahead cap until it is sent. This does what [`kick_send`](Self::kick_send) does, with a single
+    /// lookup of the connection.
+    #[cfg(feature = "net-server")]
+    pub(crate) fn queue_reply(
+        &mut self,
+        slot: u32,
+        generation: u32,
+        bytes: impl Into<crate::net::core::protocol::SendBuf>,
+    ) -> errno::Result<()> {
+        let conn = self.table.conn_mut(slot);
+        conn.outstanding += 1;
+        conn.enqueue_reply(bytes);
+        // A reply that arrives behind a streaming file body is held off the send queue (`Connection::enqueue`). So
+        // check the queue itself instead of assuming the reply is on it.
+        if conn.sending || conn.closing || !conn.has_pending_send() {
+            return Ok(());
+        }
+        self.submit_send(slot, generation)
+    }
+
     /// Start sending the queued responses if the send side is idle.
+    #[inline]
     pub(crate) fn kick_send(&mut self, slot: u32, generation: u32) -> errno::Result<()> {
         let idle = {
             let conn = self.table.conn(slot);
@@ -318,150 +286,20 @@ impl<U> Reactor<U> {
         let want = conn.recv_want();
         let ptr = conn.recv_ptr();
         let addr = conn.arm_ktls_recv(ptr, want);
+        let force = self.cfg.force_async.sqe_bit(ForceAsync::RECV);
+        self.stage(pack(op, slot, generation), move |sqe| {
+            sqe.opcode = IORING_OP_RECVMSG;
+            sqe.fd = slot as i32;
+            sqe.flags = IOSQE_FIXED_FILE | force;
+            sqe.addr = addr;
+            sqe.op_flags = libc::MSG_WAITALL as u32;
+        })?;
         // SECURITY: carry the request clock onto the continuation too (see `request_timeout`) - else a kTLS peer could
         // send one record then stall and pin the slot past the initial recv's timeout.
         //
         // A continuation cancelled with partial progress re-arms with a fresh clock, so a trickling peer costs one
         // extra period per fired clock before a zero-progress cancel closes it.
-        let timeout_ts = self
-            .cfg
-            .request_timeout
-            .is_some()
-            .then_some(std::ptr::addr_of!(self.pads.request_timeout) as u64);
-        {
-            // Fresh clock pair for this recv (see `on_recv_clock`).
-            let conn = self.table.conn_mut(slot);
-            conn.recv_clock_armed = timeout_ts.is_some();
-            conn.recv_clock_fired = None;
-        }
-        let force = self.cfg.force_async.sqe_bit(ForceAsync::RECV);
-        match timeout_ts {
-            None => self.stage(pack(op, slot, generation), move |sqe| {
-                sqe.opcode = IORING_OP_RECVMSG;
-                sqe.fd = slot as i32;
-                sqe.flags = IOSQE_FIXED_FILE | force;
-                sqe.addr = addr;
-                sqe.op_flags = libc::MSG_WAITALL as u32;
-            }),
-            Some(ts) => self.stage_linked(
-                pack(op, slot, generation),
-                move |sqe| {
-                    sqe.opcode = IORING_OP_RECVMSG;
-                    sqe.fd = slot as i32;
-                    sqe.flags = IOSQE_FIXED_FILE | IOSQE_IO_LINK | force;
-                    sqe.addr = addr;
-                    sqe.op_flags = libc::MSG_WAITALL as u32;
-                },
-                pack(Op::RecvClock, slot, generation),
-                move |sqe| fill_link_timeout(sqe, ts),
-            ),
-        }
-    }
-
-    /// Submit an `IORING_OP_SPLICE` moving up to `len` body bytes from the connection's fixed socket straight to the
-    /// consumer's `fd`, a regular pipe write end. It marks the connection `splicing`, apart from `recving` because the
-    /// SQE's `fd` is the pipe, so `close_conn`'s fd-keyed cancel cannot reach it (`submit_cancel_splice` cancels it by
-    /// `user_data`).
-    ///
-    /// A socket to pipe splice cannot carry `MSG_WAITALL`, so a completion may be short and `on_splice_recv` resubmits
-    /// the remainder. A full pipe blocks the splice on an io-wq worker, never the ring, which is the backpressure.
-    ///
-    /// `first` says whether this call opens a body or continues one, which only the caller knows, since a short splice
-    /// and a readiness poll both resubmit through here. It sets the receipt budget's window mark
-    /// (`ServerConfig::receipt_window_bytes`).
-    pub(crate) fn submit_splice_recv(
-        &mut self,
-        slot: u32,
-        generation: u32,
-        fd: RawFd,
-        len: usize,
-        first: bool,
-    ) -> errno::Result<()> {
-        let ktls = {
-            let conn = self.table.conn_mut(slot);
-            conn.arm_splice(fd, len);
-            conn.splicing = true;
-            conn.ops += 1;
-            conn.is_ktls()
-        };
-        // Clamp to i32::MAX: the SQE len is u32 and the CQE res an i32 (the kernel itself clamps each splice at
-        // MAX_RW_COUNT), so a > 2 GiB body completes short and the resubmit carries the tail.
-        let chunk = len.min(i32::MAX as usize) as u32;
-        self.stage(pack(Op::SpliceRecv, slot, generation), move |sqe| {
-            sqe.opcode = IORING_OP_SPLICE;
-            // Output: the consumer's pipe write-end - a *regular* fd (not registered), so no `IOSQE_FIXED_FILE`.
-            sqe.fd = fd;
-            // Input: the connection's pool socket at `slot` - the *fixed* descriptor. `splice_fd_in` overlays
-            // `file_index`; the 0-based fixed index goes here (unlike CLOSE's 1-based `file_index`), and
-            // `SPLICE_F_FD_IN_FIXED` marks it registered.
-            sqe.file_index = slot;
-            sqe.op_flags = SPLICE_F_MOVE | SPLICE_F_FD_IN_FIXED;
-            // Both endpoints are non-seekable streams: `splice_off_in` (addr) and `off_out` (off_addr2) are both -1.
-            sqe.addr = u64::MAX;
-            sqe.off_addr2 = u64::MAX;
-            sqe.len = chunk;
-        })?;
-        // SECURITY: a kTLS splice BLOCKS on an io-wq worker awaiting the next TLS record - `tls_sw_splice_read` honors
-        // only `SPLICE_F_NONBLOCK`, which must stay unset, and never the socket's own `O_NONBLOCK`, so the plain TCP
-        // readiness poll and its clock never run. A LINK_TIMEOUT cannot cover it either, since the kernel arms one only
-        // after the head op's `issue()` returns. So a standalone watchdog bounds it, and its `ASYNC_CANCEL` does signal
-        // the io-wq worker (`__io_wq_worker_cancel` -> `__set_notify_signal`).
-        if ktls {
-            self.arm_splice_deadline(slot, generation)?;
-        }
-        // A spliced body never enters `submit_recv`, the budget's other arm site, so it is armed here. Idempotent, so a
-        // resubmit or readiness poll extends the message's budget rather than restarting it.
-        #[cfg(feature = "net-server")]
-        {
-            // The mark is where this body started, so only the opening call sets it, or no expiry could tell progress
-            // from a stall. It cannot follow the arm instead, since a header taking more than one read arms the budget
-            // in `submit_recv` and the mark would stay at the previous message's.
-            if first {
-                let conn = self.table.conn_mut(slot);
-                conn.receipt_window_mark = conn.splice_remaining;
-            }
-            self.arm_receipt_deadline(slot, generation)?;
-        }
-        // The receipt budget is a server-role bound, and it is `first`'s only reader.
-        #[cfg(not(feature = "net-server"))]
-        let _ = first;
-        Ok(())
-    }
-
-    /// Arm a one-shot `POLL_ADD` for `POLLIN` on the connection's socket after a body splice returned `-EAGAIN` (the
-    /// non-blocking pool socket was drained the moment the splice ran). Its completion (`on_splice_poll`) resubmits the
-    /// splice. The poll rides the fixed socket fd, so `close_conn`'s fd-keyed cancel reaches it (unlike the splice,
-    /// cancelled by `user_data`); it is counted as one op and marks `splice_polling` so the recv side reads busy.
-    pub(crate) fn submit_splice_poll(&mut self, slot: u32, generation: u32) -> errno::Result<()> {
-        let conn = self.table.conn_mut(slot);
-        conn.splice_polling = true;
-        conn.ops += 1;
-        let fill = move |sqe: &mut IoUringSqe| {
-            sqe.opcode = IORING_OP_POLL_ADD;
-            sqe.fd = slot as i32;
-            sqe.flags = IOSQE_FIXED_FILE;
-            // `poll32_events` overlays `op_flags`; POLLERR/POLLHUP are implicit.
-            sqe.op_flags = libc::POLLIN as u32;
-        };
-        // SECURITY: the poll is the splice's slow-loris guard. Without a bound, a peer that sends a `SpliceBody` header
-        // then stalls pins the slot forever. The request clock bounds inactivity between body segments.
-        let timeout_ts = self
-            .cfg
-            .request_timeout
-            .is_some()
-            .then_some(std::ptr::addr_of!(self.pads.request_timeout) as u64);
-        match timeout_ts {
-            None => self.stage(pack(Op::SplicePoll, slot, generation), fill),
-            Some(ts) => self.stage_linked(
-                pack(Op::SplicePoll, slot, generation),
-                move |sqe| {
-                    fill(sqe);
-                    sqe.flags |= IOSQE_IO_LINK;
-                },
-                pack(Op::LinkTimeout, slot, generation),
-                move |sqe| fill_link_timeout(sqe, ts),
-            ),
-        }
+        self.stamp_recv(slot, op, false)
     }
 
     #[allow(clippy::too_many_arguments)] // one frame step unpacked, not an API
@@ -482,8 +320,23 @@ impl<U> Reactor<U> {
         // A placed body reads into its own allocation and must not take a pool buffer. The kernel clamps a selecting
         // read to the buffer it picked (`io_ring_buffer_select`, `io_uring/kbuf.c`), so an exact read longer than one
         // would complete short of what the frame declared and close the connection as truncated.
+        // Read everything the arm depends on with one lookup. A promote moves the buffered bytes but does not change
+        // their count, so `buffered` stays valid after it. A promote happens exactly when the read outgrows the claim
+        // the connection holds.
+        #[cfg_attr(not(feature = "net-server"), allow(unused_variables))]
+        let (buffered, needs_buffer, outgrown) = {
+            let c = self.table.conn(slot);
+            #[cfg(feature = "net-server")]
+            let pooled = (
+                !place_body && c.recv_needs_buffer(),
+                !place_body && c.recv_outgrown_by(want),
+            );
+            #[cfg(not(feature = "net-server"))]
+            let pooled = (false, false);
+            (c.buffered(), pooled.0, pooled.1)
+        };
         #[cfg(feature = "net-server")]
-        let select = if !place_body && self.table.conn(slot).recv_needs_buffer() {
+        let select = if needs_buffer {
             let g = match self.recv_bufs.as_mut() {
                 // An exact read larger than one pool buffer owns its buffer instead, for the same clamp. A promote
                 // cannot cover it, since the connection holds no claim here. Reachable from `Framing::Need(n)`.
@@ -494,7 +347,7 @@ impl<U> Reactor<U> {
             if g.is_none() {
                 self.table.conn_mut(slot).set_recv_owned();
             }
-            self.sync_recv_buf_stats();
+            self.mark_buf_stats();
             g
         } else {
             None
@@ -505,18 +358,18 @@ impl<U> Reactor<U> {
         // the server accepts, a read that would overrun the one held moves what is accumulated into owned storage and
         // gives the buffer back.
         #[cfg(feature = "net-server")]
-        if !place_body {
+        if outgrown {
             self.promote_recv_buffer(slot, want);
         }
         // Idle, parked for the next request, is a header read with nothing accumulated that the framer has not marked
         // in-message (`Framing::MoreInMessage`). `buffered() == 0` alone cannot answer it, since between a streaming
         // codec's windows the buffer is empty while the request is under way.
-        let idle = op == Op::RecvHeader && !in_message && self.table.conn(slot).buffered() == 0;
+        let idle = op == Op::RecvHeader && !in_message && buffered == 0;
         // SECURITY: a message is under way, so its total-receipt budget runs from here - the one place that knows the
         // read belongs to a message already begun.
         #[cfg(feature = "net-server")]
         if !idle {
-            self.arm_receipt_deadline(slot, generation)?;
+            self.stamp_receipt(slot)?;
         }
         // Claimed at the body's declared size, so a miss records the bytes actually needed, and held, so the licence
         // survives however many maintenance ticks a slow receipt spans.
@@ -540,8 +393,10 @@ impl<U> Reactor<U> {
             let granted = conn.arm_recv(want, exact);
             // What promoted storage grew by went on its ticket, and goes on the count beside it.
             #[cfg(feature = "net-server")]
-            if let Some(pool) = self.body_pool.as_ref() {
-                pool.borrow_mut().hold(conn.recv_held_bytes() - held);
+            if let Some(grew) = std::num::NonZeroUsize::new(conn.recv_held_bytes() - held)
+                && let Some(pool) = self.body_pool.as_ref()
+            {
+                pool.borrow_mut().hold(grew.get());
             }
             if granted < want && exact {
                 // Unreachable: the promote above leaves either a claim that covers this read or no claim at all.
@@ -565,75 +420,26 @@ impl<U> Reactor<U> {
             (IORING_OP_RECV, ptr, want as u32)
         };
         let flags = if exact { libc::MSG_WAITALL as u32 } else { 0 };
-        // A recv carries one linked timeout, the idle clock when idle and the request clock for a request under way.
-        // The request clock is the slow-loris guard, since `idle_timeout` cannot fire on a connection that is not idle.
-        // It bounds an exact read's whole transfer and a chunk read's inactivity.
-        let timeout_ts = if idle && self.cfg.idle_timeout.is_some() {
-            Some(std::ptr::addr_of!(self.pads.idle_timeout) as u64)
-        } else if !idle && self.cfg.request_timeout.is_some() {
-            Some(std::ptr::addr_of!(self.pads.request_timeout) as u64)
-        } else {
-            None
-        };
-        {
-            // Fresh clock pair for this recv (see `on_recv_clock`).
-            let conn = self.table.conn_mut(slot);
-            conn.recv_clock_armed = timeout_ts.is_some();
-            conn.recv_clock_fired = None;
-            if idle {
-                // A fresh idle clock opens a new quiet interval.
-                conn.served_since_idle_arm = false;
-            }
-        }
         let force = self.cfg.force_async.sqe_bit(ForceAsync::RECV);
-        match timeout_ts {
-            None => self.stage(pack(op, slot, generation), move |sqe| {
-                sqe.opcode = opcode;
-                sqe.fd = slot as i32;
-                sqe.flags = IOSQE_FIXED_FILE | force;
-                sqe.addr = addr;
-                sqe.len = len;
-                sqe.op_flags = flags;
-                stamp_select(sqe, select);
-            }),
-            Some(ts) => self.stage_linked(
-                pack(op, slot, generation),
-                move |sqe| {
-                    sqe.opcode = opcode;
-                    sqe.fd = slot as i32;
-                    // Link the trailing timeout to this recv.
-                    sqe.flags = IOSQE_FIXED_FILE | IOSQE_IO_LINK | force;
-                    sqe.addr = addr;
-                    sqe.len = len;
-                    sqe.op_flags = flags;
-                    stamp_select(sqe, select);
-                },
-                pack(Op::RecvClock, slot, generation),
-                move |sqe| fill_link_timeout(sqe, ts),
-            ),
-        }
+        self.stage(pack(op, slot, generation), move |sqe| {
+            sqe.opcode = opcode;
+            sqe.fd = slot as i32;
+            sqe.flags = IOSQE_FIXED_FILE | force;
+            sqe.addr = addr;
+            sqe.len = len;
+            sqe.op_flags = flags;
+            stamp_select(sqe, select);
+        })?;
+        self.stamp_recv(slot, op, idle)
     }
 
     pub(crate) fn submit_send(&mut self, slot: u32, generation: u32) -> errno::Result<()> {
         let conn = self.table.conn_mut(slot);
-        let armed = conn.arm_send();
+        conn.arm_send();
         conn.sending = true;
         conn.ops += 1;
         let single = conn.send_single();
         let ktls = conn.is_ktls();
-        // The threshold is `usize::MAX` when zero-copy is off.
-        #[cfg(feature = "net-server")]
-        let zc = if armed >= self.cfg.zc_threshold {
-            self.admit_zero_copy(slot, armed)
-        } else {
-            None
-        };
-        #[cfg(not(feature = "net-server"))]
-        let zc: Option<u32> = {
-            let _ = armed;
-            None
-        };
-        let conn = self.table.conn_mut(slot);
         // SECURITY: over kTLS, a positive send completion is NOT delivery, and this reactor cannot make it one.
         //
         // Records can still sit in the TLS layer's `tx_list`, and the teardown's `SHUT_RDWR` is not a TLS operation, so
@@ -651,72 +457,40 @@ impl<U> Reactor<U> {
             (libc::MSG_WAITALL | libc::MSG_NOSIGNAL) as u32
         };
         let force = self.cfg.force_async.sqe_bit(ForceAsync::SEND);
-        // A zero-copy send carries its sequence in place of the generation, and its notification brings it back.
-        let user_data = match zc {
-            Some(seq) => pack(Op::SendZc, slot, seq),
-            None => pack(Op::Send, slot, generation),
-        };
+        let user_data = pack(Op::Send, slot, generation);
         let fill = move |sqe: &mut IoUringSqe| {
             match single {
                 Some((ptr, len)) => {
-                    sqe.opcode = if zc.is_some() {
-                        IORING_OP_SEND_ZC
-                    } else {
-                        IORING_OP_SEND
-                    };
+                    sqe.opcode = IORING_OP_SEND;
                     sqe.addr = ptr;
                     sqe.len = len;
                 }
                 None => {
-                    sqe.opcode = if zc.is_some() {
-                        IORING_OP_SENDMSG_ZC
-                    } else {
-                        IORING_OP_SENDMSG
-                    };
+                    sqe.opcode = IORING_OP_SENDMSG;
                     sqe.addr = msg;
                 }
-            }
-            if zc.is_some() {
-                sqe.ioprio = IORING_SEND_ZC_REPORT_USAGE;
             }
             sqe.fd = slot as i32;
             sqe.flags = IOSQE_FIXED_FILE | force;
             sqe.op_flags = flags;
         };
-        let send_ts = (self.cfg.send_timeout.is_some()).then_some(std::ptr::addr_of!(self.pads.send_timeout) as u64);
-        let staged = match send_ts {
-            None => self.stage(user_data, fill),
-            // Stall guard: a linked timeout cancels a send that sits with no progress for `send_timeout` (a peer that
-            // stopped reading). On a cancelled partial send the CQE carries the progress made, so a slow-but-draining
-            // peer resets the clock via the re-submit path.
-            Some(ts) => self.stage_linked(
-                user_data,
-                move |sqe| {
-                    fill(sqe);
-                    sqe.flags |= IOSQE_IO_LINK;
-                },
-                pack(Op::LinkTimeout, slot, generation),
-                move |sqe| fill_link_timeout(sqe, ts),
-            ),
-        };
-        // Only a send the ring took is owed. No completion of this send can reap before this line.
-        #[cfg(feature = "net-server")]
-        if let (Ok(()), Some(seq)) = (&staged, zc) {
-            self.commit_zero_copy(slot, seq, armed);
-        }
-        staged
+        self.stage(user_data, fill)?;
+        // The sweep cancels a send that makes no progress for `send_timeout`, such as a send to a peer that stopped
+        // reading. A cancelled send that made some progress completes with that progress, and the re-submit gets a
+        // fresh deadline. A peer that reads slowly but steadily is therefore not cut off.
+        self.stamp_send(slot)
     }
 
-    /// Classify a short-positive exact recv completion: `fired` is whether the recv's linked clock reported `-ETIME`. A
-    /// drain/stop cancel wins first (`begin_drain`'s ASYNC_CANCEL also produces short-positive completions -- same
-    /// `io_sendrecv_fail` path - but never a fired clock); a fired clock maps exactly like a zero-progress cancel;
-    /// anything else is the peer's FIN mid-frame.
+    /// Classify an exact recv that completed short with a positive count. `fired` says whether the sweep cancelled the
+    /// recv because its clock ran out. A drain or stop wins first. `begin_drain`'s ASYNC_CANCEL also produces short
+    /// positive completions through the same `io_sendrecv_fail` path, but it never sets the flag. A fired clock maps
+    /// exactly like a cancel that made no progress. Anything else is the peer's FIN in the middle of a frame.
     pub(crate) fn short_recv_reason(&self, fired: bool, was_idle: bool) -> CloseReason {
         if self.draining || self.stopping() {
             return CloseReason::ShuttingDown;
         }
         if fired {
-            return self.recv_close_reason(-libc::ECANCELED, was_idle);
+            return self.recv_close_reason(-libc::ECANCELED, was_idle, true);
         }
         CloseReason::TruncatedMessage
     }
@@ -752,86 +526,16 @@ impl<U> Reactor<U> {
         let addr = conn.recv_ptr();
         // No buffer select: the partial bytes already landed in the storage the connection now holds (the claim the
         // short completion adopted, its owned buffer, or a placed body), and the remainder must land right behind them.
-        let timeout_ts = self
-            .cfg
-            .request_timeout
-            .is_some()
-            .then_some(std::ptr::addr_of!(self.pads.request_timeout) as u64);
-        {
-            // Fresh clock pair for this recv (see `on_recv_clock`).
-            let conn = self.table.conn_mut(slot);
-            conn.recv_clock_armed = timeout_ts.is_some();
-            conn.recv_clock_fired = None;
-        }
         let force = self.cfg.force_async.sqe_bit(ForceAsync::RECV);
-        match timeout_ts {
-            None => self.stage(pack(op, slot, generation), move |sqe| {
-                sqe.opcode = IORING_OP_RECV;
-                sqe.fd = slot as i32;
-                sqe.flags = IOSQE_FIXED_FILE | force;
-                sqe.addr = addr;
-                sqe.len = want as u32;
-                sqe.op_flags = libc::MSG_WAITALL as u32;
-            }),
-            Some(ts) => self.stage_linked(
-                pack(op, slot, generation),
-                move |sqe| {
-                    sqe.opcode = IORING_OP_RECV;
-                    sqe.fd = slot as i32;
-                    sqe.flags = IOSQE_FIXED_FILE | IOSQE_IO_LINK | force;
-                    sqe.addr = addr;
-                    sqe.len = want as u32;
-                    sqe.op_flags = libc::MSG_WAITALL as u32;
-                },
-                pack(Op::RecvClock, slot, generation),
-                move |sqe| fill_link_timeout(sqe, ts),
-            ),
-        }
-    }
-
-    /// A recv's linked clock reaped (`Op::RecvClock`), `-ETIME` when it fired and cancelled its recv, `-ECANCELED` when
-    /// the recv completed first. Not counted in `conn.ops`. It resolves a parked short-positive recv
-    /// (`recv_close_stash`) or records the outcome for a recv CQE later in this batch, and is inert on a closing slot.
-    pub(crate) fn on_recv_clock(&mut self, slot: u32, generation: u32, res: i32) -> errno::Result<()> {
-        if !self.table.slot_matches_cqe(slot, generation) {
-            return Ok(());
-        }
-        let fired = res == -libc::ETIME;
-        let (was_idle, op) = {
-            let conn = self.table.conn_mut(slot);
-            if conn.teardown_owns_slot() {
-                // Torn down by another path while the stash waited (the close already ran with that path's reason), or
-                // a flush-close arrived meanwhile - its farewell flush owns the teardown, and a recv-side reason must
-                // not preempt it.
-                conn.recv_close_stash = None;
-                return Ok(());
-            }
-            match conn.recv_close_stash.take() {
-                Some(stash) => stash,
-                None => {
-                    // No recv is parked on this clock, so record only a genuine expiry, for a recv still in flight. A
-                    // `-ECANCELED` is the recv having won its link or a stale clock from a kTLS `Again` continuation,
-                    // and recording it would misread a real timeout as a truncation.
-                    //
-                    // A stale `-ETIME` cannot be told apart, since a clock firing as its recv completes in full posts
-                    // `-ETIME` with nothing cancelled (`io_req_task_link_timeout`, `io_uring/timeout.c:340-343`). It
-                    // misreads only a short positive on the next recv, never a zero-progress close, and the next arm
-                    // resets it.
-                    if fired {
-                        conn.recv_clock_fired = Some(true);
-                    }
-                    return Ok(());
-                }
-            }
-        };
-        // The parked short-positive recv resolves now, and never re-pumps (see the `on_recv` `res > 0` branch): a
-        // request-clock expiry on an active transfer resumes the read - the cursor advanced before the stash - and
-        // every other outcome closes.
-        if self.exact_partial_continues(slot, fired, was_idle) {
-            return self.resubmit_exact_recv(slot, generation, op);
-        }
-        let reason = self.short_recv_reason(fired, was_idle);
-        self.close_conn(slot, generation, reason)
+        self.stage(pack(op, slot, generation), move |sqe| {
+            sqe.opcode = IORING_OP_RECV;
+            sqe.fd = slot as i32;
+            sqe.flags = IOSQE_FIXED_FILE | force;
+            sqe.addr = addr;
+            sqe.len = want as u32;
+            sqe.op_flags = libc::MSG_WAITALL as u32;
+        })?;
+        self.stamp_recv(slot, op, false)
     }
 
     /// Hand back a file-body buffer whose pump read will not queue it.
@@ -851,7 +555,7 @@ impl<U> Reactor<U> {
                 pool.release(bid);
             }
         }
-        self.sync_recv_buf_stats();
+        self.mark_buf_stats();
     }
 
     /// Answer a recv that found the pool dry (`-ENOBUFS`). Returns whether the caller should re-pump now. `false` means
@@ -869,13 +573,13 @@ impl<U> Reactor<U> {
         // kernel sees.
         let grew = self.recv_bufs.as_mut().is_some_and(|p| p.grow(0));
         if grew {
-            self.sync_recv_buf_stats();
+            self.mark_buf_stats();
             return Ok(true);
         }
         if self.recv_bufs.is_some() && self.cfg.recv_shortage_retry.is_some() {
             // Parking waits for pool buffers to come home, so a shortage with no pool behind it takes the owned
             // fallback below, though only a pooled server's buffer-select recv completes `-ENOBUFS`.
-            self.sync_recv_buf_stats();
+            self.mark_buf_stats();
             stat!(self, recv_shortage_parks);
             let conn = self.table.conn_mut(slot);
             if conn.recv_retry_armed {
@@ -891,27 +595,8 @@ impl<U> Reactor<U> {
             return Ok(false);
         }
         self.table.conn_mut(slot).set_recv_owned();
-        self.sync_recv_buf_stats();
+        self.mark_buf_stats();
         Ok(true)
-    }
-
-    /// Whether a connection other than `slot` is currently splicing a body to `fd` - the destination-sharing refusal
-    /// ([`CloseReason::SpliceFdInUse`]).
-    ///
-    /// `splice_fd` means something only while `splicing` or `splice_polling` is set, since it keeps its last value. The
-    /// scan covers every state that owns a `Connection`, not just `Serving`, since a miss interleaves two bodies on one
-    /// pipe.
-    pub(crate) fn splice_fd_in_use(&self, slot: u32, fd: RawFd) -> bool {
-        use crate::net::core::table::SlotState;
-        self.table.iter().any(|(i, e)| {
-            if i == slot {
-                return false;
-            }
-            let (SlotState::Serving(c) | SlotState::Detaching(c) | SlotState::Detached(c)) = &e.state else {
-                return false;
-            };
-            (c.splicing || c.splice_polling) && c.splice_fd == fd
-        })
     }
 
     /// Hand back a pool buffer the next read has outgrown, so the read can be armed against storage that fits.
@@ -932,14 +617,28 @@ impl<U> Reactor<U> {
         if let Some(pool) = self.recv_bufs.as_mut() {
             pool.release(claim.bid);
         }
-        self.sync_recv_buf_stats();
+        self.mark_buf_stats();
     }
 
-    /// Republish the pool gauges. Called wherever the pool's lend count or group count can have moved - the numbers are
-    /// cheap (a sum over a handful of groups) and a gauge that is only mostly current is worse than none, since the
-    /// property it reports is "settles to zero".
+    /// Mark that a pool's lend count or group count changed. The gauges are published once per loop turn
+    /// ([`publish_buf_stats`](Self::publish_buf_stats)) instead of at each change, because a request makes several
+    /// changes.
     #[cfg(feature = "net-server")]
-    pub(crate) fn sync_recv_buf_stats(&self) {
+    #[inline]
+    pub(crate) fn mark_buf_stats(&self) {
+        self.bufs_dirty.set(true);
+    }
+
+    /// Publish the pool gauges if a pool changed since the last publish. This runs at the end of every loop turn, after
+    /// the stop drain, at the maintenance tick, and before the close hook. A reader on the loop thread therefore sees
+    /// exact values, and a reader on another thread sees values at most one turn old. Any new code that changes a pool
+    /// must still mark the gauges. A gauge that is only mostly current is worse than none, because what it reports is
+    /// that the count settles to zero.
+    #[cfg(feature = "net-server")]
+    pub(crate) fn publish_buf_stats(&self) {
+        if !self.bufs_dirty.replace(false) {
+            return;
+        }
         #[cfg_attr(not(all(feature = "net-server", feature = "uring-fs")), allow(unused_mut))]
         let (mut lent, mut total) = match self.recv_bufs.as_ref() {
             Some(p) => (u64::from(p.lent()), u64::from(p.allocated())),
@@ -960,13 +659,34 @@ impl<U> Reactor<U> {
             .store(total, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Hand a connection's recv buffer back once nothing is buffered.
+    /// Drop the delivered message from the connection's buffer ([`Connection::consume`]). Then give the recv buffer
+    /// back if nothing is left in it.
     ///
-    /// Called after every consume: the point of the pool is that a keep-alive connection waiting for its next request
-    /// holds no buffer, and this is where that happens.
+    /// This runs after every delivery. The pool exists so that a keep-alive connection waiting for its next request
+    /// holds no buffer, and this is where the buffer goes back.
+    ///
+    /// [`Connection::consume`]: crate::net::core::conn::Connection::consume
+    /// [`Connection::consume`]: crate::net::core::conn::Connection::consume
     #[cfg(feature = "net-server")]
-    pub(crate) fn release_recv_buffer(&mut self, slot: u32) {
-        let (claim, surplus) = self.table.conn_mut(slot).release_recv_buf();
+    pub(crate) fn consume_and_release(&mut self, slot: u32) {
+        let conn = self.table.conn_mut(slot);
+        conn.consume();
+        let parts = conn.release_recv_buf();
+        self.give_back_recv_buf(parts);
+    }
+
+    /// Return the storage that [`Connection::release_recv_buf`] gave up to the pools it came from.
+    ///
+    /// [`Connection::release_recv_buf`]: crate::net::core::conn::Connection::release_recv_buf
+    #[cfg(feature = "net-server")]
+    #[allow(clippy::type_complexity)] // the tuple `release_recv_buf` returns
+    fn give_back_recv_buf(
+        &mut self,
+        (claim, surplus): (
+            Option<crate::net::core::conn::RecvClaim>,
+            Option<(Vec<u8>, crate::net::core::conn::Ticket)>,
+        ),
+    ) {
         if let Some(pool) = self.body_pool.as_ref() {
             // A delivered placed body's licence is potted by the delivery itself, before its handler runs
             // (`deliver_one`). Promoted storage comes home with the message that outgrew the pool buffer - licence
@@ -981,7 +701,7 @@ impl<U> Reactor<U> {
         if let Some(pool) = self.recv_bufs.as_mut() {
             pool.release(claim.bid);
         }
-        self.sync_recv_buf_stats();
+        self.mark_buf_stats();
     }
 
     /// Adopt the pool buffer a completion selected, if it carried one.
@@ -1010,10 +730,10 @@ impl<U> Reactor<U> {
         // comes too late to do.
         if !self.table.slot_matches_cqe(slot, generation) {
             pool.release(bid);
-            self.sync_recv_buf_stats();
+            self.mark_buf_stats();
             return true;
         }
-        self.sync_recv_buf_stats();
+        self.mark_buf_stats();
         self.table
             .conn_mut(slot)
             .install_recv_buf(crate::net::core::conn::RecvClaim { bid, ptr, cap });

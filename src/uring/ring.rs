@@ -8,10 +8,8 @@
 //! pointers into the mmap. Under `--cfg loom` the same accessors run against owned `loom` atomics and `UnsafeCell`
 //! arrays, so `loom_tests` explores the user and kernel interleavings and flags any unsynchronized SQE or CQE access.
 
-use super::personality::{RingGate, SelfRegistrar};
 use super::sys::*;
 use crate::errno::{self, Errno};
-use crate::sync::Arc;
 use std::mem::size_of;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::ptr;
@@ -549,10 +547,8 @@ impl Ring {
 
         let rings = SqCqRings::new(&p, maps.sq_ring, maps.cq_ring, maps.sqes);
 
-        let gate = RingGate::new(fd.as_raw_fd());
         Ok(Ring {
             fd,
-            gate,
             sq_ring: maps.sq_ring,
             sq_ring_len: maps.sq_ring_len,
             cq_ring: maps.cq_ring,
@@ -569,11 +565,6 @@ impl Ring {
     /// The raw ring fd (for `io_uring_register`).
     pub(crate) fn raw_fd(&self) -> RawFd {
         self.fd.as_raw_fd()
-    }
-
-    /// A handle that registers a calling thread's credentials on this ring from any thread, until the ring drops.
-    pub(crate) fn self_registrar(&self) -> SelfRegistrar {
-        SelfRegistrar::new(Arc::clone(&self.gate))
     }
 
     /// Bound the io-wq workers for bounded work of this ring's tasks to `bounded`, 0 leaving it as it is, and give back
@@ -599,10 +590,9 @@ impl Ring {
         register_file_update(self.raw_fd(), slot, -1)
     }
 
-    /// Install a connected socket `fd` into the pool at `slot`: a client's connection, or a socket a server adopts. A
-    /// server's accepts fill the pool by multishot-accept auto-allocation instead. The kernel takes its own reference,
-    /// so `fd` may be closed after this returns.
-    #[cfg(any(feature = "net-client", feature = "net-server", feature = "uring-fs"))]
+    /// Install a connected socket `fd` into the pool at `slot` (client-side; the server's pool fills via
+    /// multishot-accept auto-allocation). The kernel takes its own reference, so `fd` may be closed after this returns.
+    #[cfg(any(feature = "net-client", feature = "uring-fs"))]
     pub(crate) fn install_file(&self, slot: u32, fd: RawFd) -> errno::Result<()> {
         register_file_update(self.raw_fd(), slot, fd)
     }
@@ -740,15 +730,25 @@ impl Ring {
         timeout: Option<std::time::Duration>,
     ) -> errno::Result<()> {
         let fd = self.raw_fd();
-        let enter = |to_submit| match timeout {
-            Some(t) => io_uring_enter_timeout(fd, to_submit, min_complete, IORING_ENTER_GETEVENTS, t),
-            None => io_uring_enter(fd, to_submit, min_complete, IORING_ENTER_GETEVENTS),
-        };
+        // This is a function rather than a closure. A closure called from both enters below stays out of line, which
+        // costs a call on every loop turn.
+        #[inline(always)]
+        fn enter(
+            fd: RawFd,
+            to_submit: u32,
+            min_complete: u32,
+            timeout: Option<std::time::Duration>,
+        ) -> errno::Result<u32> {
+            match timeout {
+                Some(t) => io_uring_enter_timeout(fd, to_submit, min_complete, IORING_ENTER_GETEVENTS, t),
+                None => io_uring_enter(fd, to_submit, min_complete, IORING_ENTER_GETEVENTS),
+            }
+        }
         // A short submit skips the wait. `io_uring_enter` jumps from a short `io_submit_sqes` past the whole
         // `IORING_ENTER_GETEVENTS` block (`io_uring/io_uring.c:3571-3574`), and callers that reap to zero would spin.
         // So submit to empty first, then enter once more to wait.
         while self.to_submit > 0 {
-            match enter(self.to_submit) {
+            match enter(fd, self.to_submit, min_complete, timeout) {
                 // Nothing accepted and no error: the SQ is not draining, so spinning here would not help. Leave the
                 // rest staged. An expiry reports only when nothing was submitted, so it is this case too.
                 Ok(0) | Err(Errno::ETIME) => return Ok(()),
@@ -764,7 +764,7 @@ impl Ring {
             }
         }
         // Nothing staged (or the loop drained it short of a full submit): enter for the wait alone.
-        match enter(0) {
+        match enter(fd, 0, min_complete, timeout) {
             Ok(_) | Err(Errno::EBUSY | Errno::EAGAIN | Errno::ETIME) => Ok(()),
             Err(e) => Err(e),
         }
@@ -818,8 +818,6 @@ impl Ring {
 /// Its raw pointers into the mmap'd rings make it `!Send` and `!Sync`, which keeps each ring on its own thread.
 pub(crate) struct Ring {
     fd: OwnedFd,
-    /// What a [`SelfRegistrar`] reaches `fd` through. `Drop` closes it first, so no handle outlives the descriptor.
-    gate: Arc<RingGate>,
 
     // mmap regions (for munmap on drop).
     sq_ring: *mut u8,
@@ -840,8 +838,6 @@ pub(crate) struct Ring {
 
 impl Drop for Ring {
     fn drop(&mut self) {
-        // Before `fd` closes: a registration in flight on another thread finishes first, and none starts after.
-        self.gate.close();
         // SAFETY: each pointer and length came from the maps `from_setup` took over, and `cq_ring_len` is 0 when the CQ
         // aliases the SQ region, so nothing is unmapped twice. The owner drains every in-flight op first.
         unsafe {

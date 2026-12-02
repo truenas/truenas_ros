@@ -1,5 +1,5 @@
-//! The client's request/reply data plane. It holds the reply-framer pump, the recv, send and splice completion wrappers
-//! over the [`Reactor`](crate::net::core::reactor) core, reply delivery into the event queue, and the caller-facing
+//! The client's request/reply data plane. It holds the reply-framer pump, the recv and send completion wrappers over
+//! the [`Reactor`](crate::net::core::reactor) core, reply delivery into the event queue, and the caller-facing
 //! `send`, `request` and `next_event`.
 
 use super::Client;
@@ -8,22 +8,11 @@ use super::event::{ConnId, Event, RequestId};
 use crate::errno;
 use crate::net::core::conn::{Op, pack, unpack};
 use crate::net::core::protocol::{Body, CloseReason, Framing};
-use crate::net::core::reactor::{Enacted, Gate, RecvStep, SendStep, SpliceStep};
+use crate::net::core::reactor::{Enacted, Gate, RecvStep, SendStep};
 use crate::uring::sys::*;
 use std::collections::VecDeque;
 use std::io;
 use std::time::Duration;
-
-/// An in-flight body splice's delivery context, snapshotted when the splice is armed because the core `consume`s the
-/// header on completion. Emitted as [`Event::Splice`] once the body has moved.
-pub(super) struct PendingSplice {
-    /// The request this spliced reply answers (FIFO-correlated).
-    id: RequestId,
-    /// The buffered header bytes.
-    header: Vec<u8>,
-    /// The body length being spliced to the sink fd.
-    body_len: usize,
-}
 
 impl<U, F> Client<U, F>
 where
@@ -49,37 +38,10 @@ where
                 (self.framer)(buf, state)
             };
             match self.core.enact_frame_step(slot, generation, verdict)? {
-                Enacted::Done => {
-                    // The pump gate stops on `splicing`, so a splicing connection here was armed this iteration. Its
-                    // header must be snapshotted now, before the core `consume`s it.
-                    if self.core.table.get_conn(slot).is_some_and(|c| c.splicing) {
-                        self.begin_splice(slot, generation)?;
-                    }
-                    return Ok(());
-                }
+                Enacted::Done => return Ok(()),
                 Enacted::Deliver => self.deliver_reply(slot, generation)?,
             }
         }
-    }
-
-    /// A body splice was just armed. Correlate it to the oldest request awaiting a reply and stash the header and body
-    /// length for `deliver_splice`. With no request awaiting, it is an unsolicited push, stashed with
-    /// [`RequestId::UNSOLICITED`] when the caller opted in and otherwise closing the connection.
-    fn begin_splice(&mut self, slot: u32, generation: u32) -> errno::Result<()> {
-        let id = match self.awaiting.get_mut(&slot).and_then(VecDeque::pop_front) {
-            Some(id) => id,
-            None if self.cfg.expect_server_push => RequestId::UNSOLICITED,
-            None => {
-                return self.core.close_conn(slot, generation, CloseReason::Malformed);
-            }
-        };
-        let (header, body_len) = {
-            let (h, bl) = self.core.table.conn(slot).splice_frame_parts();
-            (h.to_vec(), bl)
-        };
-        self.splicing_frames
-            .insert(slot, PendingSplice { id, header, body_len });
-        Ok(())
     }
 
     /// A reply recv completed. The core does the bookkeeping, and the returned [`RecvStep`] says whether to deliver.
@@ -100,33 +62,6 @@ where
             SendStep::Pump => self.pump(slot, generation),
             SendStep::Done => Ok(()),
         }
-    }
-
-    /// A reply-body splice completed. A fully moved body emits an [`Event::Splice`] and pumps the next frame. Error,
-    /// EOF and deadline paths close through the core and surface as [`Event::Closed`].
-    pub(super) fn on_splice_recv(&mut self, slot: u32, generation: u32, res: i32) -> errno::Result<()> {
-        match self.core.on_splice_recv_complete(slot, generation, res)? {
-            SpliceStep::Pump => {
-                self.deliver_splice(slot);
-                self.pump(slot, generation)
-            }
-            SpliceStep::Done => Ok(()),
-        }
-    }
-
-    /// Emit the [`Event::Splice`] for a fully moved body from the stash `begin_splice` recorded. A missing stash emits
-    /// nothing.
-    fn deliver_splice(&mut self, slot: u32) {
-        let Some(pending) = self.splicing_frames.remove(&slot) else {
-            return;
-        };
-        let gen64 = self.core.table.generation(slot);
-        self.events.push_back(Event::Splice {
-            conn: ConnId::new(slot, gen64),
-            id: pending.id,
-            header: pending.header,
-            body_len: pending.body_len,
-        });
     }
 
     /// Turn a fully buffered reply into an [`Event::Reply`] correlated to the oldest request awaiting a reply. With no
@@ -190,6 +125,8 @@ where
         self.next_req = self.next_req.wrapping_add(1);
         self.core.table.conn_mut(slot).enqueue_reply(pdu);
         self.awaiting.entry(slot).or_default().push_back(id);
+        // Read the clock, so the send's deadline runs from now. The last wait may have been long ago.
+        self.core.tick_clock();
         self.core.kick_send(slot, generation as u32)?;
         Ok(id)
     }
@@ -244,6 +181,7 @@ where
                 return Ok(None); // no connections/connects/handshakes left
             }
             self.core.engine.ring.submit_and_wait(1)?;
+            self.core.tick_clock();
             while let Some(cqe) = self.core.engine.ring.reap() {
                 self.dispatch(cqe)?;
             }
@@ -281,6 +219,7 @@ where
         let mut fired = false;
         let out = loop {
             self.core.engine.ring.submit_and_wait(1)?;
+            self.core.tick_clock();
             while let Some(cqe) = self.core.engine.ring.reap() {
                 let (op, _, _) = unpack(cqe.user_data);
                 if matches!(op, Some(Op::Deadline)) {
@@ -318,6 +257,7 @@ where
         })?;
         loop {
             self.core.engine.ring.submit_and_wait(1)?;
+            self.core.tick_clock();
             let mut done = false;
             while let Some(cqe) = self.core.engine.ring.reap() {
                 let (op, _, _) = unpack(cqe.user_data);

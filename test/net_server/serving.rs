@@ -618,244 +618,6 @@ fn tcp_stale_redeliver_dropped() {
     assert_eq!(s.replies, 2);
 }
 
-/// Borrow a furnished detach fd as a BLOCKING stream WITHOUT owning it - the `Detached` handle owns and closes it, so
-/// this must not (hence `ManuallyDrop`, whose drop is a no-op). The fd inherits the pool socket's non-blocking mode, so
-/// a blocking op must clear it first.
-fn detach_stream(fd: std::os::fd::RawFd) -> ManuallyDrop<TcpStream> {
-    // SAFETY: `fd` aliases a live socket; wrapped non-owningly (ManuallyDrop).
-    let s = ManuallyDrop::new(unsafe { TcpStream::from_raw_fd(fd) });
-    s.set_nonblocking(false).expect("blocking mode");
-    s
-}
-
-#[test]
-fn tcp_detach_resume() {
-    // A handler detaches the connection to a worker that does blocking I/O on the furnished fd and then resumes it. The
-    // connection keeps serving with its state intact, so the framed reply is `2:ping`.
-    let addr = ServerAddr::Tcp("127.0.0.1:0".parse::<SocketAddrV4>().unwrap());
-    let proto = Protocol {
-        accept: |_: Incoming<'_>| Some(0u32),
-        header: length_prefix_header::<u32>(PrefixWidth::U32, Endian::Big, false),
-        body: |req: Request<'_, u32>| {
-            let Request {
-                body, state, responder, ..
-            } = req;
-            *state += 1;
-            if &body[..] == b"detach" {
-                Response::Detach(responder.detach())
-            } else {
-                let mut out = format!("{}:", *state).into_bytes();
-                out.extend_from_slice(&body[..]);
-                Response::Reply(echo_frame(&out))
-            }
-        },
-    };
-    let mut server = match Server::bind([addr], proto) {
-        Ok(s) => s,
-        Err(e) if should_skip(&e) => return,
-        Err(e) => panic!("bind: {e}"),
-    };
-    server.set_detach_handler(|_ctx, detached| {
-        thread::spawn(move || {
-            let mut s = detach_stream(detached.raw_fd());
-            let mut buf = [0u8; 5];
-            s.read_exact(&mut buf).expect("worker read");
-            s.write_all(&buf).expect("worker write");
-            detached.resume();
-        });
-    });
-    let ServerAddr::Tcp(v4) = server.local_addrs().remove(0) else {
-        panic!("expected Tcp");
-    };
-    let stop = server.shutdown_handle();
-
-    let client = thread::spawn(move || {
-        let _stop = ShutdownOnDrop(stop.clone());
-        let r = (|| -> io::Result<Vec<u8>> {
-            let mut s = connect_tcp(v4)?;
-            send_framed(&mut s, b"detach")?; // triggers detach (counter -> 1)
-            s.write_all(b"raw12")?; // raw exchange with the hijack worker
-            let mut echo = [0u8; 5];
-            s.read_exact(&mut echo)?;
-            assert_eq!(&echo, b"raw12", "worker echo");
-            send_framed(&mut s, b"ping")?; // resumed serving (counter -> 2)
-            recv_framed(&mut s)
-        })();
-        stop.shutdown();
-        r
-    });
-
-    server.serve_forever().expect("serve_forever");
-    let reply = client.join().expect("thread join").expect("client io");
-    assert_eq!(reply, b"2:ping", "keep-alive resumed with U intact");
-}
-
-#[test]
-fn tcp_detach_resume_restores_nonblocking() {
-    // The furnished fd shares the pool socket's file description, so a worker that clears O_NONBLOCK for blocking work
-    // would leave the resumed socket blocking. That silently disables the splice path's slow-loris guard, since
-    // `tcp_splice_read` takes its wait mode from the file's O_NONBLOCK. `Detached::resume` must restore the flag, which
-    // a dup the worker holds observes.
-    let (flag_tx, flag_rx) = std::sync::mpsc::channel::<bool>();
-    let addr = ServerAddr::Tcp("127.0.0.1:0".parse::<SocketAddrV4>().unwrap());
-    let proto = Protocol {
-        accept: |_: Incoming<'_>| Some(()),
-        header: length_prefix_header::<()>(PrefixWidth::U32, Endian::Big, false),
-        body: |req: Request<'_, ()>| {
-            if &req.body[..] == b"detach" {
-                Response::Detach(req.responder.detach())
-            } else {
-                Response::Reply(echo_frame(&req.body))
-            }
-        },
-    };
-    let mut server = match Server::bind([addr], proto) {
-        Ok(s) => s,
-        Err(e) if should_skip(&e) => return,
-        Err(e) => panic!("bind: {e}"),
-    };
-    server.set_detach_handler(move |_ctx, detached| {
-        let flag_tx = flag_tx.clone();
-        thread::spawn(move || {
-            let raw = detached.raw_fd();
-            // SAFETY: dup a live fd; the dup shares the file description.
-            let alias = unsafe { libc::dup(raw) };
-            assert!(alias >= 0, "dup");
-            // The blocking-transfer pattern: clear O_NONBLOCK, do the work.
-            let _s = detach_stream(raw); // set_nonblocking(false)
-            detached.resume();
-            // resume() restored O_NONBLOCK on the shared description before signaling; the alias observes it.
-            // SAFETY: fcntl on the live dup; then close it.
-            let restored = unsafe {
-                let fl = libc::fcntl(alias, libc::F_GETFL);
-                let ok = fl >= 0 && fl & libc::O_NONBLOCK != 0;
-                libc::close(alias);
-                ok
-            };
-            let _ = flag_tx.send(restored);
-        });
-    });
-    let ServerAddr::Tcp(v4) = server.local_addrs().remove(0) else {
-        panic!("expected Tcp");
-    };
-    let stop = server.shutdown_handle();
-
-    let client = thread::spawn(move || {
-        let _stop = ShutdownOnDrop(stop.clone());
-        let r = (|| -> io::Result<Vec<u8>> {
-            let mut s = connect_tcp(v4)?;
-            send_framed(&mut s, b"detach")?;
-            // Worker resumes immediately; serving continues on the same conn.
-            send_framed(&mut s, b"ping")?;
-            recv_framed(&mut s)
-        })();
-        stop.shutdown();
-        r
-    });
-
-    server.serve_forever().expect("serve_forever");
-    let reply = client.join().expect("thread join").expect("client io");
-    assert_eq!(reply, b"ping", "keep-alive after detach/resume");
-    assert!(
-        flag_rx.recv().expect("worker flag"),
-        "resume() must restore O_NONBLOCK on the shared file description"
-    );
-}
-
-#[test]
-fn tcp_detach_close() {
-    // Detach, then the worker CLOSES the connection instead of resuming (e.g. a one-shot transfer on a dedicated
-    // connection): the client sees a clean EOF.
-    let addr = ServerAddr::Tcp("127.0.0.1:0".parse::<SocketAddrV4>().unwrap());
-    let proto = Protocol {
-        accept: |_: Incoming<'_>| Some(()),
-        header: length_prefix_header::<()>(PrefixWidth::U32, Endian::Big, false),
-        body: |req: Request<'_, ()>| Response::Detach(req.responder.detach()),
-    };
-    let mut server = match Server::bind([addr], proto) {
-        Ok(s) => s,
-        Err(e) if should_skip(&e) => return,
-        Err(e) => panic!("bind: {e}"),
-    };
-    server.set_detach_handler(|_ctx, detached| {
-        thread::spawn(move || {
-            let mut s = detach_stream(detached.raw_fd());
-            let mut buf = [0u8; 5];
-            let _ = s.read_exact(&mut buf); // uses the fd; may race, ignore
-            detached.close();
-        });
-    });
-    let ServerAddr::Tcp(v4) = server.local_addrs().remove(0) else {
-        panic!("expected Tcp");
-    };
-    let stop = server.shutdown_handle();
-
-    let client = thread::spawn(move || {
-        let _stop = ShutdownOnDrop(stop.clone());
-        let r = (|| -> io::Result<Vec<u8>> {
-            let mut s = connect_tcp(v4)?;
-            send_framed(&mut s, b"detach")?;
-            let _ = s.write_all(b"raw12");
-            let mut buf = Vec::new();
-            s.read_to_end(&mut buf)?; // worker close() -> EOF
-            Ok(buf)
-        })();
-        stop.shutdown();
-        r
-    });
-
-    server.serve_forever().expect("serve_forever");
-    match client.join().expect("thread join") {
-        Ok(buf) => assert!(buf.is_empty(), "expected clean EOF, got {buf:?}"),
-        Err(e) => assert_eq!(e.kind(), io::ErrorKind::ConnectionReset),
-    }
-}
-
-#[test]
-fn tcp_detach_drop_closes() {
-    // A lost/panicked detach worker: the handler moves the `Detached` to a thread that drops it without resume/close.
-    // Its Drop must close the parked connection rather than leak the pool slot, so the client sees a clean EOF.
-    let addr = ServerAddr::Tcp("127.0.0.1:0".parse::<SocketAddrV4>().unwrap());
-    let proto = Protocol {
-        accept: |_: Incoming<'_>| Some(()),
-        header: length_prefix_header::<()>(PrefixWidth::U32, Endian::Big, false),
-        body: |req: Request<'_, ()>| Response::Detach(req.responder.detach()),
-    };
-    let mut server = match Server::bind([addr], proto) {
-        Ok(s) => s,
-        Err(e) if should_skip(&e) => return,
-        Err(e) => panic!("bind: {e}"),
-    };
-    server.set_detach_handler(|_ctx, detached| {
-        thread::spawn(move || {
-            drop(detached); // lost worker -> Drop closes the connection
-        });
-    });
-    let ServerAddr::Tcp(v4) = server.local_addrs().remove(0) else {
-        panic!("expected Tcp");
-    };
-    let stop = server.shutdown_handle();
-
-    let client = thread::spawn(move || {
-        let _stop = ShutdownOnDrop(stop.clone());
-        let r = (|| -> io::Result<Vec<u8>> {
-            let mut s = connect_tcp(v4)?;
-            let _ = send_framed(&mut s, b"detach");
-            let mut buf = Vec::new();
-            s.read_to_end(&mut buf)?; // dropped Detached closed us -> EOF
-            Ok(buf)
-        })();
-        stop.shutdown();
-        r
-    });
-
-    server.serve_forever().expect("serve_forever");
-    match client.join().expect("thread join") {
-        Ok(buf) => assert!(buf.is_empty(), "expected clean EOF, got {buf:?}"),
-        Err(e) => assert_eq!(e.kind(), io::ErrorKind::ConnectionReset),
-    }
-}
-
 #[test]
 fn tcp_deferred_worker_close_ends_the_connection() {
     // `Deferred::close` ends the connection on purpose and reports `WorkerClosed`, as a dropped handle does, so the
@@ -918,22 +680,18 @@ fn tcp_deferred_worker_close_ends_the_connection() {
 
 #[test]
 fn handle_types_are_debug() {
-    // The reply/push/detach handles are what a consumer holds when something goes wrong in its own worker, so they are
+    // The reply and push handles are what a consumer holds when something goes wrong in its own worker, so they are
     // what lands in its logs. Each is `finish_non_exhaustive` and each deliberately withholds its channel and routing
     // token - a `Debug` that printed the token would put a forgeable routing capability in a log file.
     use std::sync::mpsc;
     let (seen_tx, seen_rx) = mpsc::channel::<(&'static str, String)>();
     let worker_tx = seen_tx.clone();
-    let detach_tx = seen_tx.clone();
     let addr = ServerAddr::Tcp("127.0.0.1:0".parse::<SocketAddrV4>().unwrap());
     let proto = Protocol {
         accept: |_: Incoming<'_>| Some(()),
         header: length_prefix_header::<()>(PrefixWidth::U32, Endian::Big, false),
         body: move |req: Request<'_, ()>| {
-            let Request { body, responder, .. } = req;
-            if &body[..] == b"detach" {
-                return Response::Detach(responder.detach());
-            }
+            let Request { responder, .. } = req;
             // `push_handle` borrows, so it can be minted before `defer` consumes the responder.
             let push = responder.push_handle();
             let _ = seen_tx.send(("push", format!("{push:?}")));
@@ -952,10 +710,6 @@ fn handle_types_are_debug() {
         Err(e) if should_skip(&e) => return,
         Err(e) => panic!("bind: {e}"),
     };
-    server.set_detach_handler(move |_ctx, detached| {
-        let _ = detach_tx.send(("detached", format!("{detached:?}")));
-        detached.close();
-    });
     let ServerAddr::Tcp(v4) = server.local_addrs().remove(0) else {
         panic!("expected Tcp");
     };
@@ -967,9 +721,6 @@ fn handle_types_are_debug() {
             let mut s = connect_tcp(v4)?;
             send_framed(&mut s, b"handles")?;
             assert_eq!(recv_framed(&mut s)?, b"ok");
-            let _ = send_framed(&mut s, b"detach");
-            let mut tail = Vec::new();
-            let _ = s.read_to_end(&mut tail);
             Ok(())
         })();
         stop.shutdown();
@@ -980,7 +731,7 @@ fn handle_types_are_debug() {
     client.join().expect("thread join").expect("client io");
 
     let seen: std::collections::HashMap<&str, String> = seen_rx.try_iter().collect();
-    for name in ["responder", "deferred", "push", "detached"] {
+    for name in ["responder", "deferred", "push"] {
         let rendered = seen.get(name).unwrap_or_else(|| panic!("{name} was never formatted"));
         assert!(
             rendered.ends_with(".. }"),
@@ -1001,14 +752,12 @@ fn handle_types_are_debug() {
         "unexpected shape: {}",
         seen["deferred"]
     );
-    // The routable handles name their slot, which is what makes one log line traceable to one connection.
-    for name in ["push", "detached"] {
-        assert!(
-            seen[name].contains("slot"),
-            "{name}'s Debug should name its slot: {}",
-            seen[name]
-        );
-    }
+    // The routable handle names its slot, which is what makes one log line traceable to one connection.
+    assert!(
+        seen["push"].contains("slot"),
+        "push's Debug should name its slot: {}",
+        seen["push"]
+    );
 }
 
 #[test]
@@ -1056,4 +805,100 @@ fn push_of_an_empty_payload_is_a_no_op() {
     server.serve_forever().expect("serve_forever");
     let got = client.join().expect("thread join").expect("client io");
     assert_eq!(got, b"real", "an empty push must not reach the wire");
+}
+
+/// With `read_ahead`, a message that arrives whole is framed from one read. Without it, the exact read of the length
+/// prefix costs a second read.
+#[test]
+fn read_ahead_frames_a_whole_message_from_one_read() {
+    const MESSAGES: u64 = 8;
+    for (read_ahead, reads_per_message) in [(0, 2), (1024, 1)] {
+        let cfg = ServerConfig {
+            read_ahead,
+            ..ServerConfig::default()
+        };
+        let addr = ServerAddr::Tcp("127.0.0.1:0".parse::<SocketAddrV4>().unwrap());
+        let proto = length_prefixed(PrefixWidth::U32, Endian::Big, false, echo);
+        let mut server = match Server::with_config([addr], cfg, proto) {
+            Ok(s) => s,
+            Err(e) if should_skip(&e) => return,
+            Err(e) => panic!("bind: {e}"),
+        };
+        let ServerAddr::Tcp(v4) = server.local_addrs().remove(0) else {
+            panic!("expected Tcp");
+        };
+        let stop = server.shutdown_handle();
+        let stats = server.stats_handle();
+
+        let client = thread::spawn(move || {
+            let _stop = ShutdownOnDrop(stop.clone());
+            let r = (|| -> io::Result<()> {
+                let mut s = connect_tcp(v4)?;
+                for i in 0..MESSAGES {
+                    let payload = format!("message {i}").into_bytes();
+                    // One write, so the whole message is there when the server's read completes.
+                    s.write_all(&echo_frame(&payload))?;
+                    assert_eq!(recv_framed(&mut s)?, payload);
+                }
+                Ok(())
+            })();
+            stop.shutdown();
+            r
+        });
+
+        server.serve_forever().expect("serve_forever");
+        client.join().expect("thread join").expect("client io");
+        assert_eq!(
+            stats.snapshot().recv_ops,
+            MESSAGES * reads_per_message,
+            "reads for {MESSAGES} messages with read_ahead {read_ahead}"
+        );
+    }
+}
+
+/// A read ahead stops at `max_request_bytes`. A peer that pipelines small messages past the cap in one write gets every
+/// answer, in order. A read that took the whole write would instead close the connection as `TooLarge`, for bytes the
+/// framer never asked for.
+#[test]
+fn read_ahead_never_buffers_past_max_request_bytes() {
+    const MESSAGES: usize = 20;
+    let cfg = ServerConfig {
+        read_ahead: 4096,
+        max_request_bytes: 64,
+        body_placement_threshold: None,
+        ..ServerConfig::default()
+    };
+    let addr = ServerAddr::Tcp("127.0.0.1:0".parse::<SocketAddrV4>().unwrap());
+    let proto = length_prefixed(PrefixWidth::U32, Endian::Big, false, echo);
+    let mut server = match Server::with_config([addr], cfg, proto) {
+        Ok(s) => s,
+        Err(e) if should_skip(&e) => return,
+        Err(e) => panic!("bind: {e}"),
+    };
+    let ServerAddr::Tcp(v4) = server.local_addrs().remove(0) else {
+        panic!("expected Tcp");
+    };
+    let stop = server.shutdown_handle();
+
+    let client = thread::spawn(move || {
+        let _stop = ShutdownOnDrop(stop.clone());
+        let r = (|| -> io::Result<Vec<Vec<u8>>> {
+            let mut s = connect_tcp(v4)?;
+            let payloads: Vec<Vec<u8>> = (0..MESSAGES).map(|i| format!("msg {i:02}").into_bytes()).collect();
+            let burst: Vec<u8> = payloads.iter().flat_map(|p| echo_frame(p)).collect();
+            assert!(burst.len() > 64, "the burst must outgrow the cap");
+            s.write_all(&burst)?;
+            let mut echoes = Vec::with_capacity(MESSAGES);
+            for _ in 0..MESSAGES {
+                echoes.push(recv_framed(&mut s)?);
+            }
+            assert_eq!(echoes, payloads);
+            Ok(echoes)
+        })();
+        stop.shutdown();
+        r
+    });
+
+    server.serve_forever().expect("serve_forever");
+    client.join().expect("thread join").expect("client io");
 }

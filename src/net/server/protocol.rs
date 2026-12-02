@@ -1,9 +1,9 @@
 //! The consumer-facing protocol vocabulary: addresses, framing verdicts, responses, close reasons, message bodies, and
 //! the [`Protocol`] handler bundle with its length-prefix builders. No ring code lives here.
 
-use super::{DeferPermit, DetachPermit, Responder};
+use super::{DeferPermit, Responder};
 #[cfg(doc)]
-use super::{Deferred, Detached, PushHandle, Server};
+use super::{Deferred, PushHandle, Server};
 #[cfg(doc)]
 use crate::net::core::protocol::CloseReason;
 use crate::net::core::protocol::{
@@ -16,6 +16,11 @@ pub enum Response {
     /// Send this reply now. An empty vector sends nothing (a one-way message): the request is complete and the
     /// connection keeps serving.
     Reply(Vec<u8>),
+    /// Like [`Reply`](Response::Reply), but the reply is one [`SendBuf`] of any kind. Storage claimed from the ring's
+    /// body pool (`BodyRecycler::claim`) and marked [`SendBuf::recycled`] goes back to the pool once sent. A reply
+    /// built in such storage therefore costs no allocation once the pool is warm. An empty buffer sends nothing, as an
+    /// empty `Reply` does.
+    ReplyBuf(SendBuf),
     /// Send this reply, then close the connection once it and everything queued before it has flushed, for protocols
     /// where the server speaks last (a WebSocket Close acknowledgement, an error before hanging up). The recv side is
     /// retired at once, so buffered pipelined requests are discarded and later worker outcomes and pushes are dropped.
@@ -73,13 +78,6 @@ pub enum Response {
     /// rather than park a request nothing can resolve. The worker resolves it with [`Deferred::reply`], with
     /// [`Deferred::redeliver`] to run the body handler again on the server thread, or with [`Deferred::close`].
     Defer(DeferPermit),
-    /// **Detach** the connection: hand its socket fd to your own worker for a blocking operation (e.g. ZFS send/recv),
-    /// then resume or close it. Carries the [`DetachPermit`] proof minted by **this request's** [`Responder::detach`];
-    /// the loop materializes a real fd and delivers it, with a [`Detached`] handle, to the
-    /// [`Server::set_detach_handler`] handler. The permit's token is verified at delivery - one from a different
-    /// request closes the connection instead. Only valid on a fully settled connection (no other request in flight,
-    /// nothing buffered past this one); otherwise the connection is closed.
-    Detach(DetachPermit),
     /// Close the connection now without replying.
     Close,
 }
@@ -103,27 +101,6 @@ impl std::fmt::Debug for Incoming<'_> {
         f.debug_struct("Incoming")
             .field("peer", self.peer)
             .field("listener_addr", self.listener_addr)
-            .finish_non_exhaustive()
-    }
-}
-
-/// Context handed to the detach handler ([`Server::set_detach_handler`]) when a connection is detached, alongside the
-/// [`Detached`] handle that carries the furnished fd.
-///
-/// `#[non_exhaustive]`; destructure with `..`.
-#[non_exhaustive]
-pub struct DetachContext<'a, U> {
-    /// The peer's identity.
-    pub peer: &'a ClientAddr,
-    /// The connection's state - where the `body` handler that returned [`Response::Detach`] stashed what the worker
-    /// should do.
-    pub state: &'a mut U,
-}
-
-impl<U> std::fmt::Debug for DetachContext<'_, U> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("DetachContext")
-            .field("peer", self.peer)
             .finish_non_exhaustive()
     }
 }

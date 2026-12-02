@@ -5,17 +5,19 @@ use super::*;
 /// How a reply built in storage claimed from the pool is sent.
 #[derive(Clone, Copy)]
 enum Sent {
-    /// Inline, as one `SendBuf::recycled` segment.
+    /// Inline, as one `SendBuf::recycled` segment of a vectored reply.
     Marked,
+    /// Inline, as one `SendBuf::recycled` buffer, with no segment list.
+    Single,
     /// Through a `Deferred`, with `reply_recycled`.
     MarkedDeferred,
     /// Inline, as a plain owned reply, which is freed once sent.
     Plain,
 }
 
-/// Answer `warmup` then `measured` requests on one connection, each reply built in storage claimed from the ring's body
-/// pool and sent as `sent` says, and return how many large allocations the measured replies cost.
-fn reply_cost(warmup: usize, measured: usize, sent: Sent) -> Option<usize> {
+/// Answer `warmup` and then `measured` requests on one connection. Each reply is built in storage claimed from the
+/// ring's body pool and sent as `sent` says. Return how many allocations the measured replies cost, as `(large, all)`.
+fn reply_cost(warmup: usize, measured: usize, sent: Sent) -> Option<(usize, usize)> {
     use std::cell::RefCell;
     use std::rc::Rc;
     use truenas_ros::net::server::{
@@ -46,6 +48,7 @@ fn reply_cost(warmup: usize, measured: usize, sent: Sent) -> Option<usize> {
                     segments: vec![SendBuf::recycled(reply)],
                     close: false,
                 },
+                Sent::Single => Response::ReplyBuf(SendBuf::recycled(reply)),
                 Sent::MarkedDeferred => {
                     let (deferred, permit) = req.responder.defer();
                     deferred.reply_recycled(reply);
@@ -86,11 +89,14 @@ fn reply_cost(warmup: usize, measured: usize, sent: Sent) -> Option<usize> {
         for _ in 0..warmup {
             ask(&mut s);
         }
-        let before = MED_ALLOCS.load(Ordering::Relaxed);
+        let before = (MED_ALLOCS.load(Ordering::Relaxed), ALL_ALLOCS.load(Ordering::Relaxed));
         for _ in 0..measured {
             ask(&mut s);
         }
-        let cost = MED_ALLOCS.load(Ordering::Relaxed) - before;
+        let cost = (
+            MED_ALLOCS.load(Ordering::Relaxed) - before.0,
+            ALL_ALLOCS.load(Ordering::Relaxed) - before.1,
+        );
         drop(s);
         stop.shutdown();
         cost
@@ -109,11 +115,11 @@ fn reply_cost(warmup: usize, measured: usize, sent: Sent) -> Option<usize> {
 #[test]
 fn a_reply_claimed_from_the_pool_does_not_allocate_per_reply() {
     let _turn = MEASURING.lock().unwrap_or_else(|e| e.into_inner());
-    for sent in [Sent::Marked, Sent::MarkedDeferred] {
-        let Some(few) = reply_cost(8, 4, sent) else {
+    for sent in [Sent::Marked, Sent::Single, Sent::MarkedDeferred] {
+        let Some((few, _)) = reply_cost(8, 4, sent) else {
             return; // io_uring unavailable
         };
-        let Some(many) = reply_cost(8, 64, sent) else {
+        let Some((many, _)) = reply_cost(8, 64, sent) else {
             return;
         };
         // Sixty more replies, so one allocation a reply puts about sixty between the runs.
@@ -124,13 +130,40 @@ fn a_reply_claimed_from_the_pool_does_not_allocate_per_reply() {
              reaching the pool, or the claim is not served from it."
         );
     }
-    let Some(plain) = reply_cost(8, 64, Sent::Plain) else {
+    let Some((plain, _)) = reply_cost(8, 64, Sent::Plain) else {
         return;
     };
     assert!(
         plain >= 60,
         "64 plain replies cost {plain} large allocations. Storage no one \
          marked reached the pool, or the count no longer sees a reply."
+    );
+}
+
+/// A reply given as one buffer claimed from the pool costs no allocation of any size once the pool is warm. Its storage
+/// goes back to the pool once sent, and nothing between the handler and the wire allocates in its place.
+///
+/// The same reply as a segment of a vectored reply is the control. Its segment list costs one small allocation per
+/// reply, which shows that the count sees allocations of that size.
+#[test]
+fn a_single_buffer_reply_from_the_pool_allocates_nothing() {
+    let _turn = MEASURING.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((_, few)) = reply_cost(8, 4, Sent::Single) else {
+        return; // io_uring unavailable
+    };
+    let Some((_, many)) = reply_cost(8, 64, Sent::Single) else {
+        return;
+    };
+    assert!(
+        many <= few + 4,
+        "a single-buffer reply allocates: 4 replies cost {few} allocations, 64 cost {many}"
+    );
+    let Some((_, vectored)) = reply_cost(8, 64, Sent::Marked) else {
+        return;
+    };
+    assert!(
+        vectored >= 60,
+        "64 vectored replies cost {vectored} allocations, so the count no longer sees a segment list"
     );
 }
 

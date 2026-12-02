@@ -40,8 +40,7 @@ fuzz_target!(|data: &[u8]| {
                             assert!(end >= hlen, "Complete before prefix");
                             let _ = body_len;
                         }
-                        // A fixed-width prefix framer never scans for a delimiter, and never diverts a body to a splice
-                        // fd.
+                        // A fixed-width prefix framer never scans for a delimiter.
                         Framing::More | Framing::MoreInMessage => {
                             panic!("length prefix framer returned More")
                         }
@@ -53,9 +52,6 @@ fuzz_target!(|data: &[u8]| {
                                 "length prefix framer returned \
                                     NeedInMessage"
                             )
-                        }
-                        Framing::SpliceBody { .. } => {
-                            panic!("length prefix framer returned SpliceBody")
                         }
                         Framing::Invalid => {}
                     }

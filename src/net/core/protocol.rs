@@ -6,7 +6,6 @@ use crate::errno::Errno;
 use crate::net::server::{DeferPermit, Deferred, PushHandle, Response, Server};
 use std::borrow::Cow;
 use std::net::{SocketAddr, SocketAddrV4, SocketAddrV6};
-use std::os::fd::RawFd;
 use std::path::PathBuf;
 
 /// Stream server type and bind address in one enum. The variant is the server type, so an illegal pairing of type and
@@ -30,11 +29,6 @@ pub enum ClientAddr {
     Unix {
         /// The peer's credentials (`SO_PEERCRED`), fetched between accept and the accept handler when
         /// `ServerConfig::unix_peercred` is enabled -- the basis for local authentication. `None` when disabled.
-        ///
-        /// Also `None` for a socket a server adopts, whatever that option says. The option fetches credentials on a
-        /// listener's accepts, and a server that adopts has no listener, so nothing on that path fetches them. A
-        /// consumer cannot read `None` here as "the peer has no credentials": an adopting server admitted the
-        /// connection itself, and vouches for it.
         cred: Option<PeerCred>,
     },
 }
@@ -111,33 +105,6 @@ pub enum Framing {
         /// Length of the body portion.
         body_len: usize,
     },
-    /// The message is completely framed, but its body is spliced straight from the socket to `fd` (`IORING_OP_SPLICE`)
-    /// instead of read into the connection buffer. The first `header_len` accumulated bytes are the header and the next
-    /// `body_len` bytes go to `fd`. The server never owns or closes `fd`, and the framer must read its header with
-    /// exact [`Framing::Need`] so no body byte is over-read into the buffer.
-    ///
-    /// It works over kernel TLS too, since `tls_sw_splice_read` decrypts and moves plaintext, and it picks up body
-    /// bytes the header read left in the kernel's TLS receive list. A mid-stream TLS control record cannot be spliced
-    /// and closes the connection with [`CloseReason::TlsControl`]. Over kTLS a splice moves one record and no more,
-    /// since `tls_sw_splice_read` (`net/tls/tls_sw.c`) has no loop and `tls_rx_reader_acquire` admits one reader per
-    /// socket, so a body moves in `TLS_MAX_PAYLOAD_SIZE` steps, one per round trip. Plain TCP loops in
-    /// `tcp_splice_read`.
-    ///
-    /// A body that carries its own framing belongs on [`Framing::Complete`], since splice moves opaque bytes and cannot
-    /// de-frame a chunked or inner encoding on the way past.
-    ///
-    /// `fd` must be blocking, or the connection closes with [`CloseReason::SpliceBadFd`]. A full pipe blocks the splice
-    /// on an io-wq worker, never the ring, and TCP flow control pushes back on the sender. Over kTLS,
-    /// `ServerConfig::request_timeout` clocks each spliced record, time blocked on a full pipe included, so a consumer
-    /// draining slower than a record per period is evicted.
-    SpliceBody {
-        /// Length of the header portion (buffered).
-        header_len: usize,
-        /// Length of the body portion (spliced to `fd`).
-        body_len: usize,
-        /// Consumer-owned destination fd (borrowed; e.g. a **blocking** pipe write end).
-        fd: RawFd,
-    },
     /// The input is malformed; close the connection.
     Invalid,
 }
@@ -202,27 +169,6 @@ pub enum CloseReason {
     /// KeyUpdate, or alert). The server closes rather than handle it (renegotiation/rekey are out of scope); a
     /// `close_notify` from the peer surfaces here too.
     TlsControl,
-    /// The fd a framer handed to [`Framing::SpliceBody`] was unusable, closed or opened non-blocking. This is a
-    /// consumer bug, not peer behavior. `splice` turns the output fd's `O_NONBLOCK` into `SPLICE_F_NONBLOCK`, so a full
-    /// pipe fails `-EAGAIN` before the socket is read, which looks like no socket data and would spin the readiness
-    /// poll.
-    ///
-    /// Over kTLS the destination pipe's mutex is held across a wait for the next TLS record, so one silent peer stalls
-    /// every other body spliced to the same fd. Give each connection its own pipe there.
-    SpliceBadFd,
-    /// A framer named a [`Framing::SpliceBody`] destination that another connection is already splicing to. Sharing one
-    /// pipe corrupts bodies. A splice moves at most what the transport hands over in one call, and the reactor
-    /// resubmits the remainder as a fresh op, so between the two another connection's splice can write its own bytes.
-    /// Give each connection its own pipe.
-    SpliceFdInUse,
-    /// A kTLS [`Framing::SpliceBody`] on a role with no request clock - `ServerConfig::request_timeout`, or its client
-    /// spelling `ClientConfig::response_timeout`.
-    ///
-    /// That clock is the only bound a kTLS body splice has. The splice blocks on an io-wq worker awaiting the next
-    /// record, and the kernel arms a linked timeout only after the head op's `issue()` returns, which a blocking
-    /// splice's does not until it completes. Unset, a silent peer would hold its slot, an io-wq worker and its pipe's
-    /// mutex for good, so the splice is refused. Plain-TCP splices are already clocked through their readiness poll.
-    SpliceUnbounded,
 }
 
 /// The current message's body, as handed to the `body` handler.
@@ -414,72 +360,13 @@ impl std::fmt::Debug for Body<'_> {
     }
 }
 
-/// Bytes that a connection sends from memory its consumer keeps, without a copy. The consumer keeps the memory valid
-/// and unchanged until the `done` callback runs. The callback runs once, on the thread that drops the `Lent`: the ring
-/// thread after the last of the bytes is sent, the ring thread when the connection closes first, or the pushing thread
-/// when the push cannot reach the ring at all. A send completion means the kernel has copied the bytes, so the
-/// memory is free for reuse when `done` runs. After a zero-copy send (`ServerConfig::send_zero_copy`), `done` runs at
-/// the send's notification, since the kernel reads the bytes until the peer acknowledges them.
-///
-/// It does not run at all on one path. A teardown whose ring drain failed leaks the connection table rather than
-/// free it, since an op may still be reading those buffers, so a `Lent` queued there is forgotten with its callback
-/// unrun. A consumer that waits for `done` before freeing waits for ever there, which is the safe direction: the
-/// bytes stay valid, as the leak intends.
-pub struct Lent {
-    ptr: *const u8,
-    len: usize,
-    done: Option<Box<dyn FnOnce() + Send>>,
-}
-
-// SAFETY: the ring thread only reads the bytes, and the constructor's caller keeps them valid and unchanged until
-// `done` runs, whichever thread drops the `Lent`.
-unsafe impl Send for Lent {}
-
-impl Lent {
-    /// Lend `len` bytes at `ptr`, with `done` to run once the server is finished with them.
-    ///
-    /// # Safety
-    /// `ptr` must address `len` initialized bytes that stay valid and unchanged until `done` runs.
-    pub unsafe fn new(ptr: *const u8, len: usize, done: impl FnOnce() + Send + 'static) -> Lent {
-        Lent {
-            ptr,
-            len,
-            done: Some(Box::new(done)),
-        }
-    }
-
-    /// The lent bytes.
-    pub fn as_slice(&self) -> &[u8] {
-        if self.len == 0 {
-            return &[];
-        }
-        // SAFETY: the constructor's contract - `len` initialized bytes, valid until `done` runs, which only
-        // `drop` runs.
-        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
-    }
-}
-
-impl Drop for Lent {
-    fn drop(&mut self) {
-        if let Some(done) = self.done.take() {
-            done();
-        }
-    }
-}
-
-impl std::fmt::Debug for Lent {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Lent").field("len", &self.len).finish_non_exhaustive()
-    }
-}
-
 /// One outgoing reply segment's bytes, an owned buffer or a `'static` borrow. The send queue holds a segment until the
 /// peer drains it, across partial writes and suspended sends, so a borrowed segment must outlive every retry and
 /// anything shorter-lived must be owned.
 ///
 /// Constructed via `From`/`Into`: `Vec<u8>`, `String`, `&'static [u8]`, `&'static str`, and `Cow<'static, [u8]>` all
-/// convert without copying, and so does a [`Lent`]. [`SendBuf::recycled`] makes an owned segment whose storage the
-/// ring's body pool takes back once sent. Dereferences to `[u8]`.
+/// convert without copying. [`SendBuf::recycled`] makes an owned segment whose storage the ring's body pool takes back
+/// once sent. Dereferences to `[u8]`.
 #[derive(Debug)]
 // Opaque rather than a `Cow` alias, so a shared-buffer form can arrive without changing the segment type.
 pub struct SendBuf(Seg);
@@ -487,8 +374,6 @@ pub struct SendBuf(Seg);
 #[derive(Debug)]
 enum Seg {
     Cow(Cow<'static, [u8]>),
-    /// Bytes the consumer lent ([`Lent`]), handed back as the segment drops.
-    Lent(Lent),
     /// Owned bytes whose storage goes to the ring's body pool once they are sent ([`SendBuf::recycled`]).
     ///
     /// Only storage a consumer marks goes home, never every owned segment. The pool keeps a give that fits under its
@@ -515,8 +400,7 @@ impl SendBuf {
     /// allocation once the pool is warm. A deferred reply is marked by sending it with `Deferred::reply_recycled`.
     ///
     /// Its storage goes home as well when its connection closes before it is sent. It is freed as any owned segment is
-    /// when it is empty or when the ring has no body pool. After a zero-copy send it goes home at the send's
-    /// notification.
+    /// when it is empty or when the ring has no body pool.
     pub fn recycled(bytes: Vec<u8>) -> SendBuf {
         SendBuf(Seg::Recycled(bytes))
     }
@@ -546,7 +430,7 @@ impl SendBuf {
     pub(crate) fn pooled_bid(&self) -> Option<u16> {
         match self.0 {
             Seg::Pooled { bid, .. } => Some(bid),
-            Seg::Cow(_) | Seg::Lent(_) | Seg::Recycled(_) => None,
+            Seg::Cow(_) | Seg::Recycled(_) => None,
         }
     }
 }
@@ -556,7 +440,6 @@ impl std::ops::Deref for SendBuf {
     fn deref(&self) -> &[u8] {
         match &self.0 {
             Seg::Cow(c) => c,
-            Seg::Lent(l) => l.as_slice(),
             Seg::Recycled(bytes) => bytes,
             // SAFETY: the constructor's contract - `len` initialized bytes that stay valid while this segment lives.
             #[cfg(all(feature = "net-server", feature = "uring-fs"))]
@@ -568,12 +451,6 @@ impl std::ops::Deref for SendBuf {
 impl From<Vec<u8>> for SendBuf {
     fn from(bytes: Vec<u8>) -> Self {
         SendBuf(Seg::Cow(Cow::Owned(bytes)))
-    }
-}
-
-impl From<Lent> for SendBuf {
-    fn from(lent: Lent) -> Self {
-        SendBuf(Seg::Lent(lent))
     }
 }
 

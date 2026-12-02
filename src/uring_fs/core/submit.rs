@@ -892,7 +892,6 @@ impl FsCore {
             TAG_FTRUNCATE => IORING_OP_FTRUNCATE,
             TAG_FALLOCATE => IORING_OP_FALLOCATE,
             TAG_FADVISE => IORING_OP_FADVISE,
-            TAG_SPLICE => IORING_OP_SPLICE,
             TAG_FGETXATTR => IORING_OP_FGETXATTR,
             TAG_FSETXATTR => IORING_OP_FSETXATTR,
             TAG_GETXATTR_PROC => IORING_OP_GETXATTR,
@@ -1002,17 +1001,6 @@ impl FsCore {
                     // end of file".
                     sqe.addr = len64;
                     sqe.op_flags = aux32; // POSIX_FADV_* advice
-                }
-                TAG_SPLICE => {
-                    // `sqe.fd` (set above) is the *output* - the file being written. The input rides in `splice_fd_in`,
-                    // which overlays `file_index`; it is a plain descriptor, so `SPLICE_F_FD_IN_FIXED` stays clear.
-                    sqe.file_index = len64 as u32; // the pipe's read end
-                    sqe.off_addr2 = off; // destination offset
-                    sqe.len = aux32; // bytes to move
-                    // A pipe has no position: `splice_off_in` must be -1, or `do_splice` refuses it `ESPIPE`. `fd_meta`
-                    // leaves `addr` holding a name pointer, so overwrite it.
-                    sqe.addr = u64::MAX;
-                    sqe.op_flags = SPLICE_F_MOVE;
                 }
                 TAG_FGETXATTR | TAG_FSETXATTR => {
                     sqe.addr = name_ptr;

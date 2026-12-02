@@ -20,11 +20,13 @@ pub(crate) const TAG_FS_DOMAIN: u8 = 0x80;
 pub(crate) const TAG_POSTED: u8 = 0x7f;
 
 /// Encode `(tag, slot, generation-low)` into an SQE `user_data` token.
+#[inline]
 pub(crate) fn pack_raw(tag: u8, slot: u32, generation: u32) -> u64 {
     u64::from(tag) | ((u64::from(slot) & SLOT_MASK) << 8) | (u64::from(generation) << 32)
 }
 
 /// Decode a CQE `user_data` token into `(tag, slot, generation-low)`.
+#[inline]
 pub(crate) fn unpack_raw(user_data: u64) -> (u8, u32, u32) {
     let tag = (user_data & 0xff) as u8;
     let slot = ((user_data >> 8) & SLOT_MASK) as u32;

@@ -12,6 +12,12 @@ impl<U> Connection<U> {
         self.closing || self.close_on_flush.is_some()
     }
 
+    /// Whether the peer is waiting on this connection for a reply. The reply may be in a handler, queued, being sent,
+    /// or streaming. A parked read on such a connection is not idle, whatever it was armed as.
+    pub(crate) fn owes_reply(&self) -> bool {
+        self.outstanding > 0 || self.sending || self.has_pending_send() || self.tail_active()
+    }
+
     /// Allocate a connection with per-connection state `state` and a send gather of up to `max_send_coalesce` PDUs.
     /// Returned boxed so its interior addresses never move.
     pub(crate) fn new(peer: ClientAddr, state: U, max_send_coalesce: usize) -> Box<Connection<U>> {
@@ -29,14 +35,6 @@ impl<U> Connection<U> {
             #[cfg(feature = "net-server")]
             body_ticket: Ticket::default(),
             recv_into_body: false,
-            splicing: false,
-            splice_polling: false,
-            splice_fd: -1,
-            splice_remaining: 0,
-            splice_deadline_armed: false,
-            splice_deadline_owed: 0,
-            splice_watermark: 0,
-            receipt_window_mark: 0,
             send_queue: VecDeque::new(),
             queued_bytes: 0,
             #[cfg(feature = "net-server")]
@@ -47,24 +45,20 @@ impl<U> Connection<U> {
             // `arm_send` before kernel use.
             send_iovs: vec![unsafe { std::mem::zeroed() }; max_send_coalesce].into_boxed_slice(),
             send_msg: unsafe { std::mem::zeroed() },
-            #[cfg(feature = "net-server")]
-            zc: None,
             recving: false,
             recv_idle: false,
-            served_since_idle_arm: false,
-            recv_clock_armed: false,
-            recv_clock_fired: None,
-            recv_close_stash: None,
+            recv_due: 0,
+            send_due: 0,
+            recv_op: Op::RecvHeader,
+            recv_timed_out: false,
+            send_timed_out: false,
             recv_retry_armed: false,
             #[cfg(feature = "net-server")]
-            receipt_deadline_armed: false,
-            #[cfg(feature = "net-server")]
-            receipt_deadline_owed: 0,
+            receipt_due: 0,
             #[cfg(feature = "net-server")]
             read_held: false,
             #[cfg(feature = "net-server")]
             let_in: false,
-            evict_on_resume: None,
             close_on_flush: None,
             peer_closed: None,
             #[cfg(feature = "net-client")]
@@ -153,13 +147,6 @@ impl<U> Connection<U> {
     /// framer call.
     pub(crate) fn frame_parts(&mut self) -> (&[u8], &mut U) {
         (&self.recv_buf, &mut self.state)
-    }
-
-    /// The current message's header bytes and body length for a body being spliced (`Framing::SpliceBody`). The client
-    /// snapshots it as the splice is armed, so its `Event::Splice` carries the header that `consume` later drops.
-    #[cfg(feature = "net-client")]
-    pub(crate) fn splice_frame_parts(&self) -> (&[u8], usize) {
-        (&self.recv_buf[..self.header_len], self.body_len)
     }
 
     /// `(header, body, peer, state, ticket)` for a complete message, borrow-split for the body handler call. The ticket
@@ -304,7 +291,7 @@ impl<U> Connection<U> {
     /// **Refused while a recv is in flight.** [`recv_ptr`](Connection::recv_ptr) handed the kernel a pointer into this
     /// storage, and a released claim is reposted for another connection's read, or freed by a shrinking pool, while
     /// this recv still writes into it. [`RecvBuf::release`]'s `filled > 0` is not that check, since both partial paths
-    /// advance `recv_at` and leave `filled` alone, and a spliced body consumes its header without releasing the claim.
+    /// advance `recv_at` and leave `filled` alone.
     ///
     /// A wire delivery cannot reach this with `recving` set, since `on_recv_complete` clears it first. The redelivery
     /// route from `drain_injections` can, and the buffer is not stranded, since the completing recv re-enters the pump
@@ -523,24 +510,6 @@ impl<U> Connection<U> {
         }
     }
 
-    // ---- spliced body ----
-
-    /// Arm a zero-copy body splice: record the borrowed destination `fd` and the full body length still to move.
-    /// `submit_splice_recv` sets the scheduling flags and stages the op; `advance_splice` tracks the cursor across
-    /// partial completions (a socket->pipe splice, like a kTLS recv, can't carry `MSG_WAITALL`, so it may complete
-    /// short).
-    pub(crate) fn arm_splice(&mut self, fd: RawFd, body_len: usize) {
-        self.splice_fd = fd;
-        self.splice_remaining = body_len;
-    }
-
-    /// Account `n` spliced bytes; returns `true` once the whole body has moved (the cursor reached zero).
-    /// `saturating_sub` is defence-in-depth - a completion never reports more than the armed remainder.
-    pub(crate) fn advance_splice(&mut self, n: usize) -> bool {
-        self.splice_remaining = self.splice_remaining.saturating_sub(n);
-        self.splice_remaining == 0
-    }
-
     // ---- send side ----
 
     /// Queue a request reply (FIFO, production order; frees a `max_in_flight` read-ahead slot once fully sent).
@@ -576,13 +545,6 @@ impl<U> Connection<U> {
     /// Queue a pushed PDU (FIFO behind everything already queued; pushes never count against the read-ahead cap).
     pub(crate) fn enqueue_push(&mut self, bytes: Vec<u8>) {
         self.enqueue(bytes, SendKind::Push);
-    }
-
-    /// Queue one part of a pushed PDU, such as lent bytes, behind everything already queued. Only the PDU's last part
-    /// tallies the push, as only a reply's last segment tallies the reply.
-    #[cfg(feature = "net-server")]
-    pub(crate) fn enqueue_push_buf(&mut self, bytes: SendBuf, last: bool) {
-        self.enqueue(bytes, if last { SendKind::Push } else { SendKind::PushPart });
     }
 
     pub(super) fn enqueue(&mut self, bytes: impl Into<SendBuf>, kind: SendKind) {
@@ -832,28 +794,6 @@ impl<U> Connection<U> {
         !self.send_queue.is_empty()
     }
 
-    /// Whether this connection may be detached to a worker ([`Response::Detach`]). Detach hands the socket fd to a
-    /// worker for a blocking op, so it is only safe on a fully settled connection: no other request in flight, nothing
-    /// buffered past the one being answered (the raw stream that follows belongs to the fd, not the framer), and no
-    /// zero-copy send owed. A detaching connection is out of `SlotState::Serving`, so its notification would be dropped
-    /// and the send owed for ever. A body handler can return `Detach` with no detach handler set, which
-    /// `serve_forever`'s refusal does not see. A teardown in flight (`closing`, `ops`) owns the slot's completions.
-    ///
-    /// [`Response::Detach`]: crate::net::server::Response::Detach
-    #[cfg(feature = "net-server")]
-    pub(crate) fn detach_settled(&self) -> bool {
-        !self.closing
-            && self.ops == 0
-            && !self.recving
-            && !self.sending
-            && !self.splicing
-            && !self.splice_polling
-            && self.outstanding == 0
-            && self.buffered() == 0
-            && !self.has_pending_send()
-            && !self.zc.as_deref().is_some_and(ZcLedger::owes)
-    }
-
     /// Total bytes queued (including the partially-sent front PDU).
     pub(crate) fn queued_bytes(&self) -> usize {
         self.queued_bytes
@@ -863,6 +803,16 @@ impl<U> Connection<U> {
     /// PDU's unsent tail. Whole-PDU FIFO order is preserved; only already-queued PDUs are gathered, so a lone reply is
     /// never delayed. Records and returns the armed byte count.
     pub(crate) fn arm_send(&mut self) -> usize {
+        // A lone PDU is the common case. It is sent with a plain `SEND` from the first iovec (`send_single`), which
+        // reads no other field of the `msghdr`.
+        if self.send_queue.len() == 1 {
+            let tail = &self.send_queue[0].bytes[self.front_sent..];
+            self.send_iovs[0].iov_base = tail.as_ptr() as *mut c_void;
+            self.send_iovs[0].iov_len = tail.len();
+            self.send_msg.msg_iovlen = 1;
+            self.armed_bytes = tail.len();
+            return tail.len();
+        }
         let mut total = 0usize;
         let mut k = 0usize;
         for (i, item) in self.send_queue.iter().take(self.send_iovs.len()).enumerate() {
@@ -888,14 +838,7 @@ impl<U> Connection<U> {
     /// Advance the send cursor by `n` bytes (clamped to the armed gather): fully-sent PDUs are popped and tallied by
     /// kind; a partially-sent leader updates the front cursor. A popped [`SendBuf::recycled`] segment's storage goes
     /// back to the ring's body pool as it drops.
-    ///
-    /// `carrier` is the zero-copy send that moved the bytes, `None` for a plain send. A PDU that a zero-copy send
-    /// carried goes to the ledger instead of dropping here.
-    pub(crate) fn advance_sent(&mut self, n: usize, carrier: Option<u32>) -> SendProgress {
-        #[cfg(not(feature = "net-server"))]
-        let _ = carrier;
-        #[cfg(feature = "net-server")]
-        let mut front_was_partial = self.front_sent > 0;
+    pub(crate) fn advance_sent(&mut self, n: usize) -> SendProgress {
         let mut n = n.min(self.armed_bytes);
         self.armed_bytes -= n;
         let mut progress = SendProgress {
@@ -917,10 +860,6 @@ impl<U> Connection<U> {
                 - self.front_sent;
             if n < front_remaining {
                 self.front_sent += n;
-                #[cfg(feature = "net-server")]
-                if let (Some(seq), Some(zc)) = (carrier, self.zc.as_deref_mut()) {
-                    zc.carried_front(seq);
-                }
                 break;
             }
             n -= front_remaining;
@@ -930,8 +869,8 @@ impl<U> Connection<U> {
             match item.kind {
                 SendKind::ReplyLast => progress.replies += 1,
                 SendKind::Push => progress.pushes += 1,
-                // Tallied by the final segment of the reply or the push.
-                SendKind::ReplyPart | SendKind::PushPart => {}
+                // Tallied by the reply's final ReplyLast segment.
+                SendKind::ReplyPart => {}
             }
             // A flushed tail chunk frees this connection's share of the ring, and its buffer goes back to the pool -
             // which only the reactor can do, so the id rides out on the progress. Not conditioned on a tail being
@@ -953,26 +892,8 @@ impl<U> Connection<U> {
                     }
                 }
             }
-            #[cfg(feature = "net-server")]
-            if let Some(zc) = self.zc.as_deref_mut() {
-                zc.retire(item, carrier, std::mem::take(&mut front_was_partial));
-            }
-        }
-        #[cfg(feature = "net-server")]
-        if let Some(zc) = self.zc.as_deref_mut() {
-            zc.release();
         }
         progress
-    }
-
-    /// Whether a file body is streaming or still has chunks queued. Its sends keep the copy, since the tail paces
-    /// itself on chunks flushing.
-    #[cfg(feature = "net-server")]
-    pub(crate) fn file_body_in_flight(&self) -> bool {
-        #[cfg(feature = "uring-fs")]
-        return self.chunk_out > 0 || self.tail_active();
-        #[cfg(not(feature = "uring-fs"))]
-        false
     }
 
     /// Stable pointer to the send `msghdr` for an SQE `addr` field.

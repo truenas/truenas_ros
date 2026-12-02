@@ -13,7 +13,6 @@ use super::protocol::{Body, ClientAddr, CloseReason, SendBuf};
 use crate::uring::user_data::{pack_raw, unpack_raw};
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::os::fd::RawFd;
 use std::ptr;
 
 /// The operation a completion refers to (low 8 bits of `user_data`).
@@ -47,47 +46,22 @@ pub(crate) enum Op {
     /// A standalone `TIMEOUT` bounding a `TlsParked` slot's handshake; on expiry, if the slot is still parked, it is
     /// shed (`tls_handshake_timeout`).
     HandshakeTimeout = 14,
-    /// A `FIXED_FD_INSTALL` for a `body`-handler connection **detach** - like `FdInstall` but from a `Serving` slot,
-    /// furnishing the real fd to the consumer's detach worker (`Response::Detach`).
-    DetachInstall = 15,
-    /// An `IORING_OP_SPLICE` moving a framed message body from the connection's socket straight to a consumer fd
-    /// (`Framing::SpliceBody`), zero-copy.
-    SpliceRecv = 16,
-    /// A one-shot `POLL_ADD` for `POLLIN` on a splicing connection's socket, armed when the body splice returned
-    /// `-EAGAIN`. Its completion resubmits the splice for the remainder.
-    SplicePoll = 17,
-    /// The `LINK_TIMEOUT` linked to a recv as its idle or request clock. Kept apart from `LinkTimeout` because a
-    /// cancelled `MSG_WAITALL` recv that had consumed bytes completes with `res = done_io > 0`, the same as a peer FIN
-    /// mid-frame, and only this CQE tells a timeout (`-ETIME`) from a truncation (`on_recv_clock`).
-    RecvClock = 18,
-    /// A standalone `TIMEOUT` bounding a kTLS body splice's inactivity. The kernel arms a linked timeout only after the
-    /// head's blocking `issue()` returns, so a blocking kTLS splice cannot carry a `LINK_TIMEOUT`, and this watchdog
-    /// cancels the splice with `ASYNC_CANCEL` instead (`arm_splice_deadline`).
-    SpliceDeadline = 19,
+    /// The ring's clock sweep. It is a standalone `TIMEOUT` that stays armed while any connection has a deadline. Its
+    /// completion cancels each recv and send whose clock ran out, and closes each connection whose receipt budget is
+    /// spent (`Reactor::on_sweep`). It is not counted in any `conn.ops`.
+    Sweep = 18,
     /// An `IORING_OP_CONNECT` establishing an outbound connection on a socket installed into the pool. Client-only, and
     /// the server's `dispatch` routes it to `unreachable!`.
     Connect = 20,
     /// A backoff `TIMEOUT` for a recv parked on an exhausted buffer pool (`recv_shortage_retry`), whose completion
     /// re-pumps the connection. Server-only, and not counted in `conn.ops`.
     RecvRetry = 21,
-    /// A standalone `TIMEOUT` bounding the **total** receipt of one message (`ServerConfig::max_receipt_time`), armed
-    /// as the message's first byte lands and retired as it is delivered. Server-only, and not counted in `conn.ops`.
-    ReceiptDeadline = 22,
     /// The ring's periodic maintenance `TIMEOUT` (server-only): its completion rebalances the buffer pools - the one
     /// observation quiet rings get, since pressure rides completions and silence has none -- and re-arms itself.
     Maintain = 23,
     /// An `IORING_OP_MSG_RING` sending an accepted connection's descriptor to the ring of a spread with the fewest
     /// connections (server-only). The slot field is this ring's slot and the generation field the listener index.
     Handoff = 24,
-    /// A zero-copy send and later its notification (server-only). The generation field carries the send's sequence
-    /// instead. That is safe because a connection keeps its slot while it owes a zero-copy completion.
-    SendZc = 25,
-    /// The `TCP_USER_TIMEOUT` setsockopt of a closing connection with zero-copy bytes still unacknowledged
-    /// (server-only). Not counted in `conn.ops`, but the held `CLOSE` waits for it.
-    ZcLinger = 26,
-    /// The `CONNECT` to `AF_UNSPEC` that resets a socket at stop while it still owes notifications (server-only, staged
-    /// by the teardown drain alone).
-    ZcReset = 27,
     /// The completion another ring's `Handoff` posts here: `res` is the slot the kernel installed the connection in,
     /// and the slot field is the listener index (server-only). Its tag is
     /// [`TAG_POSTED`](crate::uring::user_data::TAG_POSTED), since nothing on this ring staged it.
@@ -95,6 +69,7 @@ pub(crate) enum Op {
 }
 
 impl Op {
+    #[inline]
     fn from_u8(v: u8) -> Option<Op> {
         Some(match v {
             0 => Op::Accept,
@@ -112,19 +87,11 @@ impl Op {
             12 => Op::FdInstall,
             13 => Op::AcceptRetry,
             14 => Op::HandshakeTimeout,
-            15 => Op::DetachInstall,
-            16 => Op::SpliceRecv,
-            17 => Op::SplicePoll,
-            18 => Op::RecvClock,
-            19 => Op::SpliceDeadline,
+            18 => Op::Sweep,
             20 => Op::Connect,
             21 => Op::RecvRetry,
-            22 => Op::ReceiptDeadline,
             23 => Op::Maintain,
             24 => Op::Handoff,
-            25 => Op::SendZc,
-            26 => Op::ZcLinger,
-            27 => Op::ZcReset,
             crate::uring::user_data::TAG_POSTED => Op::Handed,
             _ => return None,
         })
@@ -133,11 +100,13 @@ impl Op {
 
 /// Encode `(op, slot, generation)` into an SQE `user_data` token - the stream vocabulary over the shared raw codec.
 /// Stream tags stay inside the `0x00..=0x7F` domain (`user_data::TAG_FS_DOMAIN` marks the other half).
+#[inline]
 pub(crate) fn pack(op: Op, slot: u32, generation: u32) -> u64 {
     pack_raw(op as u8, slot, generation)
 }
 
 /// Decode a CQE `user_data` token. `op` is `None` for an unrecognized tag.
+#[inline]
 pub(crate) fn unpack(user_data: u64) -> (Option<Op>, u32, u32) {
     let (tag, slot, generation) = unpack_raw(user_data);
     (Op::from_u8(tag), slot, generation)
@@ -153,11 +122,8 @@ enum SendKind {
     /// A non-final segment of a vectored reply (e.g. the head): already part of a reply the final segment will retire,
     /// so it tallies nothing.
     ReplyPart,
-    /// The last (or only) segment of an out-of-band pushed PDU: tallies one push.
+    /// An out-of-band pushed PDU.
     Push,
-    /// A non-final segment of a pushed PDU sent in parts: already part of a push the final segment will tally, so it
-    /// tallies nothing.
-    PushPart,
 }
 
 /// A connection's hold on a pool buffer: which buffer, and where it lives.
@@ -243,9 +209,10 @@ impl RecvBuf {
     /// Whether an armed recv must acquire a buffer, being pool-backed with none held and no destination of its own. The
     /// submit answers this by setting `IOSQE_BUFFER_SELECT`.
     ///
-    /// **`filled` alone cannot say so.** A promote off a spliced body's held claim copies nothing yet leaves storage of
-    /// its own, which a fresh claim would orphan, and `submit_recv` decides the select before it promotes. Non-empty
-    /// `owned` is the mark, which `promote_for` sets and only `release`, `take_owned` and `forfeit_owned` clear.
+    /// **`filled` alone cannot say so.** A promote off a held claim with nothing buffered, one a leased write still
+    /// holds, copies nothing yet leaves storage of its own, which a fresh claim would orphan, and `submit_recv` decides
+    /// the select before it promotes. Non-empty `owned` is the mark, which `promote_for` sets and only `release`,
+    /// `take_owned` and `forfeit_owned` clear.
     pub(crate) fn needs_buffer(&self) -> bool {
         self.pooled && self.claim.is_none() && self.filled == 0 && self.owned.is_empty()
     }
@@ -806,30 +773,6 @@ pub(crate) struct Connection<U> {
     /// body arriving slower than the pool's maintenance tick keeps what it is owed.
     #[cfg(feature = "net-server")]
     body_ticket: Ticket,
-    // ---- spliced body ----
-    // A framed body spliced straight from the socket to a borrowed consumer fd (`Framing::SpliceBody`). `splicing` is
-    // its own in-flight flag because a splice's SQE `fd` is the pipe, so `close_conn` cancels it by `user_data` rather
-    // than by fd.
-    pub splicing: bool, // an `IORING_OP_SPLICE` is in flight
-    // Waiting on a `POLL_ADD` for the socket after a splice returned `-EAGAIN`. Unlike `splicing`, this op rides the
-    // socket fd, so `close_conn`'s fd-keyed cancel reaches it.
-    pub splice_polling: bool,
-    pub splice_fd: RawFd,        // consumer destination fd (borrowed)
-    pub splice_remaining: usize, // body bytes still to splice
-    // kTLS-splice inactivity watchdog state (a standalone `TIMEOUT`; see `arm_splice_deadline` for the
-    // one-per-connection idempotency invariant). `splice_watermark` is the remaining byte count at the last arm; the
-    // next expiry re-arms if it dropped (progress) or cancels the splice if unchanged (stall).
-    pub splice_deadline_armed: bool,
-    /// Watchdogs retired but not yet reaped. A retire clears the flag and only stages the cancel, so the old timer's
-    /// `-ETIME` can arrive after the successor is armed, with the same `user_data` since that carries the slot's
-    /// generation. This count tells them apart. Each retired timer owes exactly one completion, and they come back in
-    /// order, since the successor is armed later with the same duration.
-    pub splice_deadline_owed: u32,
-    pub splice_watermark: usize,
-    /// `splice_remaining` when the current body opened, or when its last receipt budget was renewed, so an expiry can
-    /// tell a window's worth of progress from a stall. Only the splice path sets it; a buffered message is bounded
-    /// whole and needs no mark. See `ServerConfig::receipt_window_bytes`.
-    pub receipt_window_mark: usize,
     // ---- send side ----
     // Outgoing PDUs (request replies and pushes) queued FIFO in production order; the leading PDUs are (partially) in
     // flight while `sending`. Enqueuing more while a send is in flight is safe: the armed `Vec`s' heap data does not
@@ -846,41 +789,33 @@ pub(crate) struct Connection<U> {
     // stable for the life of the op.
     send_iovs: Box<[libc::iovec]>,
     send_msg: libc::msghdr,
-    /// Made at the first zero-copy send.
-    #[cfg(feature = "net-server")]
-    pub(crate) zc: Option<Box<ZcLedger>>,
     // ---- scheduling / lifecycle (owned by the server's state machine) ----
     pub recving: bool, // a recv op is in flight
     // The in-flight recv is an idle header read (armed with nothing buffered -- parked for the next request). Captured
     // at arm time - a property of the armed read; a kTLS continuation clears it (mid-message is never idle).
     pub recv_idle: bool,
-    // A send completed since the idle clock was last armed. The clock runs from recv arm time, so a fire whose interval
-    // saw a completed send measured busy time, and `finish_failed_recv` re-arms a fresh clock instead of reaping.
-    // Cleared each idle arm, set by `on_send_complete`.
-    pub served_since_idle_arm: bool,
-    // ---- recv clock pairing (short-read disambiguation) ----
-    // Whether the in-flight recv carries a linked clock (`Op::RecvClock`). A cancelled `MSG_WAITALL` recv that had
-    // consumed bytes looks like a peer FIN mid-frame, so classification waits for the clock's own CQE (`-ETIME` means
-    // it fired). All three fields are set at recv arm time.
-    pub recv_clock_armed: bool,
-    // The current pair's clock CQE result, when it reaped before the recv's (CQE order within a pair is not
-    // guaranteed): `Some(fired)`.
-    pub recv_clock_fired: Option<bool>,
-    // A short positive recv completion parked until its clock CQE resolves it, with the recv's `was_idle` and op, since
-    // a fired clock on an active transfer resumes the read. The pump must not re-arm the recv side while set. Both CQEs
-    // of a linked pair come from one task-work run, so the stash resolves in the same reap batch.
-    pub recv_close_stash: Option<(bool, Op)>,
+    // ---- clocks, read by the ring's sweep (`Reactor::on_sweep`) ----
+    // Each deadline is a `CLOCK_MONOTONIC` time in nanoseconds, and 0 means no deadline. The recv and send deadlines
+    // are stamped when their op is armed. They are only read while that op is in flight, so nothing needs to clear
+    // them.
+    pub recv_due: u64,
+    pub send_due: u64,
+    // The op of the in-flight recv, so that the sweep's cancel can name it.
+    pub recv_op: Op,
+    // Set when the sweep cancels the in-flight recv or send because its clock ran out. The completion reads the flag. A
+    // cancelled `MSG_WAITALL` recv that had consumed bytes completes with `res = done_io > 0` (`io_sendrecv_fail`,
+    // `io_uring/net.c`). A peer FIN in the middle of a frame looks the same, and only the flag tells them apart.
+    pub recv_timed_out: bool,
+    pub send_timed_out: bool,
     // A `RecvRetry` backoff timer is pending for this connection's parked read. Set at arm, cleared when the timer's
     // CQE is consumed - the dedup that keeps a connection whose park is re-entered (another path pumped it meanwhile
     // and hit the dry pool again) at one live timer.
     pub recv_retry_armed: bool,
-    // A `ReceiptDeadline` timer is in flight for the message this connection is receiving. The dedup key for the arm:
-    // cleared by the cancel at delivery or by the expiry itself, and nowhere else.
+    // The receipt deadline of the message this connection is receiving, where 0 means none. The first non-idle read of
+    // the message stamps it, and no later read does. It is cleared when the message is delivered from the wire or held
+    // at `held_cap`.
     #[cfg(feature = "net-server")]
-    pub receipt_deadline_armed: bool,
-    /// Budgets retired but not yet reaped - see [`Connection::splice_deadline_owed`], which this mirrors exactly.
-    #[cfg(feature = "net-server")]
-    pub receipt_deadline_owed: u32,
+    pub receipt_due: u64,
     /// A read of this connection's that would take storage of the body pool waits in the pool's queue of what is held
     /// back for the ring's held bytes to fall under `ServerConfig::held_cap`. The queue's dedup key, set as the read is
     /// held and cleared as it is taken off the queue, and nowhere else.
@@ -893,14 +828,9 @@ pub(crate) struct Connection<U> {
     /// a connection that fell back to storage of its own holds some for good.
     #[cfg(feature = "net-server")]
     pub(crate) let_in: bool,
-    // A push could not be queued while the connection was detached (its worker owns the raw stream, so it cannot be
-    // torn down mid-detach): evict with this reason when the worker resumes it. `SendBacklog` for an overflow, and
-    // `WorkerClosed` for a push whose step refused the PDU, as the serving side of each reports.
-    pub evict_on_resume: Option<CloseReason>,
     // A flush-close is pending. The connection's final PDU, if any, is queued, and it closes with this reason once the
     // send queue drains (`Response::ReplyClose`, `Deferred::reply_close`, `PushHandle::close`). While set the recv side
-    // is retired, and later injected outcomes and pushes for this connection are dropped. On a detached connection it
-    // is only marked, and the close lands at resume like `evict_on_resume`.
+    // is retired, and later injected outcomes and pushes for this connection are dropped.
     pub close_on_flush: Option<CloseReason>,
     // The peer half-closed (`shutdown(SHUT_WR)`, or a plain close) while this connection still owed a response. It must
     // stay distinct from `close_on_flush`.
@@ -991,7 +921,3 @@ pub(crate) struct SendProgress {
 mod tests;
 
 mod connection;
-#[cfg(feature = "net-server")]
-mod zero_copy;
-#[cfg(feature = "net-server")]
-pub(crate) use zero_copy::{ZC_WINDOW, ZcLedger};

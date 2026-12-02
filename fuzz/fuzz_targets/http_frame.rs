@@ -41,7 +41,7 @@ fuzz_target!(|data: &[u8]| {
         // Ran out of bytes: parked for the next message (`More`) or still receiving one already begun
         // (`MoreInMessage`).
         Framing::More | Framing::MoreInMessage => {}
-        // The http framer never asks for exact counts, never splices, and never returns Invalid — failures become
+        // The http framer never asks for exact counts and never returns Invalid — failures become
         // Phase::Fail plus a degenerate Complete so the glue can answer with a real status.
         other => panic!("http framer returned {other:?}"),
     }

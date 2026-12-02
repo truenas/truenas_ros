@@ -110,12 +110,6 @@ impl HttpConfig {
     pub fn recv_buffer_bytes(&self) -> usize {
         STREAM_WINDOW.saturating_mul(RECV_BUFFER_WINDOWS)
     }
-
-    /// The [`ServerConfig::receipt_window_bytes`] matching this codec's window, so a spliced body meets the same
-    /// receipt floor as a streamed one.
-    pub fn receipt_window_bytes(&self) -> usize {
-        STREAM_WINDOW
-    }
 }
 
 /// The most body a single streamed delivery carries, picked here so the peer's chunk size does not pick it.

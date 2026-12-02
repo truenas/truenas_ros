@@ -16,19 +16,14 @@ use truenas_ros::net::server::fuzz::{FrameStep, frame_step};
 fuzz_target!(|input: (u8, u64, u64, u64, u64, Option<u64>)| {
     let (sel, a, b, buffered, max_request_bytes, threshold) = input;
     // u64 == usize here (64-bit), so the full range — including the overflow edges — is reachable.
-    let verdict = match sel % 7 {
+    let verdict = match sel % 6 {
         0 => Framing::Need(a as usize),
         1 => Framing::More,
-        4 => Framing::MoreInMessage,
-        5 => Framing::NeedInMessage(a as usize),
+        3 => Framing::MoreInMessage,
+        4 => Framing::NeedInMessage(a as usize),
         2 => Framing::Complete {
             header_len: a as usize,
             body_len: b as usize,
-        },
-        3 => Framing::SpliceBody {
-            header_len: a as usize,
-            body_len: b as usize,
-            fd: -1, // frame_step passes the fd through untouched
         },
         _ => Framing::Invalid,
     };
@@ -99,26 +94,6 @@ fuzz_target!(|input: (u8, u64, u64, u64, u64, Option<u64>)| {
                     "ReadHeader exact: {after} over cap {max_request_bytes}"
                 );
             }
-        }
-        FrameStep::SpliceBody {
-            header_len, body_len, ..
-        } => {
-            // Splice keeps only the header buffered; the body streams to `fd`, never sliced from `buf`. The invariant:
-            // header+body doesn't overflow, both are non-zero, the header fits the cap, and the whole header (and
-            // nothing past it) is buffered.
-            let total = header_len
-                .checked_add(body_len)
-                .expect("SpliceBody: header+body overflows usize");
-            assert!(total > 0, "SpliceBody: empty frame");
-            assert!(header_len > 0 && body_len > 0, "SpliceBody: zero part");
-            assert!(
-                header_len <= max_request_bytes,
-                "SpliceBody: header {header_len} over cap {max_request_bytes}"
-            );
-            assert_eq!(
-                buffered, header_len,
-                "SpliceBody: buffered {buffered} != header {header_len}"
-            );
         }
         // A close is always safe.
         FrameStep::Close(_) => {}

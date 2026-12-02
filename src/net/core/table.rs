@@ -78,13 +78,6 @@ pub(crate) enum SlotState<U> {
     TlsParked(Box<ClientAddr>),
     /// Serving requests.
     Serving(Box<Connection<U>>),
-    /// A `body`-handler connection whose detach `FIXED_FD_INSTALL` is in flight. Holds the live connection so resume
-    /// restores its `U`/buffers (unlike `TlsInstalling`, which precedes any connection).
-    Detaching(Box<Connection<U>>),
-    /// A connection detached to the consumer's worker: a real fd was furnished and the slot is parked - holding the
-    /// live connection, no in-flight ring op - until the worker signals via its `Detached` handle. Like `TlsParked`,
-    /// but retains the `Connection` for resume.
-    Detached(Box<Connection<U>>),
 }
 
 /// All pool slots plus the live-connection count. Each slot rides the shared generation-guarded [`SlotEntry`] (see its
@@ -109,11 +102,7 @@ impl<U> ConnTable<U> {
         self.slots.len()
     }
 
-    /// Connections holding a `Connection`: `Serving`, plus `Detaching` and `Detached`.
-    ///
-    /// The wider meaning is load-bearing and easy to "correct" away: the graceful drain's completion test reads this,
-    /// and a detached socket is still a worker's to finish with. Narrow it to `Serving` and the drain tears the ring
-    /// down under one.
+    /// Connections holding a `Connection`, the `Serving` slots.
     pub(crate) fn active(&self) -> u32 {
         self.active
     }
@@ -125,15 +114,6 @@ impl<U> ConnTable<U> {
         self.slots.iter().any(|e| matches!(e.state, SlotState::Empty))
     }
 
-    /// The first `Empty` slot, for a socket a server adopts. Only a server with no listener adopts. Its slots hold only
-    /// connections, and a connection's slot turns `Empty` once its `CLOSE` reaps, since the teardown counts as one
-    /// of its ops. So the kernel's slot is free too.
-    #[cfg(feature = "net-server")]
-    pub(crate) fn first_empty(&self) -> Option<u32> {
-        let slot = self.slots.iter().position(|e| matches!(e.state, SlotState::Empty))?;
-        u32::try_from(slot).ok()
-    }
-
     /// Whether `slot` holds nothing: free, or freed and awaiting reuse.
     #[cfg(feature = "net-server")]
     pub(crate) fn is_empty(&self, slot: u32) -> bool {
@@ -143,12 +123,14 @@ impl<U> ConnTable<U> {
     }
 
     /// The slot's current generation (valid in every state, including `Empty` - it guards reuse).
+    #[inline]
     pub(crate) fn generation(&self, slot: u32) -> u64 {
         self.slots[slot as usize].generation
     }
 
     /// The low 32 bits of the slot's generation - the value a kernel op packs into its `user_data` (see [`SlotEntry`]).
     /// Use this when routing/matching a kernel completion; use [`ConnTable::generation`] for a channel handle.
+    #[inline]
     pub(crate) fn generation_low(&self, slot: u32) -> u32 {
         self.slots[slot as usize].generation as u32
     }
@@ -156,23 +138,26 @@ impl<U> ConnTable<U> {
     /// The serving connection in `slot`. For paths where the slot was just generation-checked (or a completion landed
     /// on it while it holds ops) -- a missing connection there is a state-machine bug, so this panics rather than
     /// propagating an impossible `None`.
+    #[inline]
     pub(crate) fn conn(&self, slot: u32) -> &Connection<U> {
-        match &self.slots[slot as usize].state {
-            SlotState::Serving(conn) => conn,
-            _ => panic!("slot {slot} is not serving"),
+        match self.slots.get(slot as usize).map(|e| &e.state) {
+            Some(SlotState::Serving(conn)) => conn,
+            _ => not_serving(slot),
         }
     }
 
     /// As [`ConnTable::conn`], mutably.
+    #[inline]
     pub(crate) fn conn_mut(&mut self, slot: u32) -> &mut Connection<U> {
-        match &mut self.slots[slot as usize].state {
-            SlotState::Serving(conn) => conn,
-            _ => panic!("slot {slot} is not serving"),
+        match self.slots.get_mut(slot as usize).map(|e| &mut e.state) {
+            Some(SlotState::Serving(conn)) => conn,
+            _ => not_serving(slot),
         }
     }
 
     /// The serving connection in `slot`, or `None` when the slot is out of range or not serving - for teardown paths
     /// where "nothing to track" is a normal case (reject/out-of-range closes).
+    #[inline]
     pub(crate) fn get_conn_mut(&mut self, slot: u32) -> Option<&mut Connection<U>> {
         match self.slots.get_mut(slot as usize)?.state {
             SlotState::Serving(ref mut conn) => Some(conn),
@@ -181,7 +166,8 @@ impl<U> ConnTable<U> {
     }
 
     /// The serving connection in `slot`, immutably, or `None` when out of range or not serving - for the pump loop,
-    /// which must stop cleanly if a handler just detached or closed the connection (see [`ConnTable::get_conn_mut`]).
+    /// which must stop cleanly if a handler just closed the connection (see [`ConnTable::get_conn_mut`]).
+    #[inline]
     pub(crate) fn get_conn(&self, slot: u32) -> Option<&Connection<U>> {
         match self.slots.get(slot as usize)?.state {
             SlotState::Serving(ref conn) => Some(conn),
@@ -197,44 +183,35 @@ impl<U> ConnTable<U> {
             .is_some_and(|e| e.generation == generation && matches!(e.state, SlotState::Serving(_)))
     }
 
-    /// The live connection in `slot` at exactly `generation` (full `u64`) for **push** delivery: `Serving`, or parked
-    /// across a detach (`Detaching`/`Detached` - the connection is alive and will resume, so pushes queue rather than
-    /// drop). The `bool` is "serving": only then may the caller kick a send - a detached connection's raw stream
-    /// belongs to its worker.
-    pub(crate) fn push_conn_mut(&mut self, slot: u32, generation: u64) -> Option<(&mut Connection<U>, bool)> {
+    /// The serving connection in `slot` at exactly `generation` (full `u64`) for **push** delivery.
+    pub(crate) fn push_conn_mut(&mut self, slot: u32, generation: u64) -> Option<&mut Connection<U>> {
         let e = self.slots.get_mut(slot as usize)?;
         if e.generation != generation {
             return None;
         }
         match &mut e.state {
-            SlotState::Serving(conn) => Some((conn, true)),
-            SlotState::Detaching(conn) | SlotState::Detached(conn) => Some((conn, false)),
+            SlotState::Serving(conn) => Some(conn),
             _ => None,
         }
     }
 
-    /// The connection in `slot` at a completion's `generation`, serving or parked across a detach.
-    ///
-    /// For a completion that must retire per-connection state, such as a standalone timer's dedup flag, whether or not
-    /// the connection is reachable for work now. [`ConnTable::begin_detach`] keeps the same `Connection` and
-    /// generation, so a flag retired only behind [`ConnTable::slot_matches_cqe`] stays set across a detach and
-    /// suppresses every later arm.
+    /// The serving connection in `slot` at a completion's `generation`, for a completion that retires
+    /// per-connection state such as a standalone timer's dedup count.
     pub(crate) fn conn_at_cqe_mut(&mut self, slot: u32, generation: u32) -> Option<&mut Connection<U>> {
         let e = self.slots.get_mut(slot as usize)?;
         if e.generation as u32 != generation {
             return None;
         }
         match &mut e.state {
-            SlotState::Serving(conn) | SlotState::Detaching(conn) | SlotState::Detached(conn) => Some(conn),
+            SlotState::Serving(conn) => Some(conn),
             _ => None,
         }
     }
 
     /// As [`ConnTable::slot_matches`] but for a kernel completion, whose `user_data` carried only the low 32 bits of
     /// the generation. A completion never outlives its op's incarnation (the slot frees only at `ops == 0`), so the low
-    /// bits are an exact match - this is belt-and-suspenders on that invariant. Zero-copy notifications keep it too,
-    /// since a connection holds its `CLOSE` until the last one. Their tag carries a sequence where the generation would
-    /// be.
+    /// bits are an exact match - this is belt-and-suspenders on that invariant.
+    #[inline]
     pub(crate) fn slot_matches_cqe(&self, slot: u32, generation: u32) -> bool {
         self.slots
             .get(slot as usize)
@@ -384,58 +361,6 @@ impl<U> ConnTable<U> {
         }
     }
 
-    /// Move a serving connection into `Detaching` (its detach `FIXED_FD_INSTALL` is now in flight). Keeps the
-    /// `Connection` and the live count - the connection is parked, not gone.
-    pub(crate) fn begin_detach(&mut self, slot: u32) {
-        let e = &mut self.slots[slot as usize];
-        let conn = match std::mem::replace(&mut e.state, SlotState::Empty) {
-            SlotState::Serving(conn) => conn,
-            _ => panic!("begin_detach on non-serving slot {slot}"),
-        };
-        e.state = SlotState::Detaching(conn);
-    }
-
-    /// Move a `Detaching` slot to `Detached` and hand back the parked connection, so the detach handler runs against
-    /// the slot rather than across an `Empty` one. `None` if the slot was not `Detaching` (a stale completion), leaving
-    /// it unchanged.
-    ///
-    /// The connection never leaves the table, so an unwinding handler cannot strand the slot `Empty` with its
-    /// generation un-bumped - which would let a later accept reuse it at a generation retained handles still match.
-    pub(crate) fn park_detached_in_place(&mut self, slot: u32) -> Option<&mut Connection<U>> {
-        let e = self.slots.get_mut(slot as usize)?;
-        let conn = match std::mem::replace(&mut e.state, SlotState::Empty) {
-            SlotState::Detaching(conn) => conn,
-            other => {
-                e.state = other;
-                return None;
-            }
-        };
-        e.state = SlotState::Detached(conn);
-        match &mut e.state {
-            SlotState::Detached(conn) => Some(conn),
-            _ => unreachable!("just stored"),
-        }
-    }
-
-    /// Move a `Detaching`/`Detached` connection back to `Serving` in place (the live count is unchanged - it was
-    /// counted throughout the detach). Used by resume (then re-arm recv) and by detach-close (then `close_conn`, so
-    /// teardown/active accounting reuse the serving path). Returns whether the slot was in a detach state (a stale
-    /// outcome gets `false`, unchanged).
-    pub(crate) fn reattach(&mut self, slot: u32) -> bool {
-        let Some(e) = self.slots.get_mut(slot as usize) else {
-            return false;
-        };
-        let conn = match std::mem::replace(&mut e.state, SlotState::Empty) {
-            SlotState::Detaching(conn) | SlotState::Detached(conn) => conn,
-            other => {
-                e.state = other;
-                return false;
-            }
-        };
-        e.state = SlotState::Serving(conn);
-        true
-    }
-
     /// Leak every slot without running its destructors: the per-connection recv/send buffers and boxed peer-fetch pads
     /// stay allocated forever instead of being freed. Used only on the teardown path when the ring drain failed and the
     /// kernel may still have an in-flight op writing into one of those buffers - leaking keeps the addresses
@@ -454,7 +379,7 @@ impl<U> ConnTable<U> {
     pub(crate) fn forfeit_recv_claim(&mut self, slot: u32) -> Option<super::conn::RecvClaim> {
         let e = self.slots.get_mut(slot as usize)?;
         let conn = match &mut e.state {
-            SlotState::Serving(conn) | SlotState::Detaching(conn) | SlotState::Detached(conn) => conn,
+            SlotState::Serving(conn) => conn,
             _ => return None,
         };
         conn.forfeit_recv_buf()
@@ -471,9 +396,7 @@ impl<U> ConnTable<U> {
             return (None, None);
         };
         match &mut e.state {
-            SlotState::Serving(conn) | SlotState::Detaching(conn) | SlotState::Detached(conn) => {
-                conn.forfeit_body_storage()
-            }
+            SlotState::Serving(conn) => conn.forfeit_body_storage(),
             _ => (None, None),
         }
     }
@@ -485,24 +408,19 @@ impl<U> ConnTable<U> {
             return Vec::new();
         };
         match &mut e.state {
-            SlotState::Serving(conn) | SlotState::Detaching(conn) | SlotState::Detached(conn) => {
-                conn.drain_pooled_bids()
-            }
+            SlotState::Serving(conn) => conn.drain_pooled_bids(),
             _ => Vec::new(),
         }
     }
 
     /// Empty the slot (whatever its state) and bump its generation so outstanding tokens go stale. Returns whether a
-    /// live connection was freed -- `Serving` or a detach state (the caller counts those; peer fetches and TLS parks
-    /// were never counted live).
+    /// live connection was freed, a `Serving` one (the caller counts those; peer fetches and TLS parks were never
+    /// counted live).
     pub(crate) fn free(&mut self, slot: u32) -> bool {
         let Some(e) = self.slots.get_mut(slot as usize) else {
             return false;
         };
-        let was_live = matches!(
-            e.state,
-            SlotState::Serving(_) | SlotState::Detaching(_) | SlotState::Detached(_)
-        );
+        let was_live = matches!(e.state, SlotState::Serving(_));
         e.state = SlotState::Empty;
         e.generation = e.generation.wrapping_add(1);
         if was_live {
@@ -515,6 +433,14 @@ impl<U> ConnTable<U> {
     pub(crate) fn iter(&self) -> impl Iterator<Item = (u32, &SlotEntry<SlotState<U>>)> + '_ {
         self.slots.iter().enumerate().map(|(slot, e)| (slot as u32, e))
     }
+}
+
+/// The panic of [`ConnTable::conn`] and [`ConnTable::conn_mut`]. It is kept out of line because its formatting code
+/// would make every lookup too large to inline, and the request path makes many lookups.
+#[cold]
+#[inline(never)]
+fn not_serving(slot: u32) -> ! {
+    panic!("slot {slot} is not serving")
 }
 
 #[cfg(test)]
@@ -565,46 +491,6 @@ mod tests {
         assert!(!t.slot_matches(0, 0)); // token minted for gen 0 is stale
         assert!(!t.free(0)); // freeing an empty slot counts nothing
         assert_eq!(t.generation(0), 2); // but still bumps
-    }
-
-    /// A detach keeps the same `Connection` at the same generation, so `slot_matches_cqe` refuses work against the slot
-    /// while `conn_at_cqe_mut` still reaches the connection whose timer flag a completion must retire.
-    #[test]
-    fn a_detached_slot_keeps_the_connection_a_completion_must_reach() {
-        let mut t: ConnTable<()> = ConnTable::new(1);
-        let conn = crate::net::core::conn::Connection::new(ClientAddr::Unix { cred: None }, (), 1);
-        t.install(0, conn);
-        t.conn_mut(0).recv_retry_armed = true;
-        let cur_gen = t.generation(0) as u32;
-
-        for state in ["detaching", "detached"] {
-            if state == "detaching" {
-                t.begin_detach(0);
-            } else {
-                assert!(t.park_detached_in_place(0).is_some());
-            }
-            assert_eq!(
-                t.generation(0) as u32,
-                cur_gen,
-                "{state}: a detach must not bump the generation"
-            );
-            assert!(
-                !t.slot_matches_cqe(0, cur_gen),
-                "{state}: no work may be done against a detached slot"
-            );
-            assert!(
-                t.conn_at_cqe_mut(0, cur_gen).is_some(),
-                "{state}: but the connection whose flag is stale is right here"
-            );
-        }
-
-        // A recycled slot is a different connection, and its flags are not this completion's to touch.
-        assert!(t.reattach(0));
-        assert!(t.free(0));
-        assert!(
-            t.conn_at_cqe_mut(0, cur_gen).is_none(),
-            "a stale generation must reach nothing"
-        );
     }
 
     #[test]

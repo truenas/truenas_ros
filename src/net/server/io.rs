@@ -1,18 +1,17 @@
-//! The request data plane's role half, the code that runs consumer closures (the framer, the body handler, the detach
-//! hook) or touches server-only fields. The completion bookkeeping is core ([`Reactor`](crate::net::core::reactor)).
+//! The request data plane's role half, the code that runs consumer closures (the framer and the body handler) or
+//! touches server-only fields. The completion bookkeeping is core ([`Reactor`](crate::net::core::reactor)).
 
 use super::Server;
-use super::handles::{Detached, Responder};
-use crate::errno::{self, Errno};
-use crate::fd::owned_from_raw;
+use super::handles::Responder;
+use crate::errno;
 use crate::net::core::bodypool::HeldBack;
+use crate::net::core::conn::Op;
 #[cfg(feature = "uring-fs")]
 use crate::net::core::conn::PendingFile;
-use crate::net::core::conn::{Op, pack};
 use crate::net::core::handles::{Token, stat};
 use crate::net::core::protocol::{CloseReason, Framing};
-use crate::net::core::reactor::{Enacted, Gate, RecvStep, SendStep, SpliceStep};
-use crate::net::server::protocol::{DetachContext, Request, Response};
+use crate::net::core::reactor::{Enacted, Gate, RecvStep, SendStep};
+use crate::net::server::protocol::{Request, Response};
 
 /// Which delivery [`Server::deliver_one`] is running.
 ///
@@ -27,7 +26,6 @@ pub(super) enum Delivery {
     Redelivery,
 }
 use crate::sync::Arc;
-use crate::uring::sys::*;
 
 // The stages that run the consumer's framer/body handler - the only bounds this file needs (the accept handler never
 // runs here).
@@ -125,6 +123,10 @@ where
     /// passes the cap by one at most. A stale read (the connection closed, or its slot was recycled) is passed over.
     /// The hook runs with no borrow of the pool, which it reaches itself.
     pub(super) fn redrive_held_reads(&mut self) -> errno::Result<()> {
+        // `let_go` only hands out what is held back, so there is nothing to do when nothing is held back.
+        if !self.core.body_pool.as_ref().is_some_and(|p| p.borrow().holds_back()) {
+            return Ok(());
+        }
         loop {
             if self.core.stopping() {
                 return Ok(());
@@ -158,15 +160,6 @@ where
         }
     }
 
-    /// A body splice completed (`Op::SpliceRecv`), with the bookkeeping in [`Reactor::on_splice_recv_complete`]. The
-    /// body never entered the buffer, so there is no `deliver_one`.
-    pub(super) fn on_splice_recv(&mut self, slot: u32, generation: u32, res: i32) -> errno::Result<()> {
-        match self.core.on_splice_recv_complete(slot, generation, res)? {
-            SpliceStep::Pump => self.pump(slot, generation),
-            SpliceStep::Done => Ok(()),
-        }
-    }
-
     /// Run the body handler for the current message, drop the request from the recv buffer, and act on the
     /// [`Response`]: queue a reply (and start sending), park for a deferred reply, or close. Also the re-entry point
     /// for [`Deferred::redeliver`] ([`Delivery::Redelivery`]), where the handler works from its own retained state.
@@ -179,7 +172,7 @@ where
                 // Receipt is over the moment the message is handed to the handler, so the budget is retired here rather
                 // than when the next read is armed. Anything later would clock the *handling* too, and a request
                 // offloaded with `Response::Defer` may legitimately run for as long as it likes.
-                self.core.cancel_receipt_deadline(slot, generation)?;
+                self.core.retire_receipt(slot);
                 None
             }
             Delivery::Redelivery => {
@@ -201,8 +194,7 @@ where
                     generation: gen64,
                     req_id,
                 },
-                tx: self.mailbox.inject_tx.clone(),
-                shared: Arc::clone(&self.core.engine.shared),
+                out: Arc::clone(&self.mailbox.out),
             };
             // The leased form also hands out the recv claim, so a handler's `pwritev2_from` can write the body straight
             // from the buffer.
@@ -241,10 +233,9 @@ where
         };
         // The handler has taken what it needs; drop the request from the recv buffer so the next request can be read
         // into it. (A redelivery's frame is empty, so this drains nothing - see `take_body_handoff`.)
-        self.core.table.conn_mut(slot).consume();
         // Nothing buffered means nothing to hold a buffer for: give it back so a connection waiting on its next request
         // costs none.
-        self.core.release_recv_buffer(slot);
+        self.core.consume_and_release(slot);
         // Hand the read-ahead frame back to the message it describes.
         if let Some((header_len, body_len)) = saved
             && let Some(conn) = self.core.table.get_conn_mut(slot)
@@ -269,30 +260,12 @@ where
                 stat!(self.core, deferred);
                 Ok(())
             }
-            Response::Detach(permit) => {
-                // Like Defer: the permit type proves detach() ran, but only its token proves it ran for THIS request.
-                let t = permit.token;
-                if (t.slot, t.generation, t.req_id) != (slot, gen64, req_id) {
-                    return self.core.close_conn(slot, generation, CloseReason::HandlerClosed);
-                }
-                if !self.core.table.conn(slot).detach_settled() {
-                    return self.core.close_conn(slot, generation, CloseReason::HandlerClosed);
-                }
-                // Park as `Detaching` and materialize the real fd; the parked connection resumes or closes when the
-                // worker signals.
-                self.submit_detach_install(slot, generation)
-            }
             // Answered inline with nothing to send (one-way message): the request is complete; keep reading. Any
             // Deferred minted for it is now stale (its `req_id` was never opened).
             Response::Reply(bytes) if bytes.is_empty() => Ok(()),
-            Response::Reply(bytes) => {
-                {
-                    let conn = self.core.table.conn_mut(slot);
-                    conn.outstanding += 1;
-                    conn.enqueue_reply(bytes);
-                }
-                self.core.kick_send(slot, generation)
-            }
+            Response::Reply(bytes) => self.core.queue_reply(slot, generation, bytes),
+            Response::ReplyBuf(buf) if buf.is_empty() => Ok(()),
+            Response::ReplyBuf(buf) => self.core.queue_reply(slot, generation, buf),
             Response::ReplyClose(bytes) => {
                 // The server speaks last. Queue the final PDU, if any, and mark the flush-close, so the pump gate
                 // retires the recv side and the connection closes once the send queue drains.
@@ -355,106 +328,10 @@ where
             SendStep::Done => Ok(()),
         }
     }
-
-    /// The result of zero-copy send `seq` ([`Reactor::on_send_zc_complete`]), then as [`on_send`](Self::on_send).
-    pub(super) fn on_send_zc(&mut self, slot: u32, seq: u32, res: i32, flags: u32) -> errno::Result<()> {
-        let step = self.core.on_send_zc_complete(slot, seq, res, flags)?;
-        let generation = self.core.table.generation_low(slot);
-        #[cfg(feature = "uring-fs")]
-        self.drive_file_tail(slot, generation, false)?;
-        match step {
-            SendStep::Pump => self.pump(slot, generation),
-            SendStep::Done => Ok(()),
-        }
-    }
 }
 
 // Recv/send submission and transport checks - no handler runs here, so no closure bounds.
 impl<U, AcceptFn, HeaderFn, BodyFn> Server<U, AcceptFn, HeaderFn, BodyFn> {
-    /// Materialize a real fd from the pool descriptor for a `body`-handler **detach** and park the connection as
-    /// `Detaching`. `on_detach_install` then furnishes the fd (aliasing the pool socket) to the detach handler. The SQE
-    /// is staged before the state transition, so a stage failure leaves the connection serving.
-    pub(super) fn submit_detach_install(&mut self, slot: u32, generation: u32) -> errno::Result<()> {
-        self.core.stage(pack(Op::DetachInstall, slot, generation), move |sqe| {
-            sqe.opcode = IORING_OP_FIXED_FD_INSTALL;
-            sqe.fd = slot as i32;
-            sqe.flags = IOSQE_FIXED_FILE;
-        })?;
-        self.core.table.begin_detach(slot);
-        Ok(())
-    }
-
-    /// A detach `FIXED_FD_INSTALL` completed (`Op::DetachInstall`): `res` is the furnished real fd (aliasing the pool
-    /// socket) or `-errno`. Hand the fd and a [`Detached`] to the detach handler and park the connection; on install
-    /// failure, during drain, or with no handler registered, close it instead.
-    pub(super) fn on_detach_install(&mut self, slot: u32, generation: u32, res: i32) -> errno::Result<()> {
-        // Kernel completion -> low 32 bits. The slot is `Detaching`, not `Serving`, so `slot_matches_cqe` doesn't
-        // apply - check directly.
-        if self.core.table.generation_low(slot) != generation {
-            if res >= 0 {
-                // The kernel furnished the fd before the slot was recycled. Every path that does not hand the fd to a
-                // `Detached` closes it.
-                // SAFETY: `res` is the freshly installed fd, owned by us and consumed by nobody (the pool socket
-                // survives on the direct descriptor).
-                unsafe { libc::close(res) };
-            }
-            return Ok(()); // slot recycled under a stale completion
-        }
-        // Close instead of handing off on: install failure/cancel, shutdown, or a missing handler (a body handler
-        // returned Detach with none set).
-        if res < 0 || self.core.draining || self.handlers.detach.is_none() {
-            if res >= 0 {
-                // SAFETY: `res` is the freshly installed fd; close the alias we won't use (the pool socket survives on
-                // the direct descriptor).
-                unsafe { libc::close(res) };
-            }
-            // Reattach to `Serving` so close_conn/active reuse the serving path.
-            if self.core.table.reattach(slot) {
-                let reason = if res < 0 {
-                    CloseReason::RecvError(Errno::from_raw(-res))
-                } else if self.core.draining {
-                    CloseReason::ShuttingDown
-                } else {
-                    // No detach handler registered (a body handler returned Response::Detach without
-                    // set_detach_handler): a misconfig.
-                    CloseReason::HandlerClosed
-                };
-                return self.core.close_conn(slot, generation, reason);
-            }
-            return Ok(()); // no longer detaching (stale)
-        }
-        // Hand off. Park first, then run the handler against the parked slot, as the kTLS install->park does
-        // (`park_tls` precedes its handshake handler): the connection must not leave the table across consumer code -
-        // see `park_detached_in_place`.
-        let gen64 = self.core.table.generation(slot);
-        let Some(conn) = self.core.table.park_detached_in_place(slot) else {
-            // No longer detaching (stale): nobody will consume the fd.
-            // SAFETY: `res` is the freshly installed fd, owned and unconsumed.
-            unsafe { libc::close(res) };
-            return Ok(());
-        };
-        // SAFETY: `res` is a fresh owned fd materialized by FIXED_FD_INSTALL.
-        let fd = unsafe { owned_from_raw(res) };
-        let detached = Detached {
-            slot,
-            generation: gen64,
-            fd,
-            tx: self.mailbox.inject_tx.clone(),
-            shared: Arc::clone(&self.core.engine.shared),
-            done: false,
-        };
-        // Disjoint-field borrow: `self.handlers` vs `self.core.table`.
-        let handler = self.handlers.detach.as_mut().expect("checked is_some");
-        handler(
-            DetachContext {
-                peer: &conn.peer,
-                state: &mut conn.state,
-            },
-            detached,
-        );
-        Ok(())
-    }
-
     /// Enact [`Response::ReplyFile`]. Queue the head, install the tail, and issue the first read. With no fs pool to
     /// read on, or a range whose arithmetic wrapped, the connection closes, never a short body.
     ///
@@ -477,7 +354,7 @@ impl<U, AcceptFn, HeaderFn, BodyFn> Server<U, AcceptFn, HeaderFn, BodyFn> {
         if self.fs.is_none() {
             return self
                 .core
-                .close_conn(slot, generation, CloseReason::FileBody(Errno::EOPNOTSUPP));
+                .close_conn(slot, generation, CloseReason::FileBody(errno::Errno::EOPNOTSUPP));
         }
         // Nothing to stream: the head is the whole reply (mirrors the ReplyVectored disposition, including the empty
         // one-way case).
@@ -515,7 +392,7 @@ impl<U, AcceptFn, HeaderFn, BodyFn> Server<U, AcceptFn, HeaderFn, BodyFn> {
         if offset.checked_add(len).is_none_or(|end| end > i64::MAX as u64) {
             return self
                 .core
-                .close_conn(slot, generation, CloseReason::FileBody(Errno::EINVAL));
+                .close_conn(slot, generation, CloseReason::FileBody(errno::Errno::EINVAL));
         }
         let next = PendingFile {
             head,
@@ -714,7 +591,7 @@ impl<U, AcceptFn, HeaderFn, BodyFn> Server<U, AcceptFn, HeaderFn, BodyFn> {
                 stat!(self.core, buf_shortages);
                 let armed = self.fs.as_ref().map_or(0, |fs| fs.pump_selecting());
                 let grew = self.core.body_bufs.as_mut().is_some_and(|p| p.grow(armed));
-                self.core.sync_recv_buf_stats();
+                self.core.mark_buf_stats();
                 self.core.table.conn_mut(slot).tail_release_chunk();
                 return self.drive_file_tail(slot, generation, !grew);
             }
@@ -744,7 +621,7 @@ impl<U, AcceptFn, HeaderFn, BodyFn> Server<U, AcceptFn, HeaderFn, BodyFn> {
                         .close_conn(slot, generation, CloseReason::FileBody(errno::Errno::EIO));
                 };
                 // The loan may have grown the pool.
-                self.core.sync_recv_buf_stats();
+                self.core.mark_buf_stats();
                 // SAFETY: `n` bytes of buffer `bid`, which stays lent until the chunk flushes and `advance_sent` hands
                 // the id back.
                 unsafe { crate::net::core::protocol::SendBuf::pooled(ptr, n as usize, bid) }

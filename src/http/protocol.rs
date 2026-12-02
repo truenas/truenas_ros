@@ -336,6 +336,10 @@ fn now_secs() -> i64 {
 fn force_final(resp: Response) -> Response {
     match resp {
         Response::Reply(b) => Response::ReplyClose(b),
+        Response::ReplyBuf(b) => Response::ReplyVectored {
+            segments: vec![b],
+            close: true,
+        },
         Response::ReplyVectored { segments, .. } => Response::ReplyVectored { segments, close: true },
         #[cfg(feature = "uring-fs")]
         Response::ReplyFile {

@@ -126,7 +126,7 @@ const _: () = assert!(core::mem::size_of::<IoUringFileIndexRange>() == 16);
 /// `struct io_uring_rsrc_update` (16 bytes) - arg for `IORING_REGISTER_FILES_UPDATE`. `data` points to an array of
 /// `nr_args` fds to install starting at registered-file slot `offset`; the kernel `fget`s its own reference to each, so
 /// the caller may close the fd after the call returns.
-#[cfg(any(feature = "net-client", feature = "net-server", feature = "uring-fs"))]
+#[cfg(any(feature = "net-client", feature = "uring-fs"))]
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct IoUringRsrcUpdate {
@@ -134,7 +134,7 @@ pub(crate) struct IoUringRsrcUpdate {
     pub resv: u32,
     pub data: u64, // pointer to the fd array (__aligned_u64 == u64 on 64-bit)
 }
-#[cfg(any(feature = "net-client", feature = "net-server", feature = "uring-fs"))]
+#[cfg(any(feature = "net-client", feature = "uring-fs"))]
 const _: () = assert!(core::mem::size_of::<IoUringRsrcUpdate>() == 16);
 
 /// `struct __kernel_timespec` - the 16-byte timespec io_uring timeout ops read from `sqe.addr`. The kernel copies it at
@@ -185,8 +185,7 @@ pub(crate) const IORING_OP_STATX: u8 = 21;
 pub(crate) const IORING_OP_FADVISE: u8 = 24;
 pub(crate) const IORING_OP_SENDMSG: u8 = 9;
 pub(crate) const IORING_OP_RECVMSG: u8 = 10;
-/// One-shot readiness poll. Used to wait for a splice's non-blocking pool socket to become readable again after
-/// `IORING_OP_SPLICE` returned `-EAGAIN` (io_uring forces splice async and never poll-retries it, unlike `RECV`).
+/// One-shot readiness poll, which the file leases arm on their signalfd.
 pub(crate) const IORING_OP_POLL_ADD: u8 = 6;
 pub(crate) const IORING_OP_TIMEOUT: u8 = 11;
 pub(crate) const IORING_OP_ACCEPT: u8 = 13;
@@ -219,15 +218,6 @@ pub(crate) const IORING_OP_WRITE: u8 = 23;
 pub(crate) const IORING_OP_OPENAT2: u8 = 28;
 pub(crate) const IORING_OP_SEND: u8 = 26;
 pub(crate) const IORING_OP_RECV: u8 = 27;
-/// [`IORING_OP_SEND`] without the copy, with the zero-copy flags in `ioprio`. The kernel reads the pages until it posts
-/// a second CQE, the notification, with the same `user_data` and [`IORING_CQE_F_NOTIF`]. The first CQE has
-/// [`IORING_CQE_F_MORE`] when a notification follows (`io_send_zc`, `io_sendrecv_fail`, `io_uring/net.c`).
-pub(crate) const IORING_OP_SEND_ZC: u8 = 47;
-/// `SENDMSG` without the copy, like [`IORING_OP_SEND_ZC`].
-pub(crate) const IORING_OP_SENDMSG_ZC: u8 = 48;
-/// Move bytes between a pipe and another fd without a userspace copy - used to splice a framed message body straight
-/// from the socket to a consumer pipe.
-pub(crate) const IORING_OP_SPLICE: u8 = 30;
 pub(crate) const IORING_OP_SHUTDOWN: u8 = 34;
 /// Post a completion to another ring: `fd` = the target ring, `addr` = the command, `off` = the target CQE's
 /// `user_data`. With [`IORING_MSG_SEND_FD`], `addr3` names a slot of this ring's registered table and `file_index` the
@@ -269,10 +259,6 @@ pub(crate) const SOCKET_URING_OP_SIOCOUTQ: u32 = 1;
 /// overlays fields we already declare, `cmd_op` @8 (`off_addr2` low half), `level` @16 and `optname` @20 (`addr` low
 /// and high halves on LE), `optlen` @44 (`file_index`) and `optval` @48 (`addr3`). CQE `res` is the optlen or `-errno`.
 pub(crate) const SOCKET_URING_OP_GETSOCKOPT: u32 = 2;
-
-/// `SOCKET_URING_OP_SETSOCKOPT`, with the overlay of [`SOCKET_URING_OP_GETSOCKOPT`]. It takes any level
-/// (`io_uring_cmd_setsockopt`, `io_uring/cmd_net.c`). CQE `res` is 0 or `-errno`.
-pub(crate) const SOCKET_URING_OP_SETSOCKOPT: u32 = 3;
 
 // Directory-entry ops. Every one takes its dirfd(s) as **real** fds in `sqe.fd` (and `sqe.len` for the second, where
 // there is one): each prep rejects `REQ_F_FIXED_FILE` with `-EBADF`, so a registered-table slot can never be a dirfd.
@@ -348,23 +334,9 @@ pub(crate) const IORING_ASYNC_CANCEL_FD: u32 = 1 << 1;
 pub(crate) const IORING_ASYNC_CANCEL_ANY: u32 = 1 << 2;
 pub(crate) const IORING_ASYNC_CANCEL_FD_FIXED: u32 = 1 << 3;
 
-/// `splice(2)` flags in `sqe.op_flags` (the `splice_flags` overlay) for `IORING_OP_SPLICE`: `MOVE` moves pages rather
-/// than copying, and `FD_IN_FIXED` marks the **input** fd (`splice_fd_in`, overlaying `file_index`) as a
-/// registered/fixed descriptor - set when splicing FROM the connection's pool socket.
-pub(crate) const SPLICE_F_MOVE: u32 = 1;
-pub(crate) const SPLICE_F_FD_IN_FIXED: u32 = 1 << 31;
-
 // `cqe.flags`.
 pub(crate) const IORING_CQE_F_MORE: u32 = 1 << 1; // more CQEs follow (multishot)
 pub(crate) const IORING_CQE_F_SOCK_NONEMPTY: u32 = 1 << 2;
-/// The CQE is the notification of a zero-copy send ([`IORING_OP_SEND_ZC`]).
-pub(crate) const IORING_CQE_F_NOTIF: u32 = 1 << 3;
-
-/// A zero-copy `ioprio` flag. With it, the notification tells whether the kernel copied the bytes after all.
-pub(crate) const IORING_SEND_ZC_REPORT_USAGE: u16 = 1 << 3;
-/// Set in a notification's `res` when the kernel copied bytes or sent none (`io_notif_tw_complete`,
-/// `io_uring/notif.c`). It is the sign bit.
-pub(crate) const IORING_NOTIF_USAGE_ZC_COPIED: u32 = 1 << 31;
 
 /// `io_uring_enter` flag: also wait for completions.
 pub(crate) const IORING_ENTER_GETEVENTS: u32 = 1 << 0;
@@ -388,7 +360,7 @@ pub(crate) const IORING_OFF_SQES: i64 = 0x1000_0000;
 // `io_uring_register` opcodes + flags.
 /// Install fds into an already-registered file table at chosen slots, as a client does with a freshly `connect`ed
 /// socket.
-#[cfg(any(feature = "net-client", feature = "net-server", feature = "uring-fs"))]
+#[cfg(any(feature = "net-client", feature = "uring-fs"))]
 pub(crate) const IORING_REGISTER_FILES_UPDATE: u32 = 6;
 pub(crate) const IORING_REGISTER_PROBE: u32 = 8;
 /// Snapshot the **calling task's** credentials (fsuid/fsgid, groups, capabilities, keyrings, LSM label) into a
@@ -541,6 +513,7 @@ pub(crate) fn io_uring_setup(entries: u32, params: &mut IoUringParams) -> errno:
 ///
 /// Retrying `EINTR` is safe here: when `to_submit > 0` the kernel returns the submitted count and swallows any
 /// wait-interruption (so a retry never re-submits), and a pure wait (`to_submit == 0`) is idempotent to repeat.
+#[inline]
 pub(crate) fn io_uring_enter(ring_fd: RawFd, to_submit: u32, min_complete: u32, flags: u32) -> errno::Result<u32> {
     let ret = retry_on_eintr(|| unsafe {
         // SAFETY: `ring_fd` is a live io_uring fd; argp is null / argsz 0, the documented "no extra argument" form.
@@ -704,7 +677,7 @@ pub(crate) fn register_file_alloc_range(ring_fd: RawFd, off: u32, len: u32) -> e
 
 /// Install `fd` into registered-file slot `slot` (`IORING_REGISTER_FILES_UPDATE`). The kernel takes its own reference
 /// (`fget`), so the caller may close `fd` afterward.
-#[cfg(any(feature = "net-client", feature = "net-server", feature = "uring-fs"))]
+#[cfg(any(feature = "net-client", feature = "uring-fs"))]
 pub(crate) fn register_file_update(ring_fd: RawFd, slot: u32, fd: RawFd) -> errno::Result<()> {
     let fds = [fd];
     let update = IoUringRsrcUpdate {

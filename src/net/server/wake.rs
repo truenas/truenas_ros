@@ -73,7 +73,7 @@ where
                 }
             });
             if released {
-                self.core.sync_recv_buf_stats();
+                self.core.mark_buf_stats();
             }
         }
         Ok(())
@@ -174,15 +174,7 @@ impl<U, AcceptFn, HeaderFn, BodyFn> Server<U, AcceptFn, HeaderFn, BodyFn> {
             match &entry.state {
                 SlotState::Serving(c) if !c.closing => {
                     let parked = c.recving && c.recv_idle;
-                    // A connection mid-splice has work in flight though `recving` is false. Treated as quiesced, the
-                    // drain would cancel a healthy transfer and truncate the body in the consumer's pipe, so it drains
-                    // through `pump`, and a wedged one is cut off by the grace deadline.
-                    let quiesced = !c.recving
-                        && !c.sending
-                        && !c.splicing
-                        && !c.splice_polling
-                        && c.outstanding == 0
-                        && !c.has_pending_send();
+                    let quiesced = !c.recving && !c.sending && c.outstanding == 0 && !c.has_pending_send();
                     if parked || quiesced {
                         // Kernel-side use (cancel by user_data / close_conn) -> low 32.
                         idle.push((slot, entry.generation as u32, parked));
@@ -247,12 +239,9 @@ where
                 if self.core.draining {
                     continue; // shutting down
                 }
-                // A push reaches the connection in any live state, since `PushHandle` promises the connection's
-                // lifetime. A serving connection sends now, and a detached one only queues, since the worker owns the
-                // raw stream, and flushes at resume.
-                let (overflow, serving) = {
+                let overflow = {
                     // `self.core.table` vs `self.core.cfg`: disjoint borrows.
-                    let Some((conn, serving)) = self.core.table.push_conn_mut(slot, generation) else {
+                    let Some(conn) = self.core.table.push_conn_mut(slot, generation) else {
                         continue; // connection gone (or slot recycled)
                     };
                     if conn.close_on_flush.is_some() {
@@ -260,151 +249,34 @@ where
                         continue;
                     }
                     if conn.queued_bytes() + bytes.len() > self.core.cfg.max_send_backlog {
-                        if !serving {
-                            // Can't tear down under the worker; evict with `SendBacklog` at resume instead.
-                            conn.evict_on_resume = Some(CloseReason::SendBacklog);
-                        }
-                        (true, serving)
+                        true
                     } else {
                         conn.enqueue_push(bytes);
-                        (false, serving)
+                        false
                     }
                 };
-                if overflow && serving {
+                if overflow {
                     // Slow consumer, evict rather than queue without bound.
                     self.core
                         .close_conn(slot, generation as u32, CloseReason::SendBacklog)?;
-                } else if !overflow && serving {
+                } else {
                     self.core.kick_send(slot, generation as u32)?;
                 }
                 continue;
             }
-            // A push in parts takes the same checks. Each part queues as a segment of its own, back to back, so the
-            // PDU stays whole on the wire. A dropped push drops its parts, which hands lent bytes back.
-            if let Injected::PushParts {
-                slot,
-                generation,
-                mut parts,
-                finish,
-            } = msg
-            {
-                if self.core.draining {
-                    continue; // shutting down
-                }
-                // The producer's own step runs now, in the push's turn, so the push keeps its place in the order.
-                if let Some(finish) = finish {
-                    let serving = {
-                        let Some((conn, serving)) = self.core.table.push_conn_mut(slot, generation) else {
-                            continue; // connection gone (or slot recycled)
-                        };
-                        if conn.teardown_owns_slot() {
-                            // The farewell is final, as for a push: drop this one with its step unrun.
-                            continue;
-                        }
-                        serving
-                    };
-                    if !finish(&mut parts) {
-                        drop(parts);
-                        if serving {
-                            self.core
-                                .close_conn(slot, generation as u32, CloseReason::WorkerClosed)?;
-                        } else if let Some((conn, _)) = self.core.table.push_conn_mut(slot, generation) {
-                            // Can't tear down under the worker; evict at resume instead.
-                            conn.evict_on_resume = Some(CloseReason::WorkerClosed);
-                        }
-                        continue;
-                    }
-                }
-                if parts.iter().all(|p| p.as_slice().is_empty()) {
-                    continue;
-                }
-                let total: usize = parts.iter().map(|p| p.as_slice().len()).sum();
-                let (overflow, serving) = {
-                    let Some((conn, serving)) = self.core.table.push_conn_mut(slot, generation) else {
-                        continue; // connection gone (or slot recycled)
-                    };
-                    if conn.close_on_flush.is_some() {
-                        continue;
-                    }
-                    if conn.queued_bytes() + total > self.core.cfg.max_send_backlog {
-                        if !serving {
-                            conn.evict_on_resume = Some(CloseReason::SendBacklog);
-                        }
-                        (true, serving)
-                    } else {
-                        let last = parts.iter().rposition(|p| !p.as_slice().is_empty());
-                        for (i, part) in parts.into_iter().enumerate() {
-                            if !part.as_slice().is_empty() {
-                                conn.enqueue_push_buf(part.into(), Some(i) == last);
-                            }
-                        }
-                        (false, serving)
-                    }
-                };
-                if overflow && serving {
-                    self.core
-                        .close_conn(slot, generation as u32, CloseReason::SendBacklog)?;
-                } else if !overflow && serving {
-                    self.core.kick_send(slot, generation as u32)?;
-                }
-                continue;
-            }
-            // A cross-thread close (`PushHandle::close`) reaches any live state, like a push. A serving connection
-            // flushes and closes, and one parked under a detach worker is only marked, the close landing at resume.
-            // Processed while draining too, since it can only speed the drain.
+            // A cross-thread close (`PushHandle::close`) flushes what is queued and then closes. It is processed while
+            // draining too, because it can only speed the drain.
             if let Injected::PushClose { slot, generation } = msg {
-                let serving = {
-                    let Some((conn, serving)) = self.core.table.push_conn_mut(slot, generation) else {
+                {
+                    let Some(conn) = self.core.table.push_conn_mut(slot, generation) else {
                         continue; // connection gone (or slot recycled)
                     };
                     if conn.teardown_owns_slot() {
                         continue; // already closing (repeat close: a no-op)
                     }
                     conn.close_on_flush = Some(CloseReason::PushClosed);
-                    serving
-                };
-                if serving {
-                    self.core.drive_flush_close(slot, generation as u32)?;
                 }
-                continue;
-            }
-            // Detach outcomes are slot-scoped, with the full u64 generation since a worker may hold the handle across
-            // recycles. Reattach only a slot still detached, so a stale or duplicate outcome is inert, then resume
-            // serving or close.
-            if let Injected::DetachResume { slot, generation } = msg {
-                if self.core.table.generation(slot) == generation && self.core.table.reattach(slot) {
-                    // Pushes queued during the detach flush now, and an overflow during it evicts now, since neither
-                    // could act under the worker.
-                    let (evict, flush, pending) = {
-                        let conn = self.core.table.conn_mut(slot);
-                        (
-                            std::mem::take(&mut conn.evict_on_resume),
-                            conn.close_on_flush.is_some(),
-                            conn.has_pending_send(),
-                        )
-                    };
-                    if let Some(reason) = evict {
-                        self.core.close_conn(slot, generation as u32, reason)?;
-                        continue;
-                    }
-                    if flush {
-                        // A `PushHandle::close` that landed during the detach. Flush what was held, the pushes from the
-                        // window ahead of it, then close.
-                        self.core.drive_flush_close(slot, generation as u32)?;
-                        continue;
-                    }
-                    if pending {
-                        self.core.kick_send(slot, generation as u32)?;
-                    }
-                    self.pump(slot, generation as u32)?;
-                }
-                continue;
-            }
-            if let Injected::DetachClose { slot, generation } = msg {
-                if self.core.table.generation(slot) == generation && self.core.table.reattach(slot) {
-                    self.core
-                        .close_conn(slot, generation as u32, CloseReason::WorkerClosed)?;
-                }
+                self.core.drive_flush_close(slot, generation as u32)?;
                 continue;
             }
             let token = match &msg {
@@ -414,12 +286,7 @@ where
                 | Injected::Done(t)
                 | Injected::Close(t)
                 | Injected::Redeliver(t) => *t,
-                Injected::Push { .. }
-                | Injected::PushParts { .. }
-                | Injected::PushClose { .. }
-                | Injected::DetachResume { .. }
-                | Injected::DetachClose { .. }
-                | Injected::Control(_) => {
+                Injected::Push { .. } | Injected::PushClose { .. } | Injected::Control(_) => {
                     unreachable!("handled above")
                 }
             };
@@ -432,8 +299,7 @@ where
                 // Flush-closing: the farewell is final - a worker outcome landing after it is dropped, exactly like a
                 // late push (the request it resolves dies with the connection). `closing` is the same rule for the
                 // teardown that does not flush, and `pump_gate` already refuses one for it. A `redeliver` slipped past
-                // here re-enters the body handler mid-teardown, and a `Response::Detach` from that rerun parks the slot
-                // with an op still outstanding, which `on_closed` then frees untracked.
+                // here would re-enter the body handler mid-teardown.
                 if conn.teardown_owns_slot() {
                     self.spill(msg);
                     continue;
@@ -499,12 +365,7 @@ where
                     self.deliver_one(token.slot, token.generation as u32, Delivery::Redelivery)?;
                     self.pump(token.slot, token.generation as u32)?;
                 }
-                Injected::Push { .. }
-                | Injected::PushParts { .. }
-                | Injected::PushClose { .. }
-                | Injected::DetachResume { .. }
-                | Injected::DetachClose { .. }
-                | Injected::Control(_) => {
+                Injected::Push { .. } | Injected::PushClose { .. } | Injected::Control(_) => {
                     unreachable!("handled above")
                 }
             }

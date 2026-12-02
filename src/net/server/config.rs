@@ -8,7 +8,7 @@ use super::{PushHandle, Server};
 use crate::error::Error;
 use crate::net::core::protocol::ServerAddr;
 #[cfg(doc)]
-use crate::net::core::protocol::{Body, ClientAddr, CloseReason, Lent};
+use crate::net::core::protocol::{Body, ClientAddr, CloseReason};
 use crate::uring::force_async::ForceAsync;
 use std::time::Duration;
 
@@ -118,6 +118,19 @@ pub struct ServerConfig {
     /// framer's buffer can briefly reach this plus one chunk read before the over-cap check closes the connection.
     /// Default 1 MiB.
     pub max_request_bytes: usize,
+    /// How many bytes the first read of a message may take when its framer answers [`Framing::Need`] from an empty
+    /// buffer. The read takes whatever the peer has already sent, up to this many bytes and never more than
+    /// `max_request_bytes`. A message that arrives whole then costs one read instead of two, one for its length and one
+    /// for the rest. Bytes past the end of the message stay buffered for the next message, as they do after a
+    /// [`Framing::More`] read.
+    ///
+    /// `Need` promises a framer that the read takes exactly what it asked for. This setting is therefore only for a
+    /// framer that frames from whatever is buffered, as [`length_prefix_header`](super::length_prefix_header) does. A
+    /// framer that relies on the exact read, to leave the rest of the stream unread, must keep the default of 0.
+    ///
+    /// [`Framing::Need`]: super::Framing::Need
+    /// [`Framing::More`]: super::Framing::More
+    pub read_ahead: usize,
     /// Draw receive buffers from a registered provided-buffer ring (`true`, the default), or have every connection own
     /// its receive buffer.
     ///
@@ -180,47 +193,41 @@ pub struct ServerConfig {
     /// If set, close a connection that waits for its next request with no bytes received for longer than this. A
     /// completed send restarts the interval, so the connection is reaped only after a full period of neither receiving
     /// nor sending, and never while a deferred reply is outstanding. It does not interrupt a message in progress (see
-    /// `request_timeout`). A kernel `LINK_TIMEOUT` on the idle recv, so it costs no wakeups. `None` (the default) keeps
-    /// idle connections open.
+    /// `request_timeout`). `None` (the default) keeps idle connections open.
+    ///
+    /// One sweep per ring reads all the clocks. The sweep is a kernel `TIMEOUT` that runs while any connection has a
+    /// deadline, once every eighth of the shortest clock that is set (between 5 ms and 1 s). A connection is closed up
+    /// to one sweep period after its clock runs out. A recv or send spends no ring op on its clock unless the clock
+    /// runs out.
     pub idle_timeout: Option<Duration>,
-    /// If set, close a connection whose request in progress makes no progress for this long, such as a peer that sends
-    /// a length prefix and stalls, which `idle_timeout` does not cover. Any progress buys one more period, so this asks
-    /// whether the peer is still there and is not a rate floor (see `max_receipt_time`). It bounds receipt only, never
-    /// handling, so a request offloaded with [`Response::Defer`] may run as long as it likes. A kernel `LINK_TIMEOUT`
-    /// on each recv in progress, so it costs no wakeups until a stall. `None` (the default) never times a request out.
-    ///
-    /// A spliced body ([`Framing::SpliceBody`]) is clocked the same way. Over kTLS this is the splice's only bound, and
-    /// a kTLS splice is refused without it. There the kernel cannot tell a stalled peer from a full destination pipe,
-    /// so a consumer draining slower than one record per period is evicted too.
-    ///
-    /// [`Framing::SpliceBody`]: super::Framing::SpliceBody
+    /// If set, close a connection whose request in progress makes no progress for this long. An example is a peer that
+    /// sends a length prefix and then stalls, which `idle_timeout` does not cover. Any progress buys one more period,
+    /// so this checks that the peer is still there and is not a rate floor (see `max_receipt_time`). It bounds receipt
+    /// only, never handling, so a request offloaded with [`Response::Defer`] may run as long as it likes. The sweep
+    /// reads this clock (see `idle_timeout`). `None` (the default) never times a request out.
     pub request_timeout: Option<Duration>,
     /// If set, close a connection that has not finished receiving the message it started within this long. The clock
-    /// runs from a message's first byte to its delivery and progress never restarts it, so this is the rate floor
-    /// `request_timeout` is not. It bounds one message, so each window of a streamed body has its own budget (for a
-    /// spliced body, each [`receipt_window_bytes`](ServerConfig::receipt_window_bytes)), and an upload of any size is
-    /// admitted at one window per period. Pick it from the slowest client worth serving, not from the largest upload.
+    /// runs from a message's first byte to its delivery, and progress never restarts it. That makes it the rate floor
+    /// that `request_timeout` is not. It bounds one message, so each window of a streamed body has its own budget, and
+    /// an upload of any size is admitted at one window per period. Pick it from the slowest client worth serving, not
+    /// from the largest upload.
     ///
-    /// Handling is not clocked, so a request offloaded with [`Response::Defer`] may run as long as it likes. A
-    /// standalone kernel `TIMEOUT`, one per connection. `None` (the default) never bounds receipt. Without it,
-    /// `pool_size` peers each sending one byte per `request_timeout` hold every slot, since a slot is taken at accept,
-    /// before any authentication. It must exceed `request_timeout`.
+    /// Handling is not clocked, so a request offloaded with [`Response::Defer`] may run as long as it likes. The sweep
+    /// reads this clock (see `idle_timeout`). `None` (the default) never bounds receipt. Without it, `pool_size` peers
+    /// that each send one byte per `request_timeout` can hold every slot, because a slot is taken at accept, before any
+    /// authentication. It must exceed `request_timeout`.
     ///
     /// [`Response::Defer`]: super::Response::Defer
     pub max_receipt_time: Option<Duration>,
-    /// Bytes of a spliced body that earn another [`max_receipt_time`](ServerConfig::max_receipt_time) budget. A spliced
-    /// body is one message however large, so without renewal the budget would cap its size by wall clock; a peer slower
-    /// than one window per budget is still closed. Set it to the codec's window (`HttpConfig::receipt_window_bytes`).
-    /// Default 128 KiB.
-    pub receipt_window_bytes: usize,
     /// Maximum requests in flight per connection before read-ahead pauses. `1` (the default) answers each request
     /// before reading the next. `N > 1` pipelines, reading and processing up to `N-1` further requests while one is
     /// deferred, so replies can complete out of order and the consumer's protocol must carry request ids. The server
     /// sends replies in production order and never reorders them.
     pub max_in_flight_requests: usize,
-    /// If set, close a connection whose send makes no progress for this long, a kernel `LINK_TIMEOUT` on each send.
-    /// Without it a peer that stops reading holds its slot until shutdown, since TCP zero-window probing never gives
-    /// up. Progress resets the clock. `None` (the default) never times sends out. See also `tcp_user_timeout`.
+    /// If set, close a connection whose send makes no progress for this long. The sweep reads this clock (see
+    /// `idle_timeout`). Without it, a peer that stops reading holds its slot until shutdown, because TCP zero-window
+    /// probing never gives up. Progress resets the clock. `None` (the default) never times sends out. See also
+    /// `tcp_user_timeout`.
     pub send_timeout: Option<Duration>,
     /// If set, shed a kTLS connection whose handshake has not completed within this long. The slot is parked across the
     /// handshake with no recv or send, so neither recv clock reaches it, and a late `ready()` or `reject()` finds a new
@@ -258,21 +265,6 @@ pub struct ServerConfig {
     /// armed are gathered, so a lone reply is never delayed, and `send_timeout` bounds the whole op. Default 8, the
     /// kernel's inline iovec fast path (`UIO_FASTIOV`). `1` disables coalescing, and the cap is 1024 (`UIO_MAXIOV`).
     pub max_send_coalesce: usize,
-    /// Send gathers of at least [`SendZeroCopy::threshold`] bytes without the kernel's copy. `None`, the default,
-    /// copies every send.
-    ///
-    /// The kernel then reads the bytes from this process until the peer acknowledges them. So a [`Lent`] runs `done`,
-    /// and recycled storage goes home and off [`held_cap`](Self::held_cap)'s count, only at the send's notification.
-    ///
-    /// Only TCP without kTLS qualifies, and never a file body. A connection copies for the rest of its life once the
-    /// kernel copies anyway (loopback, a device without scatter-gather, a packet tap) or refuses a send. A server with
-    /// zero-copy cannot detach connections ([`Response::Detach`]).
-    ///
-    /// A ring created without `CAP_IPC_LOCK` is charged the pinned pages against `RLIMIT_MEMLOCK`, and a send past
-    /// the limit fails with `ENOMEM` (`io_notif_account_mem`, `io_uring/notif.h`). The charge goes on the user's
-    /// `locked_vm`, which all rings of that user share, their own memory included (`__io_account_mem`,
-    /// `io_uring/rsrc.c`). A ring created as root is not charged.
-    pub send_zero_copy: Option<SendZeroCopy>,
     /// Read a message body at least this large into storage of its own, claimed from the ring's body pool, instead of
     /// the connection's buffer, so [`Body::take`] moves it with no copy. It applies when the body still has bytes to
     /// read at the frame verdict. A body a scanning framer already read whole is delivered in place, where `take`
@@ -334,6 +326,7 @@ impl Default for ServerConfig {
             #[cfg(feature = "uring-fs")]
             fs_body_pool: true,
             max_request_bytes: 1024 * 1024,
+            read_ahead: 0,
             recv_pool: true,
             recv_lease_depth: 4,
             recv_buffer_bytes: 256 * 1024,
@@ -347,7 +340,6 @@ impl Default for ServerConfig {
             idle_timeout: None,
             request_timeout: None,
             max_receipt_time: None,
-            receipt_window_bytes: 128 * 1024,
             max_in_flight_requests: 1,
             send_timeout: None,
             tls_handshake_timeout: None,
@@ -358,7 +350,6 @@ impl Default for ServerConfig {
             unix_peercred: false,
             max_send_backlog: 8 * 1024 * 1024,
             max_send_coalesce: 8,
-            send_zero_copy: None,
             body_placement_threshold: Some(64 * 1024),
             force_async: ForceAsync::empty(),
             #[cfg(feature = "uring-fs")]
@@ -372,10 +363,9 @@ impl ServerConfig {
     /// Construction-time validation of the knobs and the listener list -- [`Server::with_config`] fails with a
     /// validation error on the first violated bound, before any socket or ring is created.
     pub(super) fn validate(&self, addrs: &[Listen]) -> crate::Result<()> {
-        // No listener is valid: such a server serves only the sockets it adopts (`Server::adopt`).
-        if addrs.len() > MAX_LISTENERS {
+        if addrs.is_empty() || addrs.len() > MAX_LISTENERS {
             return Err(Error::Validation(format!(
-                "listener count must be in 0..={MAX_LISTENERS}"
+                "listener count must be in 1..={MAX_LISTENERS}"
             )));
         }
         if let Some(bad) = addrs
@@ -509,9 +499,6 @@ impl ServerConfig {
         if self.held_cap == Some(0) {
             return Err(Error::Validation("held_cap must be non-zero".into()));
         }
-        if self.receipt_window_bytes == 0 {
-            return Err(Error::Validation("receipt_window_bytes must be non-zero".into()));
-        }
         if matches!(self.idle_timeout, Some(d) if d.is_zero()) {
             return Err(Error::Validation("idle_timeout must be non-zero".into()));
         }
@@ -533,25 +520,6 @@ impl ServerConfig {
             return Err(Error::Validation(format!(
                 "max_in_flight_requests must be in 1..={MAX_IN_FLIGHT}"
             )));
-        }
-        if let Some(zc) = self.send_zero_copy {
-            // `usize::MAX` is the core config's marker for zero-copy off (`CoreConfig::zero_copy`).
-            if zc.threshold == 0 || zc.threshold == usize::MAX {
-                return Err(Error::Validation(
-                    "send_zero_copy.threshold must be in 1..usize::MAX".into(),
-                ));
-            }
-            if zc.max_pinned < zc.threshold {
-                return Err(Error::Validation(
-                    "send_zero_copy.max_pinned must be at least its threshold".into(),
-                ));
-            }
-            // `TCP_USER_TIMEOUT` takes milliseconds in an int, and 0 there means the system default.
-            if zc.linger < Duration::from_millis(1) || zc.linger.as_millis() > i32::MAX as u128 {
-                return Err(Error::Validation(
-                    "send_zero_copy.linger must be from 1 ms to i32::MAX ms".into(),
-                ));
-            }
         }
         for (name, d) in [
             ("send_timeout", self.send_timeout),
@@ -588,6 +556,7 @@ impl ServerConfig {
     pub(crate) fn to_core(self) -> crate::net::core::config::CoreConfig {
         crate::net::core::config::CoreConfig {
             max_request_bytes: self.max_request_bytes,
+            read_ahead: self.read_ahead,
             body_placement_threshold: self.body_placement_threshold,
             max_send_coalesce: self.max_send_coalesce,
             max_send_backlog: self.max_send_backlog,
@@ -595,40 +564,10 @@ impl ServerConfig {
             idle_timeout: self.idle_timeout,
             request_timeout: self.request_timeout,
             max_receipt_time: self.max_receipt_time,
-            receipt_window_bytes: self.receipt_window_bytes,
             send_timeout: self.send_timeout,
             tls_handshake_timeout: self.tls_handshake_timeout,
             recv_shortage_retry: self.recv_shortage_retry,
             force_async: self.force_async,
-            zc_threshold: self.send_zero_copy.map_or(usize::MAX, |zc| zc.threshold),
-            zc_max_pinned: self.send_zero_copy.map_or(0, |zc| zc.max_pinned),
-            zc_linger: self.send_zero_copy.map_or(Duration::ZERO, |zc| zc.linger),
-        }
-    }
-}
-
-/// Zero-copy sends, [`ServerConfig::send_zero_copy`].
-#[derive(Clone, Copy, Debug)]
-pub struct SendZeroCopy {
-    /// The smallest gather, in bytes, sent without a copy. Below about 10 KB the copy is cheaper
-    /// (`Documentation/networking/msg_zerocopy.rst`). Default 64 KiB.
-    pub threshold: usize,
-    /// The most bytes of one ring's zero-copy sends that may wait for acknowledgement at once, counted from when the
-    /// ring takes a send. Past it, sends copy. Default 64 MiB. Each socket's send buffer bounds its own pinned bytes
-    /// too, since the kernel counts them in `sk_wmem_queued` (`__zerocopy_sg_from_iter`, `net/core/datagram.c`).
-    pub max_pinned: usize,
-    /// How long a closing connection or a stopping server waits for a peer to acknowledge zero-copy bytes. A stopping
-    /// server resets such peers itself. A closing connection's socket gets it as `TCP_USER_TIMEOUT`, which TCP
-    /// checks only when a retransmit or probe timer fires, so the reset can come a timer interval later. Default 1 s.
-    pub linger: Duration,
-}
-
-impl Default for SendZeroCopy {
-    fn default() -> Self {
-        SendZeroCopy {
-            threshold: 64 * 1024,
-            max_pinned: 64 * 1024 * 1024,
-            linger: Duration::from_secs(1),
         }
     }
 }
@@ -774,8 +713,7 @@ mod tests {
         );
     }
 
-    /// `recv_buffer_bytes` is bounded, and a zero receipt window - which would renew a spliced body's budget on no
-    /// progress - is refused, as is a zero pool step or cap.
+    /// `recv_buffer_bytes` is bounded, and a zero pool step or cap is refused.
     #[test]
     fn validate_bounds_the_receive_buffers() {
         let a = addrs();
@@ -795,15 +733,6 @@ mod tests {
             };
             assert!(cfg.validate(&a).is_ok(), "{bytes} refused");
         }
-        let cfg = ServerConfig {
-            receipt_window_bytes: 0,
-            ..ServerConfig::default()
-        };
-        let e = cfg.validate(&a).unwrap_err().to_string();
-        assert!(
-            e.contains("receipt_window_bytes"),
-            "a zero window accepted or wrong error: {e}"
-        );
         for (cfg, field) in [
             (
                 ServerConfig {
@@ -861,28 +790,5 @@ mod tests {
         ] {
             assert!(fine.validate(&a).is_ok(), "refused: {fine:?}");
         }
-    }
-
-    /// Every `SendZeroCopy` field reaches the reactor's config, and `None` reaches it as the off sentinel. The tests of
-    /// the linger bound their waits loosely, so they do not see a wrong linger.
-    #[test]
-    fn send_zero_copy_reaches_the_core_config() {
-        let off = ServerConfig::default().to_core();
-        assert_eq!(off.zc_threshold, usize::MAX, "off must read as the off sentinel");
-        assert!(!off.zero_copy());
-        let on = ServerConfig {
-            send_zero_copy: Some(SendZeroCopy {
-                threshold: 4096,
-                max_pinned: 1 << 20,
-                linger: Duration::from_millis(200),
-            }),
-            ..ServerConfig::default()
-        }
-        .to_core();
-        assert_eq!(
-            (on.zc_threshold, on.zc_max_pinned, on.zc_linger),
-            (4096, 1 << 20, Duration::from_millis(200))
-        );
-        assert!(on.zero_copy());
     }
 }

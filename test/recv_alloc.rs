@@ -36,6 +36,10 @@ const MED: usize = 2 * 1024;
 
 static MED_ALLOCS: AtomicUsize = AtomicUsize::new(0);
 
+/// Every allocation, whatever its size. It is for a path that must allocate nothing at all once warm. Only a
+/// measurement whose whole loop should be allocation-free can use it, because other traffic drowns the count.
+static ALL_ALLOCS: AtomicUsize = AtomicUsize::new(0);
+
 /// The counter is process-global, so two measurements running at once report each other's allocations. Cargo runs a
 /// binary's tests as threads, so they have to take turns.
 static MEASURING: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -46,6 +50,7 @@ struct Counting;
 // state.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        ALL_ALLOCS.fetch_add(1, Ordering::Relaxed);
         if l.size() >= BIG {
             BIG_ALLOCS.fetch_add(1, Ordering::Relaxed);
         }
@@ -58,6 +63,7 @@ unsafe impl GlobalAlloc for Counting {
         unsafe { System.dealloc(p, l) }
     }
     unsafe fn realloc(&self, p: *mut u8, l: Layout, new: usize) -> *mut u8 {
+        ALL_ALLOCS.fetch_add(1, Ordering::Relaxed);
         if new >= BIG {
             BIG_ALLOCS.fetch_add(1, Ordering::Relaxed);
         }

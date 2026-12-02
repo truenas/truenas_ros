@@ -71,18 +71,6 @@ pub enum Event {
         /// The owned reply body.
         body: Body<'static>,
     },
-    /// A framed reply whose body was spliced straight to the caller's sink fd, a blocking pipe write end stashed in
-    /// `U`, because a framer returned [`Framing`](crate::net::Framing)`::SpliceBody`.
-    Splice {
-        /// The connection the reply arrived on.
-        conn: ConnId,
-        /// The request this reply answers (FIFO-correlated), or [`RequestId::UNSOLICITED`] for a server push.
-        id: RequestId,
-        /// The frame header bytes (the body was spliced, not delivered here).
-        header: Vec<u8>,
-        /// The number of body bytes moved to the sink fd.
-        body_len: usize,
-    },
     /// A connection finished closing (peer EOF, a transport error, or a local [`close`](super::Client::close)); its
     /// slot is reclaimed and the [`ConnId`] is now stale.
     Closed {

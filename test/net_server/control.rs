@@ -355,185 +355,14 @@ fn tcp6_echo() {
 }
 
 #[test]
-fn tcp_detach_without_a_handler_closes() {
-    // `Response::Detach` on a server with no detach handler closes the connection as `HandlerClosed`, not `RecvError`
-    // or `ShuttingDown`. The kernel furnishes the fd before anything notices, so the loop must close that alias too, or
-    // it pins the socket open past the close.
-    let addr = ServerAddr::Tcp("127.0.0.1:0".parse::<SocketAddrV4>().unwrap());
-    let proto = Protocol {
-        accept: |_: Incoming<'_>| Some(()),
-        header: length_prefix_header::<()>(PrefixWidth::U32, Endian::Big, false),
-        body: |req: Request<'_, ()>| Response::Detach(req.responder.detach()),
-    };
-    let mut server = match Server::bind([addr], proto) {
-        Ok(s) => s,
-        Err(e) if should_skip(&e) => return,
-        Err(e) => panic!("bind: {e}"),
-    };
-    // Deliberately no `set_detach_handler`.
-    let reasons = close_reason_channel(&mut server);
-    let ServerAddr::Tcp(v4) = server.local_addrs().remove(0) else {
-        panic!("expected Tcp");
-    };
-    let stop = server.shutdown_handle();
-
-    let client = thread::spawn(move || {
-        let _stop = ShutdownOnDrop(stop.clone());
-        let r = (|| -> io::Result<Vec<u8>> {
-            let mut s = connect_tcp(v4)?;
-            let _ = send_framed(&mut s, b"detach");
-            let mut buf = Vec::new();
-            s.read_to_end(&mut buf)?;
-            Ok(buf)
-        })();
-        stop.shutdown();
-        r
-    });
-
-    server.serve_forever().expect("serve_forever");
-    match client.join().expect("thread join") {
-        Ok(buf) => assert!(buf.is_empty(), "expected clean EOF, got {buf:?}"),
-        Err(e) => assert_eq!(e.kind(), io::ErrorKind::ConnectionReset),
-    }
-    assert_eq!(
-        reasons.try_recv().ok(),
-        Some(CloseReason::HandlerClosed),
-        "a detach with no handler registered is a handler-side close",
-    );
-}
-
-#[test]
-fn tcp_detach_with_a_foreign_permit_closes() {
-    // A `DetachPermit` minted on one request and returned on a later one names a request already answered. Its token
-    // check must reject it and close, rather than park a request nothing can resolve.
-    let addr = ServerAddr::Tcp("127.0.0.1:0".parse::<SocketAddrV4>().unwrap());
-    let proto = Protocol {
-        accept: |_: Incoming<'_>| Some(None::<truenas_ros::net::server::DetachPermit>),
-        header: length_prefix_header::<Option<truenas_ros::net::server::DetachPermit>>(
-            PrefixWidth::U32,
-            Endian::Big,
-            false,
-        ),
-        body: |req: Request<'_, Option<truenas_ros::net::server::DetachPermit>>| {
-            let Request {
-                body, state, responder, ..
-            } = req;
-            if &body[..] == b"stash" {
-                // Mint and keep this request's permit, then answer, retiring the request it names.
-                *state = Some(responder.detach());
-                Response::Reply(echo_frame(b"stashed"))
-            } else {
-                // Replay the earlier request's permit against this one.
-                Response::Detach(state.take().expect("stashed first"))
-            }
-        },
-    };
-    let mut server = match Server::bind([addr], proto) {
-        Ok(s) => s,
-        Err(e) if should_skip(&e) => return,
-        Err(e) => panic!("bind: {e}"),
-    };
-    // Registered, so the close cannot be blamed on a missing handler.
-    server.set_detach_handler(|_ctx, detached| {
-        panic!("a foreign permit must never reach the detach handler: {detached:?}");
-    });
-    let reasons = close_reason_channel(&mut server);
-    let ServerAddr::Tcp(v4) = server.local_addrs().remove(0) else {
-        panic!("expected Tcp");
-    };
-    let stop = server.shutdown_handle();
-
-    let client = thread::spawn(move || {
-        let _stop = ShutdownOnDrop(stop.clone());
-        let r = (|| -> io::Result<Vec<u8>> {
-            let mut s = connect_tcp(v4)?;
-            send_framed(&mut s, b"stash")?;
-            let first = recv_framed(&mut s)?;
-            assert_eq!(first, b"stashed", "the minting request is answered");
-            let _ = send_framed(&mut s, b"replay");
-            let mut buf = Vec::new();
-            s.read_to_end(&mut buf)?;
-            Ok(buf)
-        })();
-        stop.shutdown();
-        r
-    });
-
-    server.serve_forever().expect("serve_forever");
-    match client.join().expect("thread join") {
-        Ok(buf) => assert!(buf.is_empty(), "expected clean EOF, got {buf:?}"),
-        Err(e) => assert_eq!(e.kind(), io::ErrorKind::ConnectionReset),
-    }
-    assert_eq!(
-        reasons.try_recv().ok(),
-        Some(CloseReason::HandlerClosed),
-        "a permit from another request closes the connection",
-    );
-}
-
-#[test]
-fn tcp_detach_on_an_unsettled_connection_closes() {
-    // Detach hands the raw socket to a worker, so it is safe only with nothing in flight and nothing buffered past this
-    // request. A pipelined message already in the server's buffer belongs to the framer, so the loop must close.
-    //
-    // The framer must scan for this to arise. A fixed-width prefix reads exact counts and leaves a follower in the
-    // socket, while `lsp_header` scans for its terminator and so buffers the second message.
-    let addr = ServerAddr::Tcp("127.0.0.1:0".parse::<SocketAddrV4>().unwrap());
-    let proto = Protocol {
-        accept: |_: Incoming<'_>| Some(()),
-        header: lsp_header,
-        body: |req: Request<'_, ()>| Response::Detach(req.responder.detach()),
-    };
-    let mut server = match Server::bind([addr], proto) {
-        Ok(s) => s,
-        Err(e) if should_skip(&e) => return,
-        Err(e) => panic!("bind: {e}"),
-    };
-    server.set_detach_handler(|_ctx, detached| {
-        panic!("an unsettled connection must not detach: {detached:?}");
-    });
-    let reasons = close_reason_channel(&mut server);
-    let ServerAddr::Tcp(v4) = server.local_addrs().remove(0) else {
-        panic!("expected Tcp");
-    };
-    let stop = server.shutdown_handle();
-
-    let client = thread::spawn(move || {
-        let _stop = ShutdownOnDrop(stop.clone());
-        let r = (|| -> io::Result<Vec<u8>> {
-            let mut s = connect_tcp(v4)?;
-            let mut pipelined = b"Content-Length: 6\r\n\r\ndetach".to_vec();
-            pipelined.extend_from_slice(b"Content-Length: 8\r\n\r\ntrailing");
-            let _ = s.write_all(&pipelined);
-            let mut buf = Vec::new();
-            s.read_to_end(&mut buf)?;
-            Ok(buf)
-        })();
-        stop.shutdown();
-        r
-    });
-
-    server.serve_forever().expect("serve_forever");
-    match client.join().expect("thread join") {
-        Ok(buf) => assert!(buf.is_empty(), "expected clean EOF, got {buf:?}"),
-        Err(e) => assert_eq!(e.kind(), io::ErrorKind::ConnectionReset),
-    }
-    assert_eq!(
-        reasons.try_recv().ok(),
-        Some(CloseReason::HandlerClosed),
-        "detaching with a frame still buffered closes the connection",
-    );
-}
-
-#[test]
 fn protocol_context_types_are_debug() {
     // These types are `#[non_exhaustive]`, so their `Debug` is reachable only from a live handler, and each withholds
-    // fields. `Request` prints `header_len` rather than the header, and neither it nor `DetachContext` prints the
-    // connection state, where an application keeps its secrets. Assert the shape and those omissions.
+    // fields. `Request` prints `header_len` instead of the header. It does not print the connection state either,
+    // because an application keeps its secrets there. Assert the shape and those omissions.
     let addr = ServerAddr::Tcp("127.0.0.1:0".parse::<SocketAddrV4>().unwrap());
     let (tx, rx) = std::sync::mpsc::channel::<(String, String)>();
     let accept_tx = tx.clone();
-    let detach_tx = tx.clone();
+    let request_tx = tx.clone();
     let proto = Protocol {
         accept: move |inc: Incoming<'_>| {
             let _ = accept_tx.send(("incoming".into(), format!("{inc:?}")));
@@ -542,12 +371,8 @@ fn protocol_context_types_are_debug() {
         header: length_prefix_header::<String>(PrefixWidth::U32, Endian::Big, false),
         body: move |req: Request<'_, String>| {
             let rendered = format!("{req:?}");
-            let _ = detach_tx.send(("request".into(), rendered));
-            if &req.body[..] == b"detach" {
-                Response::Detach(req.responder.detach())
-            } else {
-                Response::Reply(echo_frame(b"ok"))
-            }
+            let _ = request_tx.send(("request".into(), rendered));
+            Response::Reply(echo_frame(b"ok"))
         },
     };
     // `Protocol`'s own `Debug` is reachable from outside; check it before the server takes ownership.
@@ -558,11 +383,6 @@ fn protocol_context_types_are_debug() {
         Err(e) if should_skip(&e) => return,
         Err(e) => panic!("bind: {e}"),
     };
-    let ctx_tx = tx.clone();
-    server.set_detach_handler(move |ctx, detached| {
-        let _ = ctx_tx.send(("detach_ctx".into(), format!("{ctx:?}")));
-        detached.close();
-    });
     drop(tx);
     let ServerAddr::Tcp(v4) = server.local_addrs().remove(0) else {
         panic!("expected Tcp");
@@ -575,9 +395,6 @@ fn protocol_context_types_are_debug() {
             let mut s = connect_tcp(v4)?;
             send_framed(&mut s, b"hello")?;
             let _ = recv_framed(&mut s)?;
-            let _ = send_framed(&mut s, b"detach");
-            let mut buf = Vec::new();
-            let _ = s.read_to_end(&mut buf);
             Ok(())
         })();
         stop.shutdown();
@@ -612,15 +429,5 @@ fn protocol_context_types_are_debug() {
     assert!(
         !request.contains("s3cret-state"),
         "Request Debug must not print the connection state: {request}"
-    );
-
-    let ctx = rendered.get("detach_ctx").expect("detach handler ran");
-    assert!(
-        ctx.starts_with("DetachContext {") && ctx.contains("peer"),
-        "DetachContext Debug should name its peer: {ctx}"
-    );
-    assert!(
-        !ctx.contains("s3cret-state"),
-        "DetachContext Debug must not print the connection state: {ctx}"
     );
 }

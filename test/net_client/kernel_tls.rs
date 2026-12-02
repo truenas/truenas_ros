@@ -305,9 +305,7 @@ where
     F: FnMut(&[u8], &mut U) -> Framing,
 {
     let ctx = Arc::new(ktls_client_ctx());
-    // A kTLS body splice is refused without a response clock (`CloseReason::SpliceUnbounded`): it blocks an io-wq
-    // worker awaiting the next TLS record, where no linked timeout reaches it, so the standalone watchdog this maps to
-    // is its only bound. Generous - none of these tests stall.
+    // A response clock against a server that stalls mid-reply. Generous - none of these tests stall.
     let cfg = ClientConfig {
         response_timeout: Some(Duration::from_secs(10)),
         ..ClientConfig::default()
@@ -513,77 +511,4 @@ fn ktls_handshake_timeout() {
     );
     drop(keep_rx); // release the held (now stale) deferral
     server.join().ok();
-}
-
-#[test]
-fn ktls_splice_body() {
-    // A reply body splices zero-copy off a kTLS socket, in the clear: the kernel routes the splice through
-    // `tls_sw_splice_read`, which decrypts. Same shape as `tcp_splice_body`, but over the kernel-TLS transport.
-    let mut fds = [0 as libc::c_int; 2];
-    // SAFETY: `pipe(2)` fills {read, write}.
-    assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0, "pipe");
-    let (pipe_rd, pipe_wr) = (fds[0], fds[1]);
-
-    // Not a multiple of the 16 KiB TLS record size, and several pipe capacities.
-    const BODY: usize = 200_000;
-    let payload: Vec<u8> = (0..BODY).map(|i| (i % 251) as u8).collect();
-    let expected = payload.clone();
-
-    // The same reader as `tcp_splice_body`. Its EOF arm ends a kTLS skip, where nothing is spliced, at the main
-    // thread's close below.
-    let reader = thread::spawn(move || {
-        let mut got = vec![0u8; BODY];
-        let mut off = 0;
-        while off < BODY {
-            // SAFETY: read into `got[off..]`, within bounds.
-            let n = unsafe { libc::read(pipe_rd, got.as_mut_ptr().add(off).cast(), (BODY - off) as libc::size_t) };
-            if n == 0 {
-                break; // write end closed: nothing more is coming
-            }
-            assert!(n > 0, "pipe read: {}", std::io::Error::last_os_error());
-            off += n as usize;
-        }
-        // SAFETY: done with the read end.
-        unsafe { libc::close(pipe_rd) };
-        (off, got)
-    });
-
-    // The skip is decided at the server bind inside `with_ktls_server`. On a skip the client body never runs, which
-    // `ran` records, and the reader ends at the EOF below.
-    let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let ran_in = Arc::clone(&ran);
-    with_ktls_server(move |v4| {
-        ran_in.store(true, std::sync::atomic::Ordering::SeqCst);
-        let mut client = ktls_client(splice_framer())?;
-        let conn = client.connect_with_state(ServerAddr::Tcp(v4), ConnectOpts::default().tls(), pipe_wr)?;
-        let id = client.send(conn, frame(&payload))?;
-        match client.next_event()? {
-            Some(Event::Splice {
-                conn: c,
-                id: rid,
-                body_len,
-                ..
-            }) => {
-                assert_eq!(c, conn);
-                assert_eq!(rid, id);
-                assert_eq!(body_len, BODY, "kTLS spliced body length");
-            }
-            other => {
-                return Err(io::Error::other(format!("expected Splice over kTLS, got {other:?}")));
-            }
-        }
-        client.close_now(conn);
-        Ok(())
-    });
-
-    // Before the join, not after: this close is the reader's EOF.
-    // SAFETY: closing the test-owned write end (read end closed by the reader).
-    unsafe { libc::close(pipe_wr) };
-    let (off, got) = reader.join().expect("reader join");
-    // Assert only when the client body ran. `off > 0` does not prove a splice happened, since one aimed at the wrong
-    // sink completes and reports the declared length with this pipe empty.
-    if ran.load(std::sync::atomic::Ordering::SeqCst) {
-        assert_eq!(off, BODY, "kTLS splice moved {off} of {BODY} body bytes");
-        assert_eq!(got, expected, "kTLS spliced body content mismatch");
-    }
 }

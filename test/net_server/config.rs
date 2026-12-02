@@ -19,7 +19,8 @@ fn server_config_bounds_are_rejected_at_construction() {
             Ok(_) => panic!("expected {needle:?} to be rejected"),
         };
 
-    // The listener list itself. An empty one is valid, for a server that only adopts (test/net_server/adopt.rs).
+    // The listener list itself.
+    expect(Vec::new(), ServerConfig::default(), "listener count");
     expect(
         (0..257).map(|_| Listen::from(tcp())).collect(),
         ServerConfig::default(),
@@ -461,98 +462,6 @@ fn tcp_push_close_after_the_peer_is_gone_is_inert() {
     assert_eq!(
         reply, b"still-here",
         "a stale PushHandle::close must not disturb the slot's new owner",
-    );
-}
-
-#[test]
-fn tcp_push_close_during_a_detach_window_lands_at_resume() {
-    // A `PushHandle::close` that arrives while a detach worker owns the raw stream cannot act at once, since writing or
-    // tearing down would corrupt the worker's transfer. It is enacted at resume, after the pushes held in the same
-    // window, so the client sees every held push in order and then EOF, with the close reported as the push side's.
-    use std::sync::Mutex;
-    use std::sync::mpsc;
-    let push_slot: Arc<Mutex<Option<PushHandle>>> = Arc::new(Mutex::new(None));
-    let (parked_tx, parked_rx) = mpsc::channel::<()>();
-    let (resume_tx, resume_rx) = mpsc::channel::<()>();
-    let resume_rx = Arc::new(Mutex::new(Some(resume_rx)));
-
-    let addr = ServerAddr::Tcp("127.0.0.1:0".parse::<SocketAddrV4>().unwrap());
-    let stash = Arc::clone(&push_slot);
-    let proto = Protocol {
-        accept: |_: Incoming<'_>| Some(()),
-        header: length_prefix_header::<()>(PrefixWidth::U32, Endian::Big, false),
-        body: move |req: Request<'_, ()>| match &req.body[..] {
-            b"sub" => {
-                *stash.lock().unwrap() = Some(req.responder.push_handle());
-                Response::Reply(echo_frame(b"ok"))
-            }
-            b"detach" => Response::Detach(req.responder.detach()),
-            other => Response::Reply(echo_frame(other)),
-        },
-    };
-    let mut server = match Server::bind([addr], proto) {
-        Ok(s) => s,
-        Err(e) if should_skip(&e) => return,
-        Err(e) => panic!("bind: {e}"),
-    };
-    {
-        let resume_rx = Arc::clone(&resume_rx);
-        server.set_detach_handler(move |_ctx, detached| {
-            let parked_tx = parked_tx.clone();
-            let rx = resume_rx.lock().unwrap().take().expect("one detach");
-            thread::spawn(move || {
-                parked_tx.send(()).expect("parked signal");
-                rx.recv().expect("resume signal"); // hold the detach open
-                detached.resume();
-            });
-        });
-    }
-    let reasons = close_reason_channel(&mut server);
-    let ServerAddr::Tcp(v4) = server.local_addrs().remove(0) else {
-        panic!("expected Tcp");
-    };
-    let stop = server.shutdown_handle();
-
-    let client = thread::spawn(move || {
-        let _stop = ShutdownOnDrop(stop.clone());
-        let r = (|| -> io::Result<Vec<u8>> {
-            let mut s = connect_tcp(v4)?;
-            send_framed(&mut s, b"sub")?;
-            assert_eq!(recv_framed(&mut s)?, b"ok");
-            send_framed(&mut s, b"detach")?;
-            parked_rx.recv().expect("parked");
-
-            let push = push_slot.lock().unwrap().clone().expect("stashed handle");
-            push.push(echo_frame(b"farewell"));
-            push.close(); // lands during the detach window
-            // Let the loop drain both injections while still parked.
-            thread::sleep(Duration::from_millis(150));
-            resume_tx.send(()).expect("resume signal");
-
-            // The held push flushes first...
-            assert_eq!(
-                recv_framed(&mut s)?,
-                b"farewell",
-                "a push queued before the close must still be delivered",
-            );
-            // ...then the recorded close is enacted.
-            let mut tail = Vec::new();
-            s.read_to_end(&mut tail)?;
-            Ok(tail)
-        })();
-        stop.shutdown();
-        r
-    });
-
-    server.serve_forever().expect("serve_forever");
-    match client.join().expect("thread join") {
-        Ok(tail) => assert!(tail.is_empty(), "expected EOF, got {tail:?}"),
-        Err(e) => assert_eq!(e.kind(), io::ErrorKind::ConnectionReset),
-    }
-    assert_eq!(
-        reasons.try_recv().ok(),
-        Some(CloseReason::PushClosed),
-        "a close held across a detach is still a push-side close",
     );
 }
 

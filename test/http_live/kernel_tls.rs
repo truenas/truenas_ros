@@ -82,10 +82,11 @@ fn fetch_big_slowly(
 
 #[test]
 fn ktls_vectored_bodies_arrive_intact() {
-    // Head and body go as two iovecs in one SENDMSG over kTLS. The client drains the 6 MiB body ([`big_body`]) slower
-    // than the 500 ms `send_timeout` flushes it, so the linked timeout cancels the io-wq-blocked send mid-flight and
-    // the reactor re-submits the tail from the partial CQE, and every byte must arrive exactly once. The canned body
-    // then rides the borrowed segment, and two more requests prove each reply retired its read-ahead slot.
+    // Head and body go as two iovecs in one SENDMSG over kTLS. The client drains the 6 MiB body ([`big_body`]) more
+    // slowly than the 500 ms `send_timeout` allows for the whole flush. So the sweep cancels the send while it is
+    // blocked on io-wq, and the reactor re-submits the tail from the partial CQE. Every byte must arrive exactly once.
+    // The canned body then rides the borrowed segment, and two more requests prove that each reply retired its
+    // read-ahead slot.
     //
     // A reclaim (EOF) is retried on a fresh connection, since a cancel window in which the blocked send wrote nothing
     // closes the connection as SendTimeout although this client drains throughout. A byte mismatch is never retried.

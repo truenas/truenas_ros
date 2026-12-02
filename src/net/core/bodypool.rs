@@ -136,6 +136,13 @@ impl BodyPool {
         !self.at_cap() && self.held_back.is_empty()
     }
 
+    /// Whether any read or turn is held back.
+    #[cfg(feature = "net-server")]
+    #[inline]
+    pub(crate) fn holds_back(&self) -> bool {
+        !self.held_back.is_empty()
+    }
+
     /// Hold `what` back behind what is held back already.
     #[cfg(feature = "net-server")]
     pub(crate) fn hold_back(&mut self, what: HeldBack) {
@@ -181,33 +188,53 @@ impl BodyPool {
     }
 
     /// Put storage the reactor now holds on the count.
+    #[inline]
     pub(crate) fn hold(&mut self, bytes: usize) {
         self.ring_held = self.ring_held.saturating_add(bytes);
     }
 
     /// Take storage the reactor no longer holds off the count.
+    #[inline]
     pub(crate) fn unhold(&mut self, bytes: usize) {
         self.ring_held = self.ring_held.saturating_sub(bytes);
     }
 
     /// The best-fitting free Vec for `min_cap`, if serving it is not an over-provision ([`OVERSIZE_SERVE`]); its
     /// capacity leaves `retained` with it. The one place a serve is counted as heat.
+    #[inline]
     fn take_fit(&mut self, min_cap: usize) -> Option<Vec<u8>> {
-        // `free` is sorted by capacity, so the first entry covering the ask is the best fit and finding it is a binary
-        // search. Taking it is still O(n), since `remove` memmoves as `give_held`'s `insert` does.
-        let i = self.free.partition_point(|(v, _)| v.capacity() < min_cap);
+        // `free` is sorted by capacity, so the first entry that covers the ask is the best fit. A binary search finds
+        // it, unless the smallest entry already covers the ask.
+        let i = if self.free.first().is_some_and(|(v, _)| v.capacity() >= min_cap) {
+            0
+        } else {
+            self.free.partition_point(|(v, _)| v.capacity() < min_cap)
+        };
         let cap = self.free.get(i)?.0.capacity();
         if cap > min_cap.saturating_mul(OVERSIZE_SERVE).max(OVERSIZE_FLOOR) {
             return None;
         }
         self.retained = self.retained.saturating_sub(cap);
         self.served = self.served.saturating_add(1);
-        Some(self.free.remove(i).0)
+        // Take the last entry with that capacity. It is the one given home most recently, because `give_held` inserts
+        // after equal entries. Taking the first would shift every entry after it on every claim, and in a pool that
+        // cycles one size that is the whole list. Taking the last also lets the entries that rest longest age out
+        // (`rebalance`) when a lighter load stops needing them.
+        let last = if self.free.last().is_some_and(|(v, _)| v.capacity() == cap) {
+            self.free.len() - 1
+        } else {
+            self.free.partition_point(|(v, _)| v.capacity() <= cap) - 1
+        };
+        if last + 1 == self.free.len() {
+            return self.free.pop().map(|(v, _)| v);
+        }
+        Some(self.free.remove(last).0)
     }
 
     /// Storage for a body of at least `min_cap` bytes, consumer form: a fitting reused Vec where one waits, a fresh
     /// allocation — and `min_cap` recorded on the windowed pot — where none does. The returned Vec is empty; its
     /// capacity covers `min_cap`.
+    #[inline]
     pub(crate) fn claim(&mut self, min_cap: usize) -> Vec<u8> {
         let (v, licence) = self.fit(min_cap);
         self.missed_bytes = self.missed_bytes.saturating_add(licence).min(self.budget);
@@ -215,11 +242,13 @@ impl BodyPool {
     }
 
     /// A fitting reused Vec where one waits, with no licence, or a fresh allocation with `min_cap` as its licence.
+    #[inline]
     fn fit(&mut self, min_cap: usize) -> (Vec<u8>, usize) {
         match self.take_fit(min_cap) {
-            Some(mut v) => {
+            Some(v) => {
                 debug_assert!(v.is_empty(), "a pooled body kept bytes");
-                v.reserve_exact(min_cap);
+                // `take_fit` only returns storage whose capacity covers `min_cap`.
+                debug_assert!(v.capacity() >= min_cap, "a pooled body too small for its claim");
                 (v, 0)
             }
             None => (Vec::with_capacity(min_cap), min_cap),
@@ -249,6 +278,7 @@ impl BodyPool {
     /// joins the pot, and its bytes leave the count. The storage is cleared so a claim never sees stale bytes, and kept
     /// only within the byte target, which outstanding missed bytes may first raise toward it up to the budget. Past
     /// that it is freed on the spot.
+    #[inline]
     pub(crate) fn give_held(&mut self, mut v: Vec<u8>, ticket: Ticket) {
         self.unhold(ticket.bytes);
         self.missed_bytes = self.missed_bytes.saturating_add(ticket.licence).min(self.budget);
@@ -270,8 +300,13 @@ impl BodyPool {
         }
         v.clear();
         self.retained = held;
-        // Sorted insert, keeping the binary-search best-fit true and the shrink's pop pointed at the largest entry. Age
-        // zero: a give is this buffer's demand proving itself.
+        // Insert in capacity order, so the best-fit search stays correct and the shrink still pops the largest entry.
+        // The age starts at zero, because the give shows that this buffer is in demand. A pool that cycles one size
+        // gives back its largest entry, which goes on the end.
+        if self.free.last().is_none_or(|(w, _)| w.capacity() <= cap) {
+            self.free.push((v, 0));
+            return;
+        }
         let at = self.free.partition_point(|(w, _)| w.capacity() <= cap);
         self.free.insert(at, (v, 0));
     }
@@ -363,6 +398,7 @@ impl BodyRecycler {
     /// otherwise. For a consumer that accumulates a body itself (a server buffering an operation it does not stream)
     /// rather than receiving one placed: claiming here means that accumulator cycles the same storage the placement
     /// path does, instead of minting its own per message.
+    #[inline]
     pub fn claim(&self, min_cap: usize) -> Vec<u8> {
         self.pool.borrow_mut().claim(min_cap)
     }
@@ -424,6 +460,7 @@ pub(crate) struct Home {
 
 impl Home {
     /// The way home for storage already on the count under `bytes`.
+    #[inline]
     pub(crate) fn new(pool: &PoolHandle, bytes: usize) -> Home {
         Home {
             pool: Rc::clone(pool),
@@ -432,12 +469,14 @@ impl Home {
     }
 
     /// The way home for storage of `bytes` the reactor holds from now on, which puts them on the count.
+    #[inline]
     pub(crate) fn hold(pool: &PoolHandle, bytes: usize) -> Home {
         pool.borrow_mut().hold(bytes);
         Home::new(pool, bytes)
     }
 
     /// Give `v` back, for the pool to keep or free under its byte law.
+    #[inline]
     pub(crate) fn give(mut self, v: Vec<u8>) {
         let bytes = std::mem::take(&mut self.bytes);
         self.pool.borrow_mut().give_held(v, Ticket { licence: 0, bytes });

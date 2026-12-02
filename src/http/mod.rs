@@ -15,9 +15,7 @@
 //!
 //! A buffered body is bounded by [`HttpConfig::max_body`] and a streamed one by its builder's cap. The codec de-frames
 //! only its own chunked layer, so a coding inside the body, such as `aws-chunked`, passes through byte for byte, and
-//! trailers are surfaced ([`HttpRequest::trailers`]) but not interpreted. Bodies are not spliced
-//! (`Framing::SpliceBody`), because a body carrying its own framing cannot be de-framed on the way past, and over kTLS
-//! a splice moves one TLS record per op.
+//! trailers are surfaced ([`HttpRequest::trailers`]) but not interpreted.
 
 mod chunked;
 mod date;

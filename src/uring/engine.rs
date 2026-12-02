@@ -21,10 +21,11 @@ use crate::sync::atomic::{AtomicBool, AtomicU64};
 #[cfg(feature = "uring-fs")]
 pub(crate) const MAX_CHAIN_LINKS: usize = 4;
 
-/// Whether a reaped completion ends an op this ring staged: one per op, so not a multishot's interim completions or a
-/// zero-copy send's result (`IORING_CQE_F_MORE`), not one another ring posted
+/// Whether a reaped completion ends an op this ring staged: one per op, so not a multishot's interim completions
+/// (`IORING_CQE_F_MORE`), not one another ring posted
 /// ([`TAG_POSTED`](crate::uring::user_data::TAG_POSTED)), and not a step of the file core's chain that posts with the
 /// chain still running ([`chain_mid`](crate::uring_fs::core::chain_mid)).
+#[inline]
 pub(crate) fn counted(cqe: &IoUringCqe) -> bool {
     let tag = cqe.user_data as u8;
     #[cfg(feature = "uring-fs")]
@@ -229,6 +230,7 @@ impl Engine {
     }
 
     /// Count a reaped completion off `inflight`, when [`counted`] says it ends an op of this ring's.
+    #[inline]
     pub(crate) fn retire(&mut self, cqe: &IoUringCqe) {
         if counted(cqe) {
             self.inflight = self.inflight.saturating_sub(1);
@@ -260,6 +262,7 @@ impl Engine {
         self.ring.submit()
     }
 
+    #[inline]
     pub(crate) fn stopping(&self) -> bool {
         self.shared.stop_requested()
     }
@@ -547,33 +550,5 @@ mod tests {
             );
             assert_eq!(eng.inflight, 0, "n = {n}: nothing was staged");
         }
-    }
-
-    /// A zero-copy send stays in flight until its notification. The net reactor relies on this to hold a connection's
-    /// slot until then.
-    #[test]
-    fn a_zero_copy_send_ends_at_its_notification() {
-        let cqe = |res, flags| IoUringCqe {
-            user_data: 25,
-            res,
-            flags,
-        };
-        assert!(
-            !counted(&cqe(4096, IORING_CQE_F_MORE)),
-            "a result with a notification to come"
-        );
-        assert!(
-            !counted(&cqe(-libc::ECANCELED, IORING_CQE_F_MORE)),
-            "a cancelled send still owes one"
-        );
-        assert!(counted(&cqe(0, IORING_CQE_F_NOTIF)), "the notification");
-        let copied = IORING_NOTIF_USAGE_ZC_COPIED as i32;
-        assert!(
-            counted(&cqe(copied, IORING_CQE_F_NOTIF)),
-            "a notification reporting a copy"
-        );
-        // A prep that failed before it allocated the notification. The `RLIMIT_MEMLOCK` refusal comes later, with
-        // `IORING_CQE_F_MORE` (`io_notif_account_mem`, `io_uring/notif.h`).
-        assert!(counted(&cqe(-libc::ENOMEM, 0)), "a result with no notification to come");
     }
 }

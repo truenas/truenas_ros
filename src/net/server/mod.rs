@@ -20,10 +20,6 @@
 //! a completion and `EINTR` is retried, so a consumer stops it from its own signal thread with
 //! [`ShutdownHandle::shutdown`].
 //!
-//! A server with no listeners serves only the sockets it is handed. [`Server::adopt`] takes a connected stream socket
-//! that was accepted or received elsewhere, such as a channel passed between processes, and serves it like an
-//! accepted one. Adopt on the server's own thread, before [`Server::serve_forever`].
-//!
 //! A multishot accept writes every peer address into one shared buffer, so peer identity is fetched per connection
 //! (`SO_PEERNAME`, or `SO_PEERCRED` with `ServerConfig::unix_peercred`), and a failed fetch sheds the connection rather
 //! than deliver it with a wrong identity. A pool slot is taken at accept, before any authentication, and a connection
@@ -31,17 +27,10 @@
 //! that apply, `idle_timeout`, `request_timeout`, `max_receipt_time`, `tls_handshake_timeout` and `send_timeout`, each
 //! documented on [`ServerConfig`].
 //!
-//! A [`Framing::SpliceBody`] body moves from the socket to a consumer pipe in the kernel. Over kTLS the splice holds
-//! the destination pipe's mutex while it waits for the next TLS record (`splice_file_to_pipe` in `fs/splice.c`, then
-//! `tls_sw_splice_read`), so one silent peer would stall every body spliced to the same pipe. Give each connection its
-//! own pipe. A shared one is refused with [`CloseReason::SpliceFdInUse`], and a kTLS splice with no `request_timeout`
-//! with [`CloseReason::SpliceUnbounded`].
-//!
 //! Requires io_uring with multishot accept and direct descriptors, and [`Server::bind`] fails with `ENOSYS`, `EPERM` or
 //! `EACCES` where io_uring is unavailable. TCP listeners need socket commands (Linux 6.7), `unix_peercred` needs them
 //! on `AF_UNIX` (Linux 6.18.16), and kTLS listeners need `IORING_OP_FIXED_FD_INSTALL` (Linux 6.8), each probed at
-//! construction. [`Response::Detach`] needs it too, checked by [`Server::serve_forever`] once a detach handler is
-//! installed.
+//! construction.
 //!
 //! # Example
 //!
@@ -94,17 +83,15 @@ mod wake;
 pub use crate::net::core::bodypool::BodyRecycler;
 pub use crate::net::core::handles::AcceptDeferral;
 pub use crate::net::core::protocol::{
-    Body, ClientAddr, CloseReason, Endian, Framing, Lent, PeerCred, PrefixWidth, SendBuf, ServerAddr,
-    length_prefix_header,
+    Body, ClientAddr, CloseReason, Endian, Framing, PeerCred, PrefixWidth, SendBuf, ServerAddr, length_prefix_header,
 };
 pub use crate::uring::force_async::ForceAsync;
 pub use crate::uring::ring::RingFd;
-pub use config::{Listen, SendZeroCopy, ServerConfig};
+pub use config::{Listen, ServerConfig};
 pub use handles::{
-    ControlHandle, DeferPermit, Deferred, DetachPermit, Detached, PushFinish, PushHandle, PushPart, Responder,
-    ServerStats, ShutdownHandle, StatsHandle,
+    ControlHandle, DeferPermit, Deferred, PushHandle, Responder, ServerStats, ShutdownHandle, StatsHandle,
 };
-pub use protocol::{DetachContext, Incoming, Protocol, Request, Response, length_prefixed};
+pub use protocol::{Incoming, Protocol, Request, Response, length_prefixed};
 pub use spread::{Spread, physical_cores};
 
 /// Adopt a registered buffer ring, counting a `RLIMIT_MEMLOCK` refusal (`ENOMEM`) in
@@ -170,9 +157,6 @@ const BODY_POOL_BUDGET: usize = 64 * 1024 * 1024;
 /// The kTLS handshake handler ([`Server::set_tls_handshake`]), called once per connection on a kTLS listener.
 pub(super) type TlsHandshakeFn<U> = Box<dyn FnMut(RawFd, Incoming<'_>, AcceptDeferral<U>)>;
 
-/// The detach handler ([`Server::set_detach_handler`]), called once per detached connection.
-pub(super) type DetachFn<U> = Box<dyn FnMut(DetachContext<'_, U>, Detached)>;
-
 /// The consumer's closures and hooks, grouped so a stage can call one while it borrows a different `Server` field.
 /// Bound-free like `Server` itself, since bounds here would spread to every impl block, the teardown paths included.
 struct Handlers<U, AcceptFn, HeaderFn, BodyFn> {
@@ -181,8 +165,6 @@ struct Handlers<U, AcceptFn, HeaderFn, BodyFn> {
     body: BodyFn,
     /// Required iff any listener is kTLS ([`Server::set_tls_handshake`]).
     tls_handshake: Option<TlsHandshakeFn<U>>,
-    /// Required iff a `body` handler ever returns [`Response::Detach`] ([`Server::set_detach_handler`]).
-    detach: Option<DetachFn<U>>,
     /// Runs each [`ControlHandle::send`] message on the loop thread ([`Server::set_control_hook`]); without one the
     /// messages are dropped.
     control: Option<ControlFn>,
@@ -197,7 +179,8 @@ type ControlFn = Box<dyn FnMut(Box<dyn std::any::Any + Send>)>;
 /// Work injected by other threads, drained on each wake. Deferred replies, pushes and control messages ride `inject_*`,
 /// and kTLS handshake outcomes ride `handshake_*`, typed over `U` and kept apart so [`Injected`] stays non-generic.
 struct Mailbox<U> {
-    inject_tx: mpsc::Sender<Injected>,
+    /// The channel and wake that every request's reply handles share.
+    out: Arc<handles::Outbox>,
     inject_rx: mpsc::Receiver<Injected>,
     handshake_tx: mpsc::Sender<HandshakeOutcome<U>>,
     handshake_rx: mpsc::Receiver<HandshakeOutcome<U>>,
@@ -255,21 +238,7 @@ pub fn setup_ring(addrs: impl IntoIterator<Item = impl Into<Listen>>, cfg: &Serv
 
 /// The ring for a server on `addrs` under `cfg`.
 fn server_ring(cfg: &ServerConfig, addrs: &[Listen]) -> crate::Result<RingFd> {
-    let entries = ring_entries(cfg, addrs);
-    Ok(RingFd::setup_sized(entries, cq_entries(cfg, entries))?)
-}
-
-/// The completion-queue size of a zero-copy server with `entries` submission slots. Each notification is a second
-/// completion, and one acknowledgement can post a connection's whole window of them at once (`io_notif_tw_complete`).
-/// A completion that does not fit waits in an overflow list, and one the kernel cannot allocate there is lost
-/// (`io_cqring_add_overflow`). The kernel rounds the size up to a power of two (`io_uring_fill_params`), so at the
-/// default `pool_size` a ring gets 65536 entries, a 1 MiB region, which a ring created without `CAP_IPC_LOCK` is
-/// charged against `RLIMIT_MEMLOCK` (`io_create_region`). `setup_sized` caps the size at the kernel's maximum, so
-/// past about 1024 connections a burst of notifications can still overflow.
-fn cq_entries(cfg: &ServerConfig, entries: u32) -> Option<u32> {
-    cfg.send_zero_copy?;
-    let windows = cfg.pool_size.saturating_mul(crate::net::core::conn::ZC_WINDOW);
-    Some(entries.saturating_mul(2).saturating_add(windows))
+    Ok(RingFd::setup(ring_entries(cfg, addrs))?)
 }
 
 /// Op-table size for the embedded fs reactor, 0 when disabled. The handler's budget (`fs_ops`) plus one slot per
@@ -286,13 +255,11 @@ fn fs_op_slots(cfg: &ServerConfig) -> u32 {
 
 /// Submission-queue depth for a server on `addrs` under `cfg`.
 fn ring_entries(cfg: &ServerConfig, addrs: &[Listen]) -> u32 {
-    // Peak SQEs a connection can hold at once: a recv, a concurrent send (only when pipelining), and a linked timeout
-    // on each timed op. Size the ring so a full pool's peak never forces a mid-batch flush (which would also split a
-    // linked op+timeout pair).
-    let per_conn = (if cfg.max_in_flight_requests > 1 { 2 } else { 1 })
-        + u32::from(cfg.idle_timeout.is_some() || cfg.request_timeout.is_some())
-        + u32::from(cfg.send_timeout.is_some())
-        + u32::from(cfg.tls_handshake_timeout.is_some());
+    // The most SQEs one connection can hold at once are a recv, a concurrent send (only when pipelining), and the
+    // handshake timer. Size the ring so a full pool at that peak never forces a flush in the middle of a batch. The
+    // sweep's cancels can force one when every clock runs out in the same tick, and that costs only an extra submit.
+    let per_conn =
+        (if cfg.max_in_flight_requests > 1 { 2 } else { 1 }) + u32::from(cfg.tls_handshake_timeout.is_some());
     #[cfg(feature = "uring-fs")]
     let fs_op_slots = fs_op_slots(cfg);
     #[cfg(not(feature = "uring-fs"))]
@@ -391,8 +358,6 @@ where
         if addrs.iter().any(|l| l.tls) {
             probe_ktls()?;
         }
-        // Detach needs `FIXED_FD_INSTALL` as well, but its handler is installed after construction, so `serve_forever`
-        // checks it.
         if !engine.fixed_fd_install && addrs.iter().any(|l| l.tls) {
             return Err(Error::Validation(
                 "kTLS listeners require IORING_OP_FIXED_FD_INSTALL \
@@ -415,19 +380,16 @@ where
         }
 
         let ts_of = |d: Duration| KernelTimespec {
-            // A cast past `i64::MAX` wraps negative, the kernel refuses a negative `tv_sec`, and a `LINK_TIMEOUT` that
-            // fails prep takes its linked op down with it, so an unclamped "never" would close every connection at its
-            // first parked read.
+            // A cast past `i64::MAX` wraps to a negative value, and the kernel refuses a negative `tv_sec`
+            // (`__io_timeout_prep`, `io_uring/timeout.c`). Without the clamp, a timer meant never to fire would
+            // complete at once.
             tv_sec: d.as_secs().min(i64::MAX as u64) as i64,
             tv_nsec: d.subsec_nanos() as i64,
         };
         let pads = Box::new(KernelPads {
             deadline: KernelTimespec::default(),
             accept_retry: ts_of(Duration::from_millis(ACCEPT_RETRY_MS)),
-            idle_timeout: cfg.idle_timeout.map(ts_of).unwrap_or_default(),
-            send_timeout: cfg.send_timeout.map(ts_of).unwrap_or_default(),
-            request_timeout: cfg.request_timeout.map(ts_of).unwrap_or_default(),
-            max_receipt_time: cfg.max_receipt_time.map(ts_of).unwrap_or_default(),
+            sweep: KernelTimespec::default(),
             tls_handshake: cfg.tls_handshake_timeout.map(ts_of).unwrap_or_default(),
             recv_retry: cfg.recv_shortage_retry.map(ts_of).unwrap_or_default(),
             maintain: ts_of(Duration::from_secs(MAINTAIN_TICK_SECS)),
@@ -477,6 +439,7 @@ where
             core.pending_tasks = fs.task_gauge();
         }
         let mut body_pool = crate::net::core::bodypool::BodyPool::new(BODY_POOL_BUDGET, cfg.held_cap);
+        core.held_capped = cfg.held_cap.is_some();
         body_pool.count_handed(Arc::clone(&core.engine.shared));
         core.body_pool = Some(std::rc::Rc::new(std::cell::RefCell::new(body_pool)));
         // Registering a buffer ring is best effort. A kernel or sandbox that refuses one gets connections that own
@@ -515,13 +478,17 @@ where
             core.body_bufs = count_memlock_refusal(&core.stats, r);
         }
         // Publish the starting budget, not zero until a buffer moves.
-        core.sync_recv_buf_stats();
+        core.publish_buf_stats();
         // Only a server with an fs pool sweeps closed connections; tell the shared reactor so `close_conn` records into
         // `fs_closed` here and not on a client (which would never drain it).
         #[cfg(feature = "uring-fs")]
         {
             core.has_fs_pool = cfg.fs_ops > 0;
         }
+        let out = Arc::new(handles::Outbox {
+            tx: inject_tx,
+            shared: Arc::clone(&core.engine.shared),
+        });
         Ok(Server {
             #[cfg(feature = "uring-fs")]
             fs,
@@ -533,13 +500,12 @@ where
                 header: protocol.header,
                 body: protocol.body,
                 tls_handshake: None,
-                detach: None,
                 control: None,
                 held: None,
             },
             listeners,
             mailbox: Mailbox {
-                inject_tx,
+                out,
                 inject_rx,
                 handshake_tx,
                 handshake_rx,
@@ -557,22 +523,6 @@ where
         if self.listeners.iter().any(|l| l.tls) && self.handlers.tls_handshake.is_none() {
             return Err(Error::Validation(
                 "a kTLS listener requires Server::set_tls_handshake".into(),
-            ));
-        }
-        // A detach handler means `Response::Detach` is on the table, and each detach needs `IORING_OP_FIXED_FD_INSTALL`
-        // (Linux >= 6.8; probed at construction). Fail here with a clear error instead of closing every detached
-        // connection with a mysterious EINVAL at runtime.
-        if self.handlers.detach.is_some() && !self.core.engine.fixed_fd_install {
-            return Err(Error::Validation(
-                "Response::Detach requires IORING_OP_FIXED_FD_INSTALL \
-                 (Linux >= 6.8); this kernel's io_uring does not support it"
-                    .into(),
-            ));
-        }
-        // A detached socket would leave while the kernel may still read its zero-copy pages.
-        if self.handlers.detach.is_some() && self.core.cfg.zero_copy() {
-            return Err(Error::Validation(
-                "send_zero_copy cannot be combined with Response::Detach".into(),
             ));
         }
         self.core.arm_wake()?;
@@ -602,6 +552,8 @@ where
         };
         #[cfg(not(feature = "uring-fs"))]
         let drained = self.core.cancel_and_reap_all(&mut |_| {});
+        // The drain freed the buffers the connections still held.
+        self.core.publish_buf_stats();
         run?;
         drained?;
         Ok(())
@@ -628,8 +580,10 @@ where
                     let waited = self.core.engine.ring.submit_and_wait_for(1, recheck);
                     self.core.engine.shared.wake.unpark();
                     waited?;
+                    self.core.tick_clock();
                 }
                 crate::uring::wake::Park::Drain => {
+                    self.core.tick_clock();
                     self.drain_wake_sources()?;
                     self.core.engine.submit_and_flush_overflow()?;
                 }
@@ -650,6 +604,7 @@ where
             // What this turn gave back may let what the cap holds back go on, the reads and the consumer's turns, in
             // the order they came.
             self.redrive_held_reads()?;
+            self.core.publish_buf_stats();
             // A drain's quiescence, re-read where everything that can reach it has already run. `reclaim_slot` is
             // edge-triggered on connections and cannot see a task retire; see `maybe_finish_drain`. Inert unless
             // draining.
@@ -721,7 +676,7 @@ where
                                     pool.release(bid);
                                 }
                             }
-                            self.core.sync_recv_buf_stats();
+                            self.core.mark_buf_stats();
                         }
                     }
                     if let Some(fs) = self.fs.as_mut() {
@@ -736,21 +691,7 @@ where
             Some(Op::Accept) => self.on_accept(slot, &cqe)?,
             Some(Op::Wake) => self.on_wake()?,
             Some(op @ (Op::RecvHeader | Op::RecvBody)) => self.on_recv(slot, generation, cqe.res, cqe.flags, op)?,
-            // A framed body finished splicing straight to a consumer fd;
-            // `cqe.res` is bytes moved (or `<= 0` on EOF/cancel/error/`EAGAIN`).
-            Some(Op::SpliceRecv) => self.on_splice_recv(slot, generation, cqe.res)?,
-            // A splice-readiness poll fired: the socket is readable again after a splice hit `-EAGAIN`; resubmit the
-            // splice for the remainder.
-            Some(Op::SplicePoll) => self.core.on_splice_poll(slot, generation, cqe.res)?,
             Some(Op::Send) => self.on_send(slot, generation, cqe.res)?,
-            // For a zero-copy send the generation field carries its sequence.
-            Some(Op::SendZc) if cqe.flags & IORING_CQE_F_NOTIF != 0 => {
-                self.core.on_send_zc_notif(slot, generation, cqe.res)?
-            }
-            Some(Op::SendZc) => self.on_send_zc(slot, generation, cqe.res, cqe.flags)?,
-            Some(Op::ZcLinger) => self.core.on_zc_linger(slot, generation)?,
-            // Staged only by the teardown drain, which does not dispatch.
-            Some(Op::ZcReset) => {}
             Some(Op::Close) => self.core.on_closed(slot)?,
             // The graceful-shutdown grace period expired (or the op was cancelled at teardown): if still draining,
             // escalate to a hard stop - `serve_forever`'s drain cancels whatever remains.
@@ -766,9 +707,6 @@ where
             Some(Op::Shutdown) => self.core.on_shutdown(slot, generation)?,
             // A furnished-fd install for a kTLS connection completed; `cqe.res` is the new real fd (or `-errno`).
             Some(Op::FdInstall) => self.on_fd_install(slot, generation, cqe.res)?,
-            // A detach fd-install completed; `cqe.res` is the furnished real fd (or `-errno`). Hand it to the detach
-            // handler and park, or close.
-            Some(Op::DetachInstall) => self.on_detach_install(slot, generation, cqe.res)?,
             // Accept-retry backoff elapsed (or was cancelled at shutdown): the slot field is the listener index. Re-arm
             // its accept unless shutting down.
             Some(Op::AcceptRetry) => {
@@ -789,6 +727,7 @@ where
                 if let Some(p) = self.core.body_pool.as_ref() {
                     p.borrow_mut().rebalance();
                 }
+                self.core.mark_buf_stats();
                 if !self.core.stopping() {
                     self.submit_maintain()?;
                 }
@@ -796,17 +735,12 @@ where
             // A parked kTLS handshake's timeout fired (or was cancelled on resolve): shed the slot if it is still
             // parked.
             Some(Op::HandshakeTimeout) => self.on_handshake_timeout(slot, generation)?,
-            // A recv's linked idle/request clock: pairs with its recv CQE to disambiguate a cancelled-with-progress
-            // short read from a peer FIN mid-frame (`on_recv_clock`). Like `LinkTimeout`, not counted in `conn.ops`.
-            Some(Op::RecvClock) => self.core.on_recv_clock(slot, generation, cqe.res)?,
+            // The clock sweep. It cancels whatever ran out of time and re-arms while any connection has a deadline.
+            Some(Op::Sweep) => self.core.on_sweep()?,
             Some(Op::LinkTimeout) => {}
-            // A kTLS body-splice inactivity watchdog fired or was cancelled.
-            Some(Op::SpliceDeadline) => self.core.on_splice_deadline(slot, generation, cqe.res)?,
             // A parked read's pool-shortage backoff elapsed. Re-pump the connection unless something else got there
             // first.
             Some(Op::RecvRetry) => self.on_recv_retry(slot, generation)?,
-            // The total-receipt budget for the message in flight elapsed (or its retire-cancel completed).
-            Some(Op::ReceiptDeadline) => self.core.on_receipt_deadline(slot, generation, cqe.res)?,
             // Our hand-off to another ring of the spread completed. The generation field carries the listener index.
             Some(Op::Handoff) => self.on_handoff(slot, generation, cqe.res)?,
             // Another ring of the spread sent a connection; the slot field carries the listener index and `res` the
@@ -867,7 +801,7 @@ impl<U, AcceptFn, HeaderFn, BodyFn> Server<U, AcceptFn, HeaderFn, BodyFn> {
     /// ([`ControlHandle::send`]). Take it before [`Server::serve_forever`], like [`Server::shutdown_handle`].
     pub fn control_handle(&self) -> ControlHandle {
         ControlHandle {
-            tx: self.mailbox.inject_tx.clone(),
+            tx: self.mailbox.out.tx.clone(),
             shared: Arc::clone(&self.core.engine.shared),
         }
     }
@@ -891,17 +825,6 @@ impl<U, AcceptFn, HeaderFn, BodyFn> Server<U, AcceptFn, HeaderFn, BodyFn> {
     pub fn register_self(&self) -> crate::Result<crate::uring_fs::Personality> {
         let id = crate::uring::sys::register_personality(self.core.engine.ring.raw_fd())?;
         crate::uring_fs::Personality::from_raw(id).ok_or_else(|| crate::Error::from(errno::Errno::EINVAL))
-    }
-
-    /// A `Clone + Send + Sync` handle that registers a calling thread's credentials on this server's ring, from any
-    /// thread, while [`Server::serve_forever`] runs (see [`SelfRegistrar`](crate::uring_fs::SelfRegistrar)).
-    ///
-    /// [`Server::register_self`] needs `&self`, which the running loop holds. A process whose threads change their
-    /// own credentials takes this handle before serving. A thread that holds an identity then registers it, and the
-    /// requests of that identity run their fs ops under the id it gets. Requires the `uring-fs` feature.
-    #[cfg(feature = "uring-fs")]
-    pub fn self_registrar(&self) -> crate::uring_fs::SelfRegistrar {
-        self.core.engine.ring.self_registrar()
     }
 
     /// Declare which extended attributes this server's embedded fs reactor writes under its **own ambient credentials**
@@ -989,19 +912,6 @@ impl<U, AcceptFn, HeaderFn, BodyFn> Server<U, AcceptFn, HeaderFn, BodyFn> {
             fs.file_leases.set_handler(Box::new(handler));
         }
     }
-
-    /// Install the **detach** handler, required when a `body` handler ever returns [`Response::Detach`]. Called once
-    /// per detached connection with `(context, detached)`: the [`DetachContext`] (peer + `&mut state`, where the body
-    /// handler stashed the job) and a [`Detached`] handle owning a real socket fd (materialized from the pool
-    /// descriptor, aliasing it). Move the [`Detached`] to your own worker (never block the ring thread), do the
-    /// blocking work on [`Detached::raw_fd`] (e.g. `lzc_send`/`lzc_receive`), then call [`Detached::resume`] to keep
-    /// serving or [`Detached::close`]. The connection is parked until then; a dropped handle closes it.
-    pub fn set_detach_handler<F>(&mut self, handler: F)
-    where
-        F: FnMut(DetachContext<'_, U>, Detached) + 'static,
-    {
-        self.handlers.detach = Some(Box::new(handler));
-    }
 }
 
 // A server with an fs pool can act as authenticated peers: the credential broker registers personalities on its ring.
@@ -1043,6 +953,7 @@ impl<U, AcceptFn, HeaderFn, BodyFn> Drop for Server<U, AcceptFn, HeaderFn, BodyF
             fs.leak();
         }
         let _ = leaked;
+        self.core.publish_buf_stats();
     }
 }
 
@@ -1107,25 +1018,5 @@ mod iowq_tests {
         let online = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) };
         let kernel = entries.min(4 * online as u32);
         assert_eq!(bounded, kernel, "the kernel's own bound");
-    }
-}
-
-#[cfg(all(test, not(loom)))]
-mod cq_tests {
-    use super::*;
-
-    /// A zero-copy ring gets room for each connection's window of notifications on top of the default. Others keep the
-    /// kernel's sizing.
-    #[test]
-    fn a_zero_copy_ring_gets_room_for_its_notifications() {
-        let off = ServerConfig::default();
-        assert_eq!(cq_entries(&off, 1024), None, "a ring without zero-copy changed size");
-        let on = ServerConfig {
-            pool_size: 4,
-            send_zero_copy: Some(SendZeroCopy::default()),
-            ..ServerConfig::default()
-        };
-        let window = crate::net::core::conn::ZC_WINDOW;
-        assert_eq!(cq_entries(&on, 64), Some(2 * 64 + 4 * window));
     }
 }
