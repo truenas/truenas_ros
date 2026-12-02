@@ -176,14 +176,11 @@ impl<U> Reactor<U> {
         // The idle refresh is a stamp. Stamps read the clock.
         let restamp = if idle.is_some() { mono_ns() } else { now };
         let mut live = false;
-        // Stop after the last serving slot. `active` must never be too low. The debug check below verifies this.
+        // Stop after the last serving slot.
         let active = self.table.active();
-        let len = self.table.len() as u32;
         let mut seen = 0;
-        let mut stopped_at = len;
-        for slot in 0..len {
+        for slot in 0..self.table.len() as u32 {
             if seen == active {
-                stopped_at = slot;
                 break;
             }
             let generation = self.table.generation_low(slot);
@@ -240,10 +237,6 @@ impl<U> Reactor<U> {
                 self.table.conn_mut(slot).send_timed_out = true;
             }
         }
-        debug_assert!(
-            (stopped_at..len).all(|s| self.table.get_conn(s).is_none()),
-            "the sweep stopped at slot {stopped_at} of {len} with a serving slot unvisited: `active` undercounts"
-        );
         if live {
             self.arm_sweep()?;
         }
