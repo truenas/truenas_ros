@@ -12,9 +12,7 @@
 #![cfg(all(target_os = "linux", feature = "net-server"))]
 
 use std::io::{self, Read, Write};
-use std::mem::ManuallyDrop;
 use std::net::{SocketAddrV4, TcpStream};
-use std::os::fd::FromRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::Arc;
@@ -146,39 +144,6 @@ fn close_reason_channel<U>(
         let _ = tx.send(reason);
     });
     rx
-}
-
-/// A `[tag: u8][len: u32 BE]` framer for the splice tests: tag `S` diverts the next `len` body bytes straight to
-/// `pipe_wr` via `Framing::SpliceBody` (zero-copy, never buffered); tag `C` is a normal control frame whose `len` body
-/// is delivered to the body handler. The header is read with exact `Need`, so no body byte is ever over-read into the
-/// buffer.
-fn splice_header(pipe_wr: libc::c_int) -> impl FnMut(&[u8], &mut ()) -> Framing {
-    move |buf: &[u8], _s: &mut ()| {
-        if buf.len() < 5 {
-            return Framing::Need(5 - buf.len());
-        }
-        let len = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]) as usize;
-        match buf[0] {
-            b'S' => Framing::SpliceBody {
-                header_len: 5,
-                body_len: len,
-                fd: pipe_wr, // borrowed; the server never owns or closes it
-            },
-            b'C' => Framing::Complete {
-                header_len: 5,
-                body_len: len,
-            },
-            _ => Framing::Invalid,
-        }
-    }
-}
-
-/// Write a splice-test frame: the 5-byte `[tag][len BE]` header + `body`.
-fn splice_frame<W: Write>(s: &mut W, tag: u8, body: &[u8]) -> io::Result<()> {
-    let mut hdr = vec![tag];
-    hdr.extend_from_slice(&(body.len() as u32).to_be_bytes());
-    s.write_all(&hdr)?;
-    s.write_all(body)
 }
 
 /// A throwaway protocol for the construction-time validation cases, which are rejected before any socket or ring exists
@@ -363,17 +328,8 @@ mod serving;
 #[path = "net_server/control.rs"]
 mod control;
 
-#[path = "net_server/splice.rs"]
-mod splice;
-
 #[path = "net_server/push.rs"]
 mod push;
-
-#[path = "net_server/adopt.rs"]
-mod adopt;
-
-#[path = "net_server/zero_copy.rs"]
-mod zero_copy;
 
 #[path = "net_server/config.rs"]
 mod config;

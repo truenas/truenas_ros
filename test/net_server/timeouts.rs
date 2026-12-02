@@ -46,9 +46,9 @@ fn tcp_idle_timeout() {
 
 #[test]
 fn timeouts_duration_max_mean_never() {
-    // `Duration::MAX`, and anything at or past 2^63 seconds, must mean never fires, so the kernel timespec conversion
-    // clamps `tv_sec`. An unclamped `as i64` wraps negative, LINK_TIMEOUT prep fails `-EINVAL`, and its linked recv
-    // dies `-ECANCELED`, closing every connection at its first parked read.
+    // `Duration::MAX`, and any duration past `u64::MAX` nanoseconds, must mean that the clock never fires. So a
+    // deadline saturates instead of wrapping. A wrapped deadline would lie in the past, and the first sweep would close
+    // every connection at its first parked read.
     let cfg = ServerConfig {
         idle_timeout: Some(Duration::MAX),
         request_timeout: Some(Duration::MAX),
@@ -75,8 +75,8 @@ fn timeouts_duration_max_mean_never() {
             thread::sleep(Duration::from_millis(300));
             send_framed(&mut s, b"still here")?;
             assert_eq!(recv_framed(&mut s)?, b"still here");
-            // Hold the REQUEST clock across a wait too: prefix now, body later - the split parks the body recv with its
-            // linked clock.
+            // Hold the request clock across a wait too. Send the prefix now and the body later, so the body recv waits
+            // with its request clock running.
             let mut frame = echo_frame(b"split");
             let body = frame.split_off(4);
             s.write_all(&frame)?;
@@ -141,10 +141,10 @@ fn tcp_request_timeout_reclaims_stalled_body() {
 
 #[test]
 fn tcp_request_timeout_partial_body_reports_request_timeout() {
-    // A peer that trickles some body bytes then stalls must close as `RequestTimeout`, not `TruncatedMessage`. A
-    // LINK_TIMEOUT-cancelled MSG_WAITALL recv that consumed bytes completes with `res = done_io > 0`
-    // (`io_sendrecv_fail`), the same as a peer FIN mid-frame, so the server pairs the recv completion with its clock
-    // CQE, `-ETIME` against `-ECANCELED`, to tell them apart.
+    // A peer that trickles some body bytes and then stalls must close as `RequestTimeout`, not `TruncatedMessage`. A
+    // MSG_WAITALL recv cancelled after it consumed bytes completes with `res = done_io > 0` (`io_sendrecv_fail`). A
+    // peer FIN in the middle of a frame looks the same, so the server tells them apart by the flag the sweep set when
+    // it cancelled.
     use std::sync::Mutex;
     let reasons = Arc::new(Mutex::new(Vec::new()));
     let cfg = ServerConfig {
@@ -543,4 +543,75 @@ fn request_timeout_reclaims_stalled_more_scan() {
 
     server.serve_forever().expect("serve_forever");
     client.join().expect("thread join").expect("client io");
+}
+
+#[test]
+fn tcp_send_timeout_reclaims_slot() {
+    // A peer that requests a huge reply and never reads it parks a MSG_WAITALL send forever, since zero-window probing
+    // never gives up. `send_timeout` cancels the stalled send and frees the slot, which `pool_size` 1 proves, since a
+    // second client is served only if the first slot was freed.
+    const BIG: usize = 8 * 1024 * 1024; // far beyond the socket send buffer
+    let cfg = ServerConfig {
+        pool_size: 1,
+        send_timeout: Some(Duration::from_millis(200)),
+        ..ServerConfig::default()
+    };
+    let proto = length_prefixed(
+        PrefixWidth::U32,
+        Endian::Big,
+        false,
+        |_h: &[u8], body: &[u8], _p: &ClientAddr| {
+            if body == b"big" {
+                Some(echo_frame(&vec![0xAB; BIG]))
+            } else {
+                Some(echo_frame(body))
+            }
+        },
+    );
+    let mut server = match Server::with_config(
+        [ServerAddr::Tcp("127.0.0.1:0".parse::<SocketAddrV4>().unwrap())],
+        cfg,
+        proto,
+    ) {
+        Ok(s) => s,
+        Err(e) if should_skip(&e) => return,
+        Err(e) => panic!("bind: {e}"),
+    };
+    let ServerAddr::Tcp(v4) = server.local_addrs().remove(0) else {
+        panic!("expected Tcp");
+    };
+    let stop = server.shutdown_handle();
+
+    let client = thread::spawn(move || {
+        let _stop = ShutdownOnDrop(stop.clone()); // fail fast on panic
+        let r = (|| -> io::Result<Vec<u8>> {
+            // Stalled reader: request the big reply, never read a byte, and keep the socket open so only the send
+            // timeout can free the slot.
+            let mut stalled = connect_tcp(v4)?;
+            send_framed(&mut stalled, b"big")?;
+            thread::sleep(Duration::from_millis(600)); // > send_timeout
+
+            // The slot must now be free; a fresh client gets served. Retry a few times in case the pool is momentarily
+            // mid-teardown (a shed connection sees accept-then-close).
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let attempt = (|| -> io::Result<Vec<u8>> {
+                    let mut s = connect_tcp(v4)?;
+                    send_framed(&mut s, b"ping")?;
+                    recv_framed(&mut s)
+                })();
+                match attempt {
+                    Ok(v) => return Ok(v),
+                    Err(e) if Instant::now() >= deadline => return Err(e),
+                    Err(_) => thread::sleep(Duration::from_millis(50)),
+                }
+            }
+        })();
+        stop.shutdown();
+        r
+    });
+
+    server.serve_forever().expect("serve_forever");
+    let pong = client.join().expect("thread join").expect("client io");
+    assert_eq!(pong, b"ping");
 }

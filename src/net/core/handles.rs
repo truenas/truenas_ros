@@ -123,31 +123,26 @@ pub(crate) struct StatsInner {
     /// Provided-buffer rings `RLIMIT_MEMLOCK` refused at construction. Written once, before the loop starts.
     #[cfg(feature = "net-server")]
     pub(crate) buf_rings_refused_memlock: AtomicU64,
-    /// Zero-copy sends that moved bytes, and the bytes they moved (also in `send_ops` and `bytes_out`).
-    #[cfg(feature = "net-server")]
-    pub(crate) zero_copy_sends: AtomicU64,
-    #[cfg(feature = "net-server")]
-    pub(crate) zero_copy_bytes: AtomicU64,
-    /// Connections that went back to copying because the kernel copied a zero-copy send anyway.
-    #[cfg(feature = "net-server")]
-    pub(crate) zero_copy_copied: AtomicU64,
-    /// Zero-copy sends the kernel refused outright, each sent again with a copy.
-    #[cfg(feature = "net-server")]
-    pub(crate) zero_copy_fallbacks: AtomicU64,
-    /// Sockets a stopping server reset because their peers had not acknowledged zero-copy bytes within the linger.
-    #[cfg(feature = "net-server")]
-    pub(crate) zero_copy_resets: AtomicU64,
 }
 
-/// Bump a stats counter (single-writer loop thread; Relaxed is sufficient).
+/// Bump a stats counter.
+///
+/// This uses a load and a store, not a `fetch_add`. The loop thread is the only writer of each counter, because the
+/// reactor that owns them is `!Send` and a [`StatsHandle`] only loads. The read-modify-write therefore needs no lock,
+/// and a `fetch_add` would cost a locked instruction several times per request. A second writer would lose counts, so
+/// none may be added.
 macro_rules! stat {
-    // Absolute `Ordering` path: the macro expands in the sibling stage modules, which do not all import it.
     ($self:expr, $field:ident) => {
-        $self.stats.$field.fetch_add(1, ::std::sync::atomic::Ordering::Relaxed)
+        stat!($self, $field, 1)
     };
-    ($self:expr, $field:ident, $n:expr) => {
-        $self.stats.$field.fetch_add($n, ::std::sync::atomic::Ordering::Relaxed)
-    };
+    // Absolute `Ordering` path: the macro expands in the sibling stage modules, which do not all import it.
+    ($self:expr, $field:ident, $n:expr) => {{
+        let cell = &$self.stats.$field;
+        cell.store(
+            cell.load(::std::sync::atomic::Ordering::Relaxed).wrapping_add($n),
+            ::std::sync::atomic::Ordering::Relaxed,
+        )
+    }};
 }
 pub(crate) use stat;
 

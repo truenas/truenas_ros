@@ -139,6 +139,11 @@ impl FsCore {
     /// lock, so the workers' pushes and this drain keep the storage of both and a warm ring allocates neither.
     #[cfg_attr(not(feature = "net-server"), allow(dead_code))]
     pub(crate) fn take_pool_completions(&mut self, out: &mut Vec<PoolDelivery>) {
+        // Every queued completion keeps its registry entry until it is taken here. An empty registry therefore means an
+        // empty queue, and the drain, which runs at every wake, can skip the lock.
+        if self.offload_reg.is_empty() {
+            return;
+        }
         {
             let mut q = self.completions.lock().unwrap_or_else(|e| e.into_inner());
             std::mem::swap(&mut *q, &mut self.drained);

@@ -7,12 +7,10 @@ use super::Server;
 use crate::net::core::handles::{StatsInner, Token};
 #[cfg(doc)]
 use crate::net::core::protocol::CloseReason;
-use crate::net::core::protocol::{Lent, SendBuf};
 #[cfg(doc)]
 use crate::net::server::protocol::Response;
 use crate::sync::Arc;
 use crate::uring::wake::LoopShared;
-use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -28,15 +26,21 @@ pub struct DeferPermit {
     pub(super) token: Token,
 }
 
-/// Proof that [`Responder::detach`] was called for this request.
-///
-/// Like [`DeferPermit`], for [`Response::Detach`]`(permit)`, which has the loop hand a real fd and a [`Detached`] to
-/// the [`Server::set_detach_handler`] handler. A permit from another request closes the connection
-/// ([`CloseReason::HandlerClosed`]).
-#[derive(Debug)]
-#[must_use = "return Response::Detach(permit) from the body handler"]
-pub struct DetachPermit {
-    pub(super) token: Token,
+/// The loop's injection channel and its shared wake state, which every reply handle sends through. Each handle holds
+/// one `Arc` to it, so giving a request its [`Responder`] costs one reference count instead of two.
+pub(crate) struct Outbox {
+    pub(crate) tx: mpsc::Sender<Injected>,
+    pub(crate) shared: Arc<LoopShared>,
+}
+
+impl Outbox {
+    /// Queue `msg` for the loop and wake it.
+    fn send(&self, msg: Injected) {
+        // The server owns the receiver for its whole life; a send error just means it has shut down, in which case the
+        // outcome is moot.
+        let _ = self.tx.send(msg);
+        self.shared.wake.poke();
+    }
 }
 
 /// Handed to the body handler for one request; the ticket for replying later.
@@ -46,21 +50,20 @@ pub struct DetachPermit {
 /// accompanying [`DeferPermit`].
 pub struct Responder {
     pub(super) token: Token,
-    pub(super) tx: mpsc::Sender<Injected>,
-    pub(super) shared: Arc<LoopShared>,
+    pub(super) out: Arc<Outbox>,
 }
 
 /// A `draining()` probe that outlives the [`Responder`] it came from, for glue that must read the flag after a handler
 /// consumed the responder. The HTTP codec is its only consumer.
 #[cfg(feature = "http")]
 pub(crate) struct DrainProbe {
-    shared: Arc<LoopShared>,
+    out: Arc<Outbox>,
 }
 
 #[cfg(feature = "http")]
 impl DrainProbe {
     pub(crate) fn draining(&self) -> bool {
-        self.shared.graceful_requested().is_some() || self.shared.stop_requested()
+        self.out.shared.graceful_requested().is_some() || self.out.shared.stop_requested()
     }
 }
 
@@ -74,7 +77,7 @@ impl Responder {
     /// the peer does not race the close with its next request. The close hook then reports
     /// [`CloseReason::HandlerClosed`], not `ShuttingDown`.
     pub fn draining(&self) -> bool {
-        self.shared.graceful_requested().is_some() || self.shared.stop_requested()
+        self.out.shared.graceful_requested().is_some() || self.out.shared.stop_requested()
     }
 
     /// A second responder for the same request, for the one dispatch step that runs the handler twice (the window
@@ -84,15 +87,14 @@ impl Responder {
     pub(crate) fn split(&self) -> Responder {
         Responder {
             token: self.token,
-            tx: self.tx.clone(),
-            shared: Arc::clone(&self.shared),
+            out: Arc::clone(&self.out),
         }
     }
 
     #[cfg(feature = "http")]
     pub(crate) fn drain_probe(&self) -> DrainProbe {
         DrainProbe {
-            shared: Arc::clone(&self.shared),
+            out: Arc::clone(&self.out),
         }
     }
 
@@ -103,8 +105,7 @@ impl Responder {
         (
             Deferred {
                 token: self.token,
-                tx: self.tx,
-                shared: self.shared,
+                out: self.out,
                 done: false,
             },
             DeferPermit { token: self.token },
@@ -117,18 +118,8 @@ impl Responder {
         PushHandle {
             slot: self.token.slot,
             generation: self.token.generation,
-            tx: self.tx.clone(),
-            shared: Arc::clone(&self.shared),
+            out: Arc::clone(&self.out),
         }
-    }
-
-    /// **Detach** this connection. Return the [`DetachPermit`] as [`Response::Detach`]`(permit)` to hand the socket to
-    /// your own worker for a blocking operation, such as a ZFS send. The loop delivers a real fd aliasing the pool
-    /// socket, with a [`Detached`], to the [`Server::set_detach_handler`] handler, and parks the connection until
-    /// [`Detached::resume`] or [`Detached::close`]. Stash what the worker should do in the connection state before
-    /// returning.
-    pub fn detach(self) -> DetachPermit {
-        DetachPermit { token: self.token }
     }
 }
 
@@ -151,7 +142,7 @@ impl Responder {
     /// [`Responder::test_responder`] whose server is already draining.
     pub(crate) fn test_responder_draining() -> Responder {
         let r = Self::test_wired().0;
-        r.shared.request_graceful(0);
+        r.out.shared.request_graceful(0);
         r
     }
 
@@ -171,7 +162,13 @@ impl Responder {
             generation: 1,
             req_id: 0,
         };
-        (Responder { token, tx, shared }, rx)
+        (
+            Responder {
+                token,
+                out: Arc::new(Outbox { tx, shared }),
+            },
+            rx,
+        )
     }
 
     /// [`test_responder`](Self::test_responder) keeping the loop side: the injection receiver and the wake, so a model
@@ -180,7 +177,7 @@ impl Responder {
     #[cfg(loom)]
     pub(crate) fn test_responder_with_probe() -> (Responder, RedeliverProbe) {
         let (responder, rx) = Self::test_wired();
-        let shared = Arc::clone(&responder.shared);
+        let shared = Arc::clone(&responder.out.shared);
         (responder, RedeliverProbe { rx, shared })
     }
 }
@@ -215,8 +212,7 @@ impl RedeliverProbe {
 #[must_use = "dropping a Deferred without replying closes the connection"]
 pub struct Deferred {
     token: Token,
-    tx: mpsc::Sender<Injected>,
-    shared: Arc<LoopShared>,
+    out: Arc<Outbox>,
     done: bool,
 }
 
@@ -235,7 +231,7 @@ impl Deferred {
         // An empty reply goes as `Done` and its storage is freed there, so it adds nothing the loop would take off. The
         // add comes before the send, so the loop never takes off a figure not yet added.
         if !bytes.is_empty() {
-            self.shared.handed.fetch_add(bytes.capacity(), Ordering::Relaxed);
+            self.out.shared.handed.fetch_add(bytes.capacity(), Ordering::Relaxed);
         }
         self.deliver(bytes, Injected::ReplyRecycled);
     }
@@ -247,10 +243,7 @@ impl Deferred {
         } else {
             reply(self.token, bytes)
         };
-        // The server owns the receiver for its whole life; a send error just means it has already shut down, in which
-        // case the reply is moot.
-        let _ = self.tx.send(msg);
-        self.shared.wake.poke();
+        self.out.send(msg);
     }
 
     /// Deliver the reply and then close the connection once it - and everything queued before it - has flushed: the
@@ -259,15 +252,13 @@ impl Deferred {
     /// [`Deferred::close`]. Consumes the handle.
     pub fn reply_close(mut self, bytes: Vec<u8>) {
         self.done = true;
-        let _ = self.tx.send(Injected::ReplyClose(self.token, bytes));
-        self.shared.wake.poke();
+        self.out.send(Injected::ReplyClose(self.token, bytes));
     }
 
     /// Close the connection instead of replying (e.g. the worker decided the request is fatal). Consumes the handle.
     pub fn close(mut self) {
         self.done = true;
-        let _ = self.tx.send(Injected::Close(self.token));
-        self.shared.wake.poke();
+        self.out.send(Injected::Close(self.token));
     }
 
     /// Re-deliver this request to the body handler instead of supplying bytes, for protocol glue that kept the request
@@ -276,8 +267,7 @@ impl Deferred {
     /// connection closed or slot was recycled, is dropped. Consumes the handle.
     pub fn redeliver(mut self) {
         self.done = true;
-        let _ = self.tx.send(Injected::Redeliver(self.token));
-        self.shared.wake.poke();
+        self.out.send(Injected::Redeliver(self.token));
     }
 }
 
@@ -286,94 +276,8 @@ impl Drop for Deferred {
         if !self.done {
             // Lost worker (dropped/panicked without replying): close the parked connection rather than leak its pool
             // slot forever.
-            let _ = self.tx.send(Injected::Close(self.token));
-            self.shared.wake.poke();
+            self.out.send(Injected::Close(self.token));
         }
-    }
-}
-
-/// The ticket a **detach** worker uses to hand a connection back to the server after its blocking operation on the
-/// furnished fd.
-///
-/// Move it to your own worker, do the blocking work on [`Detached::raw_fd`], then call [`Detached::resume`] to keep
-/// serving or [`Detached::close`]. Dropping it closes the connection, so a lost worker cannot leak the slot. The handle
-/// owns the furnished fd and closes it when consumed, and the pool socket survives.
-#[must_use = "call resume() or close(), or the connection is closed"]
-pub struct Detached {
-    pub(super) slot: u32,
-    pub(super) generation: u64,
-    pub(super) fd: OwnedFd,
-    pub(super) tx: mpsc::Sender<Injected>,
-    pub(super) shared: Arc<LoopShared>,
-    pub(super) done: bool,
-}
-
-impl Detached {
-    /// The furnished socket fd (aliasing the connection's pool socket), for the worker's blocking operation. Valid
-    /// until this handle is consumed/dropped.
-    pub fn raw_fd(&self) -> RawFd {
-        self.fd.as_raw_fd()
-    }
-
-    /// The worker finished, so **resume** serving the connection. Consumes the handle, closing the furnished fd.
-    ///
-    /// The furnished fd shares the pool socket's file description, so a flag the worker changed on it outlives the
-    /// detach. A worker doing a blocking transfer typically clears `O_NONBLOCK`, which the splice path's readiness-poll
-    /// guard needs (`tcp_splice_read` takes its wait mode from the file), so `resume` sets it again.
-    pub fn resume(mut self) {
-        // Best-effort: on any fcntl failure the fd is dead or dying, and the resumed loop's next op surfaces that as a
-        // normal close.
-        // SAFETY: `self.fd` is a live owned fd; F_GETFL/F_SETFL read/write no user memory.
-        unsafe {
-            let fl = libc::fcntl(self.fd.as_raw_fd(), libc::F_GETFL);
-            if fl >= 0 && fl & libc::O_NONBLOCK == 0 {
-                libc::fcntl(self.fd.as_raw_fd(), libc::F_SETFL, fl | libc::O_NONBLOCK);
-            }
-        }
-        self.done = true;
-        self.signal(true);
-    }
-
-    /// The worker finished (or decided to end the connection); **close** it. Consumes the handle (closing the furnished
-    /// fd).
-    pub fn close(mut self) {
-        self.done = true;
-        self.signal(false);
-    }
-
-    fn signal(&mut self, resume: bool) {
-        let msg = if resume {
-            Injected::DetachResume {
-                slot: self.slot,
-                generation: self.generation,
-            }
-        } else {
-            Injected::DetachClose {
-                slot: self.slot,
-                generation: self.generation,
-            }
-        };
-        // The server owns the receiver for its whole life; a send error just means it has shut down, in which case the
-        // outcome is moot.
-        let _ = self.tx.send(msg);
-        self.shared.wake.poke();
-    }
-}
-
-impl Drop for Detached {
-    fn drop(&mut self) {
-        if !self.done {
-            self.signal(false); // lost worker -> close the parked connection
-        }
-    }
-}
-
-impl std::fmt::Debug for Detached {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Detached")
-            .field("slot", &self.slot)
-            .field("generation", &self.generation)
-            .finish_non_exhaustive()
     }
 }
 
@@ -383,40 +287,8 @@ impl std::fmt::Debug for Deferred {
     }
 }
 
-/// The step that finishes the parts of a push on the loop thread ([`PushHandle::push_parts_finished`]). False closes
-/// the connection.
-pub type PushFinish = Box<dyn FnOnce(&mut Vec<PushPart>) -> bool + Send>;
-
-/// One part of a PDU queued with [`PushHandle::push_parts`]: bytes the push owns, or bytes the consumer lends.
-#[derive(Debug)]
-pub enum PushPart {
-    /// Bytes the push owns.
-    Owned(Vec<u8>),
-    /// Bytes the consumer lends until the [`Lent`]'s callback runs.
-    Lent(Lent),
-}
-
-impl PushPart {
-    /// The bytes of the part.
-    pub fn as_slice(&self) -> &[u8] {
-        match self {
-            PushPart::Owned(bytes) => bytes,
-            PushPart::Lent(lent) => lent.as_slice(),
-        }
-    }
-}
-
-impl From<PushPart> for SendBuf {
-    fn from(part: PushPart) -> SendBuf {
-        match part {
-            PushPart::Owned(bytes) => bytes.into(),
-            PushPart::Lent(lent) => lent.into(),
-        }
-    }
-}
-
 /// A `Clone + Send + Sync` handle for pushing unsolicited PDUs to one connection, obtained from
-/// [`Responder::push_handle`] or [`Server::adopt`].
+/// [`Responder::push_handle`].
 ///
 /// A push is a complete, caller-framed PDU queued behind pending replies and sent one at a time, so it never
 /// interleaves with a reply. A push to a closed or recycled connection is dropped, one that would overflow
@@ -426,21 +298,10 @@ impl From<PushPart> for SendBuf {
 pub struct PushHandle {
     slot: u32,
     generation: u64,
-    tx: mpsc::Sender<Injected>,
-    shared: Arc<LoopShared>,
+    out: Arc<Outbox>,
 }
 
 impl PushHandle {
-    /// The handle of the connection in `slot` at `generation`, for a socket the server adopted.
-    pub(super) fn for_slot(slot: u32, generation: u64, tx: mpsc::Sender<Injected>, shared: Arc<LoopShared>) -> Self {
-        PushHandle {
-            slot,
-            generation,
-            tx,
-            shared,
-        }
-    }
-
     /// Queue `bytes` as an unsolicited PDU on this connection and wake the server loop. Empty `bytes` is a no-op.
     ///
     /// Pushes cross to the loop on an unbounded channel. `ServerConfig::max_send_backlog` bounds what is queued on a
@@ -451,58 +312,11 @@ impl PushHandle {
         if bytes.is_empty() {
             return;
         }
-        let _ = self.tx.send(Injected::Push {
+        self.out.send(Injected::Push {
             slot: self.slot,
             generation: self.generation,
             bytes,
         });
-        self.shared.wake.poke();
-    }
-
-    /// Queue `parts`, in order, as one unsolicited PDU on this connection and wake the server loop. A [`Lent`] part
-    /// goes out from its consumer's memory without a copy, and its `done` callback tells when the server is finished
-    /// with that memory. The parts of one call stay together on the wire. Empty parts are skipped, and a call with no
-    /// bytes at all is a no-op. A push that the server drops - its connection gone, the server draining, a send backlog
-    /// overflow - drops its parts, which runs their callbacks. The channel is unbounded, as for
-    /// [`push`](Self::push).
-    pub fn push_parts(&self, parts: Vec<PushPart>) {
-        if parts.iter().all(|p| p.as_slice().is_empty()) {
-            return;
-        }
-        let _ = self.tx.send(Injected::PushParts {
-            slot: self.slot,
-            generation: self.generation,
-            parts,
-            finish: None,
-        });
-        self.shared.wake.poke();
-    }
-
-    /// As [`push_parts`](Self::push_parts), with `finish`, which the loop runs on its thread when the push's turn
-    /// comes, before it checks the send backlog and queues the parts. So the push keeps its place among the pushes
-    /// and deferred replies of the connection, and the work of `finish` stays off the caller's thread, such as
-    /// signing or encrypting a PDU there. `finish` may change or replace the parts. Returning false closes the
-    /// connection, with [`CloseReason::WorkerClosed`], and drops the parts. A push that the server drops before its
-    /// turn drops `finish` unrun.
-    ///
-    /// `finish` runs on the loop thread, so the loop reaps no completion while it runs and every connection of the
-    /// ring waits for it. The loop drains its injected messages to the end of the queue, so the wait is the sum of
-    /// the `finish` of each push queued at that moment, not the longest one. Measured on one ring with two adopted
-    /// connections, a second connection's round trip went from 20 us idle to 9.13 ms behind a single `finish` of
-    /// 9.05 ms, and to 35.2 ms behind sixteen queued pushes of 36.3 ms together. So keep the work of a `finish`
-    /// short, as the file pool's inline fallback is kept to jobs of microseconds, and put a long job on a thread of
-    /// the consumer's own, pushing the finished parts with [`push_parts`](Self::push_parts) instead.
-    ///
-    /// `finish` also runs before the send backlog is checked, and the check reads the parts `finish` leaves. So a
-    /// `finish` that signs a PDU the backlog then refuses has done its work for a connection the server closes.
-    pub fn push_parts_finished(&self, parts: Vec<PushPart>, finish: PushFinish) {
-        let _ = self.tx.send(Injected::PushParts {
-            slot: self.slot,
-            generation: self.generation,
-            parts,
-            finish: Some(finish),
-        });
-        self.shared.wake.poke();
     }
 
     /// Close this connection from any thread, outside any request cycle, such as for a session revocation or an
@@ -510,15 +324,12 @@ impl PushHandle {
     /// `ServerConfig::send_timeout` when set, and nothing further is read, delivered or queued. The close hook reports
     /// [`CloseReason::PushClosed`].
     ///
-    /// Closing a connection that has already closed, or whose slot was recycled, is a no-op, as are repeat calls. On a
-    /// connection parked under a detach worker the close lands at [`Detached::resume`], after the pushes held during
-    /// the detach, since the worker owns the stream until then.
+    /// Closing a connection that has already closed, or whose slot was recycled, is a no-op, as are repeat calls.
     pub fn close(&self) {
-        let _ = self.tx.send(Injected::PushClose {
+        self.out.send(Injected::PushClose {
             slot: self.slot,
             generation: self.generation,
         });
-        self.shared.wake.poke();
     }
 }
 
@@ -537,7 +348,6 @@ const _: fn() = || {
     fn assert_send<T: Send>() {}
     fn assert_sync<T: Sync>() {}
     assert_send::<Deferred>();
-    assert_send::<Detached>();
     assert_send::<PushHandle>();
     assert_sync::<PushHandle>();
 };
@@ -620,18 +430,6 @@ pub struct ServerStats {
     /// right for it. [`recv_bufs_total`](ServerStats::recv_bufs_total) reads 0 in both cases, so only this counter
     /// tells them apart.
     pub buf_rings_refused_memlock: u64,
-    /// Zero-copy sends ([`send_zero_copy`](super::ServerConfig::send_zero_copy)) that moved bytes. They are in
-    /// [`send_ops`](ServerStats::send_ops) too.
-    pub zero_copy_sends: u64,
-    /// Bytes those sends moved, also in [`bytes_out`](ServerStats::bytes_out).
-    pub zero_copy_bytes: u64,
-    /// Connections that went back to copying because the kernel copied a zero-copy send anyway, as on loopback.
-    pub zero_copy_copied: u64,
-    /// Zero-copy sends the kernel refused, each sent again with a copy. The connection copies from then on.
-    pub zero_copy_fallbacks: u64,
-    /// Sockets a stopping server reset because the peer did not acknowledge zero-copy bytes within
-    /// [`SendZeroCopy::linger`](super::SendZeroCopy::linger).
-    pub zero_copy_resets: u64,
 }
 
 /// A `Clone + Send + Sync` handle for reading a running server's counters from any thread ([`Server::stats_handle`]).
@@ -666,11 +464,6 @@ impl StatsHandle {
             buf_shortages: s.buf_shortages.load(Ordering::Relaxed),
             recv_bufs_total: s.recv_bufs_total.load(Ordering::Relaxed) as u32,
             buf_rings_refused_memlock: s.buf_rings_refused_memlock.load(Ordering::Relaxed),
-            zero_copy_sends: s.zero_copy_sends.load(Ordering::Relaxed),
-            zero_copy_bytes: s.zero_copy_bytes.load(Ordering::Relaxed),
-            zero_copy_copied: s.zero_copy_copied.load(Ordering::Relaxed),
-            zero_copy_fallbacks: s.zero_copy_fallbacks.load(Ordering::Relaxed),
-            zero_copy_resets: s.zero_copy_resets.load(Ordering::Relaxed),
         }
     }
 }
@@ -693,21 +486,9 @@ pub(super) enum Injected {
     Redeliver(Token),
     /// An unsolicited push ([`PushHandle::push`]) - not tied to any request.
     Push { slot: u32, generation: u64, bytes: Vec<u8> },
-    /// An unsolicited push in parts, some of them lent ([`PushHandle::push_parts`]), with the step that finishes
-    /// them on the loop thread ([`PushHandle::push_parts_finished`]).
-    PushParts {
-        slot: u32,
-        generation: u64,
-        parts: Vec<PushPart>,
-        finish: Option<PushFinish>,
-    },
     /// Close the connection once everything already queued on it has flushed ([`PushHandle::close`]) - not tied to any
     /// request.
     PushClose { slot: u32, generation: u64 },
-    /// A detached connection's worker signalled **resume** - re-arm serving.
-    DetachResume { slot: u32, generation: u64 },
-    /// A detached connection's worker signalled **close** (or dropped its [`Detached`] handle unresolved).
-    DetachClose { slot: u32, generation: u64 },
     /// A consumer's own message for its control hook ([`ControlHandle::send`]) - not tied to any connection.
     Control(Box<dyn std::any::Any + Send>),
 }

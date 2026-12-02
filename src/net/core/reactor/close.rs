@@ -8,11 +8,24 @@ use crate::net::core::conn::{Op, pack};
 use crate::net::core::protocol::CloseReason;
 use crate::uring::sys::*;
 
+/// Whether a recv or send failed with the error a cancel produces. An op waiting on the socket completes with
+/// `-ECANCELED`. An op blocked on an io-wq worker completes with `-EINTR`, because the cancel signals the worker
+/// (`__io_wq_worker_cancel`, `io_uring/io-wq.c`) and the interrupted call's `-ERESTARTSYS` is reported as `-EINTR`
+/// (`io_recv`, `io_sendmsg`, `io_uring/net.c`). A kTLS send with a body is always the second kind.
+fn cancelled(e: Errno) -> bool {
+    e == Errno::ECANCELED || e == Errno::EINTR
+}
+
 impl<U> Reactor<U> {
     /// Begin (idempotently) tearing a connection down: report it to the close hook, mark it closing, and submit the
     /// `CLOSE`. Any recv/send still in flight completes afterwards; the slot is freed only once all of its ops (this
     /// close included) have reaped, so the kernel never touches freed buffers.
     pub(crate) fn close_conn(&mut self, slot: u32, generation: u32, reason: CloseReason) -> errno::Result<()> {
+        // The close hook must see the gauges as they are now, not as the last loop turn left them.
+        #[cfg(feature = "net-server")]
+        if self.on_close.is_some() {
+            self.publish_buf_stats();
+        }
         // The owner tag the fs ops were stamped with at delivery (the full u64 generation), read before the `conn`
         // borrow below takes the table.
         #[cfg(all(feature = "net-server", feature = "uring-fs"))]
@@ -41,15 +54,12 @@ impl<U> Reactor<U> {
                 hook(addr, reason, state);
             }
         }
-        // Cancel the three standalone timers. None is an `ops`-counted op, so nothing else reaps them, and one left
-        // armed holds `inflight` up until it expires, delaying an idle `serve_forever`'s exit. A fourth timer of that
-        // shape has to be added here by hand.
-        self.cancel_splice_deadline(slot, generation)?;
+        // Cancel the standalone retry timer. It is not counted in `ops`, so nothing else reaps it. If it stayed armed,
+        // it would hold `inflight` up until it expired and delay the exit of an idle `serve_forever`. Any new timer of
+        // this kind must be cancelled here too. The clocks need no cancel, because the sweep skips a closing
+        // connection.
         #[cfg(feature = "net-server")]
-        {
-            self.cancel_receipt_deadline(slot, generation)?;
-            self.cancel_recv_retry(slot, generation)?;
-        }
+        self.cancel_recv_retry(slot, generation)?;
         // The peer already sent its FIN (clean EOF) or is gone (reset/error), so no SHUTDOWN is owed; every other
         // reason is a server-initiated close of a maybe-still-connected peer and must force the FIN.
         let shutdown_first = !matches!(
@@ -60,24 +70,18 @@ impl<U> Reactor<U> {
         // pins the fixed descriptor's rsrc node, while CLOSE frees the table slot at issue and biases the allocator to
         // hand that index to the next accept. That accept would overwrite a connection still `Serving`, a
         // use-after-free of the recv buffer. So anything in flight is cancelled and the teardown waits until it reaps.
-        let (recving, sending, splicing, splice_polling) = self
+        let (recving, sending) = self
             .table
             .get_conn_mut(slot)
-            .map(|c| (c.recving, c.sending, c.splicing, c.splice_polling))
-            .unwrap_or((false, false, false, false));
-        if recving || sending || splicing || splice_polling {
+            .map(|c| (c.recving, c.sending))
+            .unwrap_or((false, false));
+        if recving || sending {
             let conn = self.table.conn_mut(slot);
             conn.teardown_deferred = true;
             conn.teardown_shutdown_first = shutdown_first;
-            // One fd-keyed cancel catches an in-flight recv, send or readiness poll, which all ride the socket slot.
-            // The splice does not, since its SQE `fd` is the pipe, so it is cancelled by `user_data`. The last op to
+            // One fd-keyed cancel catches an in-flight recv and send, which both ride the socket slot. The last op to
             // drain submits the deferred teardown (`op_done`).
-            if recving || sending || splice_polling {
-                self.submit_cancel(slot, generation)?;
-            }
-            if splicing {
-                self.submit_cancel_splice(slot, generation)?;
-            }
+            self.submit_cancel(slot, generation)?;
             Ok(())
         } else {
             self.submit_teardown(slot, generation, shutdown_first)
@@ -85,24 +89,13 @@ impl<U> Reactor<U> {
     }
 
     /// Cancel every op in flight on a connection's fixed descriptor so a deferred teardown can run once they reap. One
-    /// `ASYNC_CANCEL` keyed on the fixed fd catches them whatever the opcode, a linked timeout along with its recv. It
-    /// is a control op, not counted in `conn.ops`, and its own completion is ignored.
+    /// `ASYNC_CANCEL` keyed on the fixed fd catches them whatever the opcode. It is a control op, not counted in
+    /// `conn.ops`, and its own completion is ignored.
     fn submit_cancel(&mut self, slot: u32, generation: u32) -> errno::Result<()> {
         self.stage(pack(Op::Cancel, slot, generation), move |sqe| {
             sqe.opcode = IORING_OP_ASYNC_CANCEL;
             sqe.fd = slot as i32;
             sqe.op_flags = IORING_ASYNC_CANCEL_ALL | IORING_ASYNC_CANCEL_FD | IORING_ASYNC_CANCEL_FD_FIXED;
-        })
-    }
-
-    /// Cancel an in-flight body splice by its `user_data`, since its SQE `fd` is the consumer pipe and
-    /// `submit_cancel`'s fd cancel cannot reach it. Like `submit_cancel` it is an uncounted control op.
-    pub(crate) fn submit_cancel_splice(&mut self, slot: u32, generation: u32) -> errno::Result<()> {
-        let target = pack(Op::SpliceRecv, slot, generation);
-        self.stage(pack(Op::Cancel, slot, generation), move |sqe| {
-            sqe.opcode = IORING_OP_ASYNC_CANCEL;
-            sqe.fd = -1;
-            sqe.addr = target;
         })
     }
 
@@ -118,9 +111,10 @@ impl<U> Reactor<U> {
         self.submit_teardown(slot, generation, shutdown_first)
     }
 
-    /// Map a failed recv completion to its close reason. `was_idle` is the armed op's `recv_idle` (parked between
-    /// requests vs mid-message).
-    pub(crate) fn recv_close_reason(&self, res: i32, was_idle: bool) -> CloseReason {
+    /// Map a failed recv completion to its close reason. `was_idle` is the armed op's `recv_idle`, which says whether
+    /// it was parked between requests or in the middle of a message. `timed_out` says whether the sweep cancelled it
+    /// because its clock ran out.
+    pub(crate) fn recv_close_reason(&self, res: i32, was_idle: bool, timed_out: bool) -> CloseReason {
         if res == 0 {
             return if was_idle {
                 CloseReason::PeerClosed // clean keep-alive end
@@ -132,31 +126,33 @@ impl<U> Reactor<U> {
             return CloseReason::TruncatedMessage; // short exact read: EOF mid-frame
         }
         let e = Errno::from_raw(-res);
-        if e == Errno::ECANCELED {
+        if cancelled(e) {
             if self.draining || self.stopping() {
                 return CloseReason::ShuttingDown;
             }
-            if was_idle && self.cfg.idle_timeout.is_some() {
-                return CloseReason::IdleTimeout;
-            }
-            // SECURITY: a non-idle exact read (body / `Need` remainder) is the only recv that carries the request
-            // clock, so an ECANCELED there is it firing - the slow-loris reclaim (see `request_timeout`).
-            if !was_idle && self.cfg.request_timeout.is_some() {
-                return CloseReason::RequestTimeout;
+            // SECURITY: a non-idle read cancelled by its clock means the request clock fired. This is how the slot of a
+            // slow-loris peer is reclaimed (see `request_timeout`).
+            if timed_out {
+                return if was_idle {
+                    CloseReason::IdleTimeout
+                } else {
+                    CloseReason::RequestTimeout
+                };
             }
         }
         CloseReason::RecvError(e)
     }
 
-    /// Map a failed send completion to its close reason.
-    pub(crate) fn send_close_reason(&self, res: i32) -> CloseReason {
+    /// Map a failed send completion to its close reason. `timed_out` says whether the sweep cancelled the send because
+    /// its clock ran out.
+    pub(crate) fn send_close_reason(&self, res: i32, timed_out: bool) -> CloseReason {
         if res < 0 {
             let e = Errno::from_raw(-res);
-            if e == Errno::ECANCELED {
+            if cancelled(e) {
                 if self.draining || self.stopping() {
                     return CloseReason::ShuttingDown;
                 }
-                if self.cfg.send_timeout.is_some() {
+                if timed_out {
                     return CloseReason::SendTimeout;
                 }
             }
@@ -187,23 +183,13 @@ impl<U> Reactor<U> {
                 sqe.len = libc::SHUT_RDWR as u32;
             })
         } else {
-            self.close_unless_held(slot, generation)
+            self.submit_close(slot, generation)
         }
-    }
-
-    /// [`submit_close`](Self::submit_close), unless zero-copy sends still owe notifications. The last notification
-    /// stages the `CLOSE` then.
-    fn close_unless_held(&mut self, slot: u32, generation: u32) -> errno::Result<()> {
-        #[cfg(feature = "net-server")]
-        if self.hold_close(slot, generation)? {
-            return Ok(());
-        }
-        self.submit_close(slot, generation)
     }
 
     /// Stage the `CLOSE` that reclaims a direct descriptor (and, once it reaps, the slot). Does not touch `ops` - the
     /// teardown is counted in `submit_teardown`.
-    pub(super) fn submit_close(&mut self, slot: u32, generation: u32) -> errno::Result<()> {
+    fn submit_close(&mut self, slot: u32, generation: u32) -> errno::Result<()> {
         self.stage(pack(Op::Close, slot, generation), move |sqe| {
             sqe.opcode = IORING_OP_CLOSE;
             sqe.fd = 0;
@@ -215,7 +201,7 @@ impl<U> Reactor<U> {
     /// which is fine; any owed FIN is out. Submit the CLOSE. The slot cannot recycle between the two ops (release
     /// happens only in `on_closed`), so no generation recheck.
     pub(crate) fn on_shutdown(&mut self, slot: u32, generation: u32) -> errno::Result<()> {
-        self.close_unless_held(slot, generation)
+        self.submit_close(slot, generation)
     }
 
     /// The `CLOSE` that reclaims a direct descriptor completed: account it and, once the connection's last op has
@@ -236,21 +222,27 @@ impl<U> Reactor<U> {
 
     /// Account one completed recv/send op. Returns `true` if the connection is still active (keep processing), `false`
     /// if it is being torn down - in which case, if this was its last op, the slot is freed here.
+    #[inline]
     pub(crate) fn op_done(&mut self, slot: u32) -> errno::Result<bool> {
-        let (closing, teardown_ready, empty) = {
+        let conn = self.table.conn_mut(slot);
+        conn.ops -= 1;
+        if !conn.closing {
+            return Ok(true);
+        }
+        self.closing_op_done(slot)
+    }
+
+    /// The rest of [`op_done`](Self::op_done) for a connection that is closing. Its op has already been counted off.
+    #[cold]
+    pub(crate) fn closing_op_done(&mut self, slot: u32) -> errno::Result<bool> {
+        let (teardown_ready, empty) = {
             let conn = self.table.conn_mut(slot);
-            conn.ops -= 1;
             (
-                conn.closing,
-                // The last recv/send/splice/readiness-poll cancelled by a deferred close just reaped (the splice is
-                // cancelled by user_data, the rest by the fd - see `close_conn`).
-                conn.teardown_deferred && !conn.recving && !conn.sending && !conn.splicing && !conn.splice_polling,
+                // The last recv/send cancelled by a deferred close just reaped (see `close_conn`).
+                conn.teardown_deferred && !conn.recving && !conn.sending,
                 conn.ops == 0,
             )
         };
-        if !closing {
-            return Ok(true);
-        }
         // A deferred close submits its teardown now that the ops it cancelled have drained, so CLOSE is the last op.
         // Checked before `empty`, since the drained sibling leaves `ops == 0` but the teardown re-counts the slot.
         if teardown_ready {

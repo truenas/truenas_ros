@@ -28,8 +28,7 @@ pub(super) fn ts_of(d: Duration) -> KernelTimespec {
 }
 
 /// Create a non-blocking client stream socket for `domain` and apply the `cfg`'s TCP options (skipped for unix),
-/// optionally binding a local address first. **`SOCK_NONBLOCK` is load-bearing**: the reply-body splice path's
-/// `-EAGAIN` -> readiness-poll slow-loris guard honors the file's `O_NONBLOCK`.
+/// optionally binding a local address first.
 fn connect_socket(
     domain: libc::c_int,
     cfg: &super::ClientConfig,

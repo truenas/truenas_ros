@@ -53,8 +53,7 @@ pub struct ClientConfig {
     /// duration. `None` (the default) never times an in-progress reply out.
     ///
     /// A server that accepts the request and sends nothing is bounded by [`idle_timeout`](Self::idle_timeout) instead,
-    /// so set both against a hostile server. A framer that returns `SpliceBody` should set this, since the splice
-    /// inactivity watchdog is gated on it and a server that stalls mid-splice otherwise pins the pool slot for good.
+    /// so set both against a hostile server.
     pub response_timeout: Option<Duration>,
     /// If set, close a connection whose in-flight send makes no progress for this long (a peer that stopped reading).
     /// `None` (the default) never times sends out.
@@ -140,6 +139,8 @@ impl ClientConfig {
     pub(super) fn to_core(self) -> CoreConfig {
         CoreConfig {
             max_request_bytes: self.max_reply_bytes,
+            // A client reads replies to its own requests, so it reads exactly what its framer asks for.
+            read_ahead: 0,
             body_placement_threshold: self.body_placement_threshold,
             max_send_coalesce: self.max_send_coalesce,
             max_send_backlog: self.max_send_backlog,
@@ -150,17 +151,12 @@ impl ClientConfig {
             // there is no slot to defend.
             max_receipt_time: None,
             // Server-only, like the budget it renews.
-            receipt_window_bytes: usize::MAX,
             send_timeout: self.send_timeout,
             tls_handshake_timeout: self.tls_handshake_timeout,
             // Server-only: a client never registers a recv pool, so there is no shortage to park on.
             recv_shortage_retry: None,
             // Server-only: the knob is on `ServerConfig`, and a client's ops are submitted unflagged.
             force_async: crate::uring::force_async::ForceAsync::empty(),
-            // Server-only: a client always copies.
-            zc_threshold: usize::MAX,
-            zc_max_pinned: 0,
-            zc_linger: std::time::Duration::ZERO,
         }
     }
 }

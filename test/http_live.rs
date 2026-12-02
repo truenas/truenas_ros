@@ -209,11 +209,11 @@ fn assert_eof<R: Read>(s: &mut R) -> io::Result<()> {
 
 // ---- the codec over kernel TLS (kTLS) -----------------------------------
 //
-// These prove over kernel TLS the seams proved above over plain TCP, and its send path differs. The kernel TLS sendmsg
-// rejects `MSG_WAITALL` (`submit_send`, src/net/core/reactor/io.rs), so a bodied kTLS reply is a multi-iovec SENDMSG
-// that blocks on an io-wq worker until the peer drains it. Only `send_timeout`'s linked timeout interrupts it, and the
-// partial completion it leaves is what the reactor's re-submit path must carry. Scaffolding is shared with
-// `test/net_server.rs` through `test/support/ktls.rs`.
+// These prove over kernel TLS the seams proved above over plain TCP, and the send path over kernel TLS differs. The
+// kernel TLS sendmsg rejects `MSG_WAITALL` (`submit_send`, src/net/core/reactor/io.rs), so a bodied kTLS reply is a
+// multi-iovec SENDMSG that blocks on an io-wq worker until the peer drains it. Only the cancel from `send_timeout`
+// interrupts it, and the reactor's re-submit path must carry the partial completion it leaves. The scaffolding is
+// shared with `test/net_server.rs` through `test/support/ktls.rs`.
 
 #[path = "support/ktls.rs"]
 mod ktls;

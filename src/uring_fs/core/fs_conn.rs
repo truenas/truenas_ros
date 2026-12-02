@@ -963,36 +963,6 @@ impl<'a> FsConn<'a> {
         self.fd_meta(TAG_FADVISE, who, f, None, Vec::new(), off, len, advice as u32, on_done);
     }
 
-    /// Move up to `len` bytes from `pipe`'s read end into `f` at `off`, without a userspace buffer
-    /// (`IORING_OP_SPLICE`).
-    ///
-    /// The ingest half of a zero-copy body path. `pipe` is a plain descriptor the caller keeps open until the
-    /// completion fires. Splice cannot hash what it moves, so a body that needs an ETag has to be read conventionally.
-    ///
-    /// # Short moves are normal
-    ///
-    /// A pipe delivers what it has, so a completion carrying fewer than `len` bytes is progress, not end of input, and
-    /// the caller resubmits the remainder. [`FsDone::result`] is the byte count either way, since the kernel's
-    /// `req_set_fail` on a short move (`io_splice`, `io_uring/splice.c`) governs only an `IOSQE_IO_LINK` chain, which
-    /// this does not use.
-    pub fn splice_from_pipe<F>(&mut self, who: Personality, f: File, pipe: RawFd, off: u64, len: u32, on_done: F)
-    where
-        F: FnOnce(FsDone, &mut FsConn<'_>) + 'static,
-    {
-        self.fd_meta(
-            TAG_SPLICE,
-            who,
-            f,
-            None,
-            Vec::new(),
-            off,
-            // Carried to `splice_fd_in`; see the `TAG_SPLICE` staging arm.
-            pipe as u32 as u64,
-            len,
-            on_done,
-        );
-    }
-
     /// Create directory `leaf` inside `anchor` as `who`.
     pub fn mkdirat<F>(&mut self, who: Personality, anchor: &Anchor, leaf: Leaf<'_>, mode: Mode, on_done: F)
     where

@@ -31,9 +31,9 @@ use crate::uring::sys::KernelTimespec;
 use crate::uring::sys::{
     IORING_FSYNC_DATASYNC, IORING_OP_ASYNC_CANCEL, IORING_OP_FADVISE, IORING_OP_FALLOCATE, IORING_OP_FGETXATTR,
     IORING_OP_FSETXATTR, IORING_OP_FSYNC, IORING_OP_FTRUNCATE, IORING_OP_GETXATTR, IORING_OP_LINKAT, IORING_OP_MKDIRAT,
-    IORING_OP_OPENAT2, IORING_OP_READ, IORING_OP_READV, IORING_OP_RENAMEAT, IORING_OP_SPLICE, IORING_OP_STATX,
-    IORING_OP_SYMLINKAT, IORING_OP_TIMEOUT, IORING_OP_UNLINKAT, IORING_OP_WRITE, IORING_OP_WRITEV, IOSQE_ASYNC,
-    IOSQE_BUFFER_SELECT, IoUringCqe, SPLICE_F_MOVE,
+    IORING_OP_OPENAT2, IORING_OP_READ, IORING_OP_READV, IORING_OP_RENAMEAT, IORING_OP_STATX, IORING_OP_SYMLINKAT,
+    IORING_OP_TIMEOUT, IORING_OP_UNLINKAT, IORING_OP_WRITE, IORING_OP_WRITEV, IOSQE_ASYNC, IOSQE_BUFFER_SELECT,
+    IoUringCqe,
 };
 use crate::uring::user_data::{pack_raw, unpack_raw};
 use std::any::Any;
@@ -112,7 +112,6 @@ pub(crate) const TAG_LINKAT: u8 = 0x8D;
 pub(crate) const TAG_FGETXATTR: u8 = 0x8E;
 pub(crate) const TAG_FSETXATTR: u8 = 0x8F;
 pub(crate) const TAG_FADVISE: u8 = 0x90;
-pub(crate) const TAG_SPLICE: u8 = 0x91;
 pub(crate) const TAG_TIMEOUT: u8 = 0x92;
 /// The guard timer riding an `Allow` open (`super::SpecialFiles`). An ordinary `IORING_OP_TIMEOUT` in its own op slot
 /// whose expiry stages an `ASYNC_CANCEL` for the open, and which the open's own completion retracts.

@@ -10,15 +10,13 @@
 mod close;
 mod io;
 mod wake;
-#[cfg(feature = "net-server")]
-mod zero_copy;
 
 // The role layers are the only consumers, so a core-alone build has none: gate the re-export or it is an unused import
 // there.
 #[cfg(feature = "net-server")]
 pub(crate) use io::recv_pool_buf_len;
 #[cfg(any(feature = "net-server", feature = "net-client"))]
-pub(crate) use io::{Enacted, Gate, RecvStep, SendStep, SpliceStep};
+pub(crate) use io::{Enacted, Gate, RecvStep, SendStep};
 
 /// The pure framing decision, re-exported only under the `__fuzz` feature for the fuzz harness
 /// (`fuzz/fuzz_targets/framing_arithmetic.rs`). Not part of the stable API.
@@ -46,14 +44,9 @@ pub(crate) struct KernelPads {
     pub(crate) deadline: KernelTimespec,
     /// Fixed accept-retry backoff (`ACCEPT_RETRY_MS`).
     pub(crate) accept_retry: KernelTimespec,
-    /// Relative idle timeout - meaningful iff `cfg.idle_timeout` is set.
-    pub(crate) idle_timeout: KernelTimespec,
-    /// Relative send timeout - meaningful iff `cfg.send_timeout` is set.
-    pub(crate) send_timeout: KernelTimespec,
-    /// Relative request-receive timeout - meaningful iff `cfg.request_timeout` is set.
-    pub(crate) request_timeout: KernelTimespec,
-    /// Relative total-receipt budget for one message - meaningful iff `cfg.max_receipt_time` is set.
-    pub(crate) max_receipt_time: KernelTimespec,
+    /// The period of the clock sweep ([`CoreConfig::sweep_period`]). [`Reactor::from_parts`] writes it, and it only
+    /// matters when a connection clock is set.
+    pub(crate) sweep: KernelTimespec,
     /// Relative kTLS handshake timeout - meaningful iff `cfg.tls_handshake_timeout` is set (bounds the parked-handshake
     /// slot).
     pub(crate) tls_handshake: KernelTimespec,
@@ -80,6 +73,13 @@ pub(crate) struct Reactor<U> {
     pub(crate) stats: Arc<StatsInner>,
     /// Kernel-touched stream timeout pads (stable boxed addresses).
     pub(crate) pads: Box<KernelPads>,
+    /// The `CLOCK_MONOTONIC` time in nanoseconds for this loop turn ([`tick_clock`](Self::tick_clock)). Every
+    /// connection deadline is stamped from it, and the sweep compares deadlines against it.
+    pub(crate) now: u64,
+    /// The connection clocks, converted once from `cfg`.
+    pub(crate) clocks: crate::net::core::config::Clocks,
+    /// Whether the sweep's `TIMEOUT` is in flight (`Op::Sweep`).
+    pub(crate) sweep_armed: bool,
     /// Optional close hook, invoked once per connection as it begins closing. Lives here (not on the role's handlers)
     /// so the whole teardown path is core.
     pub(crate) on_close: Option<CloseHook<U>>,
@@ -124,16 +124,17 @@ pub(crate) struct Reactor<U> {
     /// The reads held back wait in the body pool's queue, beside the consumer's turns (`BodyPool::hold_back`).
     #[cfg(feature = "net-server")]
     pub(crate) held_turn: Option<u32>,
+    /// Whether a pool changed since the gauges were last published ([`Reactor::publish_buf_stats`]).
+    #[cfg(feature = "net-server")]
+    pub(crate) bufs_dirty: std::cell::Cell<bool>,
+    /// Whether `ServerConfig::held_cap` is set. Only then can a read that would take storage of the body pool be held
+    /// back.
+    #[cfg(feature = "net-server")]
+    pub(crate) held_capped: bool,
     /// This server's place in a spread of rings on one port, with the count of slots it holds a connection in, which
     /// every ring of the spread reads when it accepts.
     #[cfg(feature = "net-server")]
     pub(crate) spread: Option<crate::net::server::spread::Joined>,
-    /// Bytes of this ring's zero-copy sends the kernel may still read, bounded by `SendZeroCopy::max_pinned`.
-    #[cfg(feature = "net-server")]
-    pub(crate) zc_pinned: usize,
-    /// Zero-copy sends of this ring that still owe a completion.
-    #[cfg(feature = "net-server")]
-    pub(crate) zc_owed: u64,
     /// The shared io_uring engine (ring, in-flight accounting, wake, stop flags). Declared last so the ring drops after
     /// `table`'s buffers.
     pub(crate) engine: Engine,
@@ -142,13 +143,23 @@ pub(crate) struct Reactor<U> {
 impl<U> Reactor<U> {
     /// Assemble a reactor around an already-built engine. The stream tag vocabulary ([`Op`]) and the teardown fd sweep
     /// are supplied by the thin wrappers below; everything mechanical lives in the engine.
-    pub(crate) fn from_parts(engine: Engine, pool_size: u32, cfg: CoreConfig, pads: Box<KernelPads>) -> Reactor<U> {
-        Reactor {
+    pub(crate) fn from_parts(engine: Engine, pool_size: u32, cfg: CoreConfig, mut pads: Box<KernelPads>) -> Reactor<U> {
+        if let Some(d) = cfg.sweep_period() {
+            pads.sweep = KernelTimespec {
+                tv_sec: d.as_secs() as i64,
+                tv_nsec: i64::from(d.subsec_nanos()),
+            };
+        }
+        let clocks = cfg.clocks();
+        let mut reactor = Reactor {
             pending_tasks: std::rc::Rc::new(std::cell::Cell::new(0)),
             table: ConnTable::new(pool_size),
             cfg,
             stats: Arc::new(StatsInner::default()),
             pads,
+            now: 0,
+            clocks,
+            sweep_armed: false,
             on_close: None,
             draining: false,
             pool_freed: false,
@@ -165,13 +176,15 @@ impl<U> Reactor<U> {
             #[cfg(feature = "net-server")]
             held_turn: None,
             #[cfg(feature = "net-server")]
+            bufs_dirty: std::cell::Cell::new(true),
+            #[cfg(feature = "net-server")]
+            held_capped: false,
+            #[cfg(feature = "net-server")]
             spread: None,
-            #[cfg(feature = "net-server")]
-            zc_pinned: 0,
-            #[cfg(feature = "net-server")]
-            zc_owed: 0,
             engine,
-        }
+        };
+        reactor.tick_clock();
+        reactor
     }
 
     /// Stage one SQE (setting its `user_data`) and count it as in-flight.
@@ -180,6 +193,7 @@ impl<U> Reactor<U> {
     }
 
     /// Stage an `IO_LINK` head plus its trailing `LINK_TIMEOUT` as one contiguous pair; see [`Engine::stage_linked`].
+    #[cfg(feature = "net-client")]
     pub(crate) fn stage_linked<H, T>(&mut self, head_ud: u64, head: H, tail_ud: u64, tail: T) -> errno::Result<()>
     where
         H: FnOnce(&mut IoUringSqe),
@@ -189,15 +203,11 @@ impl<U> Reactor<U> {
     }
 
     /// Cancel every outstanding op, then reap until nothing is in flight -- [`Engine::cancel_and_reap_all`] under the
-    /// stream tag vocabulary, with the stream-specific sweep: a `FIXED_FD_INSTALL` (kTLS handshake or detach) that
-    /// completed during this non-dispatching drain never reaches `on_fd_install`/`on_detach_install`, which own the
-    /// furnished fd's close - so close it here, or a teardown racing an install leaks a real process fd (it survives
-    /// the ring's own close; matters when the process outlives the owner).
+    /// stream tag vocabulary, with the stream-specific sweep: a kTLS handshake's `FIXED_FD_INSTALL` that completed
+    /// during this non-dispatching drain never reaches `on_fd_install`, which owns the furnished fd's close - so close
+    /// it here, or a teardown racing an install leaks a real process fd (it survives the ring's own close; matters when
+    /// the process outlives the owner).
     pub(crate) fn cancel_and_reap_all(&mut self, other: &mut dyn FnMut(&IoUringCqe)) -> errno::Result<()> {
-        #[cfg(feature = "net-server")]
-        if self.cfg.zero_copy() {
-            return self.settle_zero_copy(other);
-        }
         self.engine
             .cancel_and_reap_all(pack(Op::Cancel, 0, 0), |cqe| Self::on_drained(cqe, other))
     }
@@ -205,7 +215,7 @@ impl<U> Reactor<U> {
     /// The sweep [`cancel_and_reap_all`](Self::cancel_and_reap_all) gives each reaped completion.
     fn on_drained(cqe: &IoUringCqe, other: &mut dyn FnMut(&IoUringCqe)) {
         let (op, _, _) = unpack(cqe.user_data);
-        if matches!(op, Some(Op::FdInstall | Op::DetachInstall)) && cqe.res >= 0 {
+        if op == Some(Op::FdInstall) && cqe.res >= 0 {
             // SAFETY: `res` is a freshly installed owned process fd that no handler will take ownership of on this
             // teardown path.
             unsafe { libc::close(cqe.res) };
@@ -223,7 +233,7 @@ impl<U> Reactor<U> {
             && let Some(pool) = self.recv_bufs.as_mut()
         {
             pool.release(claim.bid);
-            self.sync_recv_buf_stats();
+            self.mark_buf_stats();
         }
         // The dying connection's placed and promoted body storage goes home too, with its held licences. Dropped
         // instead, every abandoned large upload would take a warm buffer out of the loop at no cost to the peer.
@@ -248,7 +258,7 @@ impl<U> Reactor<U> {
                         pool.release(bid);
                     }
                 }
-                self.sync_recv_buf_stats();
+                self.mark_buf_stats();
             }
         }
         // Every slot a server holds came through an accept it kept, which counted it in the spread, so its release
@@ -268,6 +278,7 @@ impl<U> Reactor<U> {
         }
     }
 
+    #[inline]
     pub(crate) fn stopping(&self) -> bool {
         self.engine.stopping()
     }

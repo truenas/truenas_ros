@@ -26,7 +26,6 @@ use crate::net::core::protocol::{CloseReason, Framing};
 use crate::net::core::reactor::{KernelPads, Reactor};
 use crate::uring::engine::Engine;
 use crate::uring::sys::*;
-use io::PendingSplice;
 use std::collections::{HashMap, VecDeque};
 use std::os::fd::RawFd;
 use std::sync::mpsc;
@@ -37,11 +36,10 @@ const MAX_RING_ENTRIES: u32 = 32768;
 
 /// Submission-queue depth for a client under `config`.
 fn ring_entries(config: &ClientConfig) -> u32 {
-    // Peak SQEs a connection holds at once. A full pool's peak must never force a mid-batch flush, which would split a
-    // linked op and timeout pair.
+    // The most SQEs one connection can hold at once. Size the ring so a full pool at that peak never forces a flush in
+    // the middle of a batch. The sweep's cancels can force one when every clock runs out in the same tick, and that
+    // costs only an extra submit.
     let per_conn = (if config.max_in_flight > 1 { 2 } else { 1 })
-        + u32::from(config.idle_timeout.is_some() || config.response_timeout.is_some())
-        + u32::from(config.send_timeout.is_some())
         + u32::from(config.connect_timeout.is_some())
         + u32::from(config.tls_handshake_timeout.is_some());
     config
@@ -79,8 +77,6 @@ where
     // server answers in send order. A closed connection's entry is removed.
     awaiting: HashMap<u32, VecDeque<RequestId>>,
     next_req: u64,
-    // At most one per slot, removed with the connection.
-    splicing_frames: HashMap<u32, PendingSplice>,
     tls_connect: Option<TlsConnectFn>,
     // Handshake workers send their outcome here and poke the wake eventfd, and `on_wake` drains it.
     handshake_tx: mpsc::Sender<HandshakeResult>,
@@ -143,14 +139,10 @@ where
             // Server-only. The connect timeout is per connect, stored in each `PendingConnect`.
             accept_retry: KernelTimespec::default(),
             maintain: KernelTimespec::default(),
-            idle_timeout: config.idle_timeout.map(ts_of).unwrap_or_default(),
-            send_timeout: config.send_timeout.map(ts_of).unwrap_or_default(),
-            request_timeout: config.response_timeout.map(ts_of).unwrap_or_default(),
+            sweep: KernelTimespec::default(),
             tls_handshake: config.tls_handshake_timeout.map(ts_of).unwrap_or_default(),
             // Server-only, since only a server registers a recv pool.
             recv_retry: KernelTimespec::default(),
-            // Server-only, since only a server defends a pool slot against the peer that took it.
-            max_receipt_time: KernelTimespec::default(),
         });
 
         let core = Reactor::from_parts(engine, config.pool_size, config.to_core(), pads);
@@ -161,7 +153,6 @@ where
             events: VecDeque::new(),
             awaiting: HashMap::new(),
             next_req: 0,
-            splicing_frames: HashMap::new(),
             tls_connect: None,
             handshake_tx,
             handshake_rx,
@@ -189,9 +180,11 @@ where
     }
 
     /// Whether the client has no live work left, with no connection serving or connecting and no kTLS handshake parked.
-    /// The only op that may still be in flight is the wake READ, so `inflight` must equal its 0 or 1.
+    /// The only ops that may still be in flight are the wake READ and the clock sweep. The sweep stops re-arming once
+    /// no connection has a deadline. So `inflight` must equal the count of those two.
     fn no_live_work(&self) -> bool {
-        self.parked_handshakes == 0 && self.core.engine.inflight == u64::from(self.wake_armed)
+        self.parked_handshakes == 0
+            && self.core.engine.inflight == u64::from(self.wake_armed) + u64::from(self.core.sweep_armed)
     }
 
     /// A wake poke was heard (a handshake worker handed back an outcome): drain the outcomes, then re-arm the wake READ
@@ -236,6 +229,8 @@ where
         };
         // `CloseReason` has no client-only variant, so a local close reports `ShuttingDown`.
         if has_queued {
+            // Read the clock, so the flush's send deadline runs from now and not from the last wait.
+            self.core.tick_clock();
             self.core.table.conn_mut(slot).close_on_flush = Some(CloseReason::ShuttingDown);
             let _ = self.core.drive_flush_close(slot, generation as u32);
         } else {
@@ -265,9 +260,6 @@ where
             Some(Op::RecvRetry) => {
                 unreachable!("client never parks a recv on a pool")
             }
-            Some(Op::ReceiptDeadline) => {
-                unreachable!("client never bounds total receipt")
-            }
             Some(op @ (Op::RecvHeader | Op::RecvBody)) => self.on_recv(slot, generation, cqe.res, op)?,
             Some(Op::Send) => self.on_send(slot, generation, cqe.res)?,
             Some(Op::Close) => self.on_closed(slot)?,
@@ -275,29 +267,16 @@ where
             Some(Op::FdInstall) => self.on_fd_install(slot, generation, cqe.res)?,
             Some(Op::HandshakeTimeout) => self.on_handshake_timeout(slot, generation)?,
             Some(Op::Wake) => self.on_wake()?,
-            Some(Op::RecvClock) => self.core.on_recv_clock(slot, generation, cqe.res)?,
-            Some(Op::SpliceRecv) => self.on_splice_recv(slot, generation, cqe.res)?,
-            Some(Op::SplicePoll) => self.core.on_splice_poll(slot, generation, cqe.res)?,
-            Some(Op::SpliceDeadline) => self.core.on_splice_deadline(slot, generation, cqe.res)?,
+            Some(Op::Sweep) => self.core.on_sweep()?,
             // Its cancel of the linked op does the work.
             Some(Op::LinkTimeout) => {}
             // `next_event_timeout` reaps its own deadline, so one reaching here is the stray of a call that unwound.
             // Consuming it retires the flag, or the next call would wait for a completion already reaped.
             Some(Op::Deadline) => self.deadline_inflight = false,
             Some(Op::Cancel) | None => {}
-            Some(
-                Op::Accept
-                | Op::AcceptRetry
-                | Op::Cred
-                | Op::Peername
-                | Op::DetachInstall
-                | Op::Maintain
-                | Op::Handoff
-                | Op::SendZc
-                | Op::ZcLinger
-                | Op::ZcReset
-                | Op::Handed,
-            ) => unreachable!("client never issues {op:?}"),
+            Some(Op::Accept | Op::AcceptRetry | Op::Cred | Op::Peername | Op::Maintain | Op::Handoff | Op::Handed) => {
+                unreachable!("client never issues {op:?}")
+            }
         }
         Ok(())
     }
@@ -318,7 +297,6 @@ where
                 let conn = ConnId::new(slot, generation);
                 self.events.push_back(Event::Closed { conn, reason });
                 self.awaiting.remove(&slot);
-                self.splicing_frames.remove(&slot);
             }
         }
         Ok(())

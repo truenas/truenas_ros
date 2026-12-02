@@ -677,24 +677,6 @@ impl FsHandle {
         self.fd_meta_unit(core::TAG_FADVISE, who, f, off, len, advice as u32)
     }
 
-    /// Move up to `len` bytes from `pipe`'s read end into `f` at `off`, without a userspace buffer
-    /// (`IORING_OP_SPLICE`). Returns the number of bytes moved.
-    ///
-    /// `pipe` is a plain descriptor the caller keeps open across the call. A pipe delivers what it has, so **a returned
-    /// count below `len` means resubmit the remainder**, not end of input and not an error. Nothing passes through
-    /// userspace, so nothing can hash the bytes in transit.
-    pub fn splice_from_pipe(&self, who: Personality, f: &File, pipe: RawFd, off: u64, len: u32) -> crate::Result<u64> {
-        self.fd_meta_count(
-            core::TAG_SPLICE,
-            who,
-            f,
-            off,
-            // Carried to `splice_fd_in`; see the `TAG_SPLICE` staging arm.
-            pipe as u32 as u64,
-            len,
-        )
-    }
-
     // ---- statx: the one path-resolving metadata op ---------------------
 
     /// Stat the entry `leaf` inside `anchor`. Does **not** follow a terminal symlink by default (the link itself is

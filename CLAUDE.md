@@ -29,9 +29,8 @@ visibility. `__fuzz` is outside `default` and `full`. See
 serve more than one protocol - object storage over HTTP, and NFS. A size that
 follows from one protocol's framing (a window, a lease depth, a buffer
 size) is a `ServerConfig` field with a neutral default, and the codec states
-its own figure for it (`HttpConfig::recv_buffer_bytes`,
-`HttpConfig::receipt_window_bytes`). Do not hard-code a consumer's shape
-below its codec.
+its own figure for it (`HttpConfig::recv_buffer_bytes`). Do not hard-code a
+consumer's shape below its codec.
 
 ## Where things are
 
@@ -320,26 +319,27 @@ Do not reopen these without a reason that is new.
   give that fits under its target, and the target covers the room bodies
   claimed out of it leave behind. Replies no one claimed would fill that
   room, and a body coming home would be freed in their place
-  (`Seg::Recycled`). Pinned by
-  `a_reply_claimed_from_the_pool_does_not_allocate_per_reply` and
+  (`Seg::Recycled`). `Response::ReplyBuf` is the inline form that
+  allocates nothing at all. `ReplyVectored`'s segment list costs one
+  allocation per reply. Pinned by
+  `a_reply_claimed_from_the_pool_does_not_allocate_per_reply`,
+  `a_single_buffer_reply_from_the_pool_allocates_nothing` and
   `a_recycled_segment_gives_its_storage_back_once_sent`.
 - **Storage the reactor handed on and nobody took comes home as it
   drops.** A placed body the handler leaves untaken goes back as its
   `Body` drops, since the handler owns its `Request`. A reply marked
   recycled goes back as its queue entry drops, sent or not, so a teardown
   sends home what it drains, and the injection drain sends home one that
-  reaches no request (`Server::spill`). After a zero-copy send the entry
-  drops at the send's notification (see Zero-copy sends). Freed instead, a
-  handler that reads
-  its body where it lies costs an allocation for every message. Pinned by
+  reaches no request (`Server::spill`). Freed instead, a handler that
+  reads its body where it lies costs an allocation for every message.
+  Pinned by
   `an_untaken_buffered_body_does_not_allocate_per_message`,
   `a_recycled_segment_queued_at_a_teardown_goes_home` and
   `a_recycled_reply_that_reaches_no_request_goes_home`.
 - **The count of held bytes is exact by construction.** The reactor counts
   the pool storage it holds by capacity, a placed or promoted body from its
   claim until it is taken or given back, and a reply marked recycled from
-  its queueing until it is sent or dropped, which after a zero-copy send is
-  at its notification. Promoted storage grows while
+  its queueing until it is sent or dropped. Promoted storage grows while
   held, amortized, and the capacity each growth adds goes on its ticket and
   on the count together (`RecvBuf::reserve_at`), so the cap sees what a
   record in fragments holds. Each holder carries what it put on the count
@@ -470,30 +470,41 @@ A streamed window is written to a file straight out of its recv buffer.
   request out of the last window (`a_known_length_put_streams_without_copying`,
   `a_known_length_body_streams_above_one_window`).
 
-### The two receive clocks
+### The clocks
 
-- **Two clocks, because neither can do the other's job.** `request_timeout`
-  is re-armed by every recv: it asks whether the peer is still there, and
-  is not a rate floor. Alone it leaves `pool_size` unauthenticated peers
-  holding every slot at a byte per period. `validate` refuses
-  `max_receipt_time <= request_timeout`.
+- **One sweep per ring reads every clock, and no op carries a timer.** A recv or
+  send stamps its deadline when it is armed. When a clock runs out, `on_sweep`
+  cancels the op and sets its flag (`recv_timed_out`, `send_timed_out`). The
+  completion takes its close reason from the flag. A cancelled `MSG_WAITALL`
+  recv that consumed bytes completes like a FIN in the middle of a frame, and a
+  cancelled io-wq op completes `-EINTR`, not `-ECANCELED` (`cancelled`). A
+  completion that is whole clears the flag
+  (`a_read_that_completes_as_its_clock_runs_out_is_not_cut_off`).
+- **The time is read once per loop turn** (`tick_clock`), where the role wakes.
+  The client also reads it in `send` and `close`, which run outside a turn. A
+  deadline stamped from a stale reading fires that much early.
+- **An idle read owed a reply is not idle.** The sweep restarts its clock
+  (`owes_reply`), and a send that reaches the peer restarts it again
+  (`restart_idle_clock`). Idle time therefore runs from the last reply
+  (`an_idle_read_that_owes_a_reply_is_not_idle`,
+  `a_send_starts_the_idle_clock_again`).
+- **Two receive clocks, because neither can do the other's job.** Every recv
+  stamps `request_timeout` afresh. It asks whether the peer is still there, and
+  it is not a rate floor. On its own it lets `pool_size` unauthenticated peers
+  hold every slot at one byte per period. `validate` refuses `max_receipt_time
+  <= request_timeout`.
 - **The budget bounds one message, not one connection.** A streamed body
   makes each window a message, so any size is admitted at a floor of one
-  window per `max_receipt_time`; a spliced body earns a budget per
-  `receipt_window_bytes` moved.
-- **Armed in `submit_recv` on the first non-idle read, retired in
-  `deliver_one`, never cancelled in between.** A `More` scan re-enters
-  `submit_recv` per chunk, so cancel-then-arm would restart the budget on
-  every trickle (`a_chunk_scan_budget_is_not_restarted_by_progress`).
-- **`close_conn` cancels every standalone timer, and there are three**:
-  `RecvRetry`, `SpliceDeadline`, `ReceiptDeadline`. Nothing else reaps
-  them, and one left armed holds `inflight` up until it expires. A fourth
-  of that shape has to be added to `close_conn` by hand.
-- **A spliced body arms and retires its budget in `submit_splice_recv` /
-  `on_splice_recv_complete`**, since that path has neither `submit_recv`
-  nor `deliver_one`. A budget left armed reaps a connection for finishing
-  on time and suppresses later budgets
-  (`the_receipt_budget_bounds_a_spliced_body_and_ends_with_it`).
+  window per `max_receipt_time`.
+- **Stamped in `submit_recv` on the first non-idle read, retired in
+  `deliver_one`, never restamped in between.** A `More` scan calls `submit_recv`
+  again for every chunk, so a stamp per read would restart the budget on every
+  trickle (`a_chunk_scan_budget_is_not_restarted_by_progress`,
+  `a_receipt_budget_runs_from_a_messages_first_read_to_its_delivery`).
+- **`close_conn` cancels every standalone timer, and there is one:
+  `RecvRetry`.** Nothing else reaps it, and one left armed holds `inflight` up
+  until it expires. Any new timer of that kind must be added to `close_conn` by
+  hand. The clocks need nothing, because the sweep skips a closing connection.
 - **Only a wire delivery retires it** (`Delivery::FromWire`). A
   redelivery's budget was retired at its first delivery; the one armed now
   belongs to a later message
@@ -502,7 +513,7 @@ A streamed window is written to a file straight out of its recv buffer.
   `Response::Defer` may run arbitrarily long.
 - **A read held at `held_cap` retires its budget, and gets a fresh one as
   it goes on**, since handling is not clocked and only the peer's own time
-  counts. Left armed, the budget closes a connection that waited on the
+  counts. Left running, the budget closes a connection that waited on the
   ring (`placed_bodies_past_the_held_cap_wait_their_turn`).
 - **"Idle" is the framer's verdict, not `buffered() == 0`.** Between a
   streaming codec's windows the buffer is empty mid-request; read off
@@ -569,56 +580,6 @@ A streamed window is written to a file straight out of its recv buffer.
   Poison handling is not uniform - the failed mint's eviction,
   `invalidate`, `clear` and `len` swallow it. **Hoisting the fast path
   above that lock removes the guarantee.**
-
-### Zero-copy sends
-
-- **Off by default, and off costs one compare.** With
-  `ServerConfig::send_zero_copy` at `None`, the threshold is `usize::MAX`,
-  and `submit_send` stages the same SQE as before. Only TCP without kTLS
-  sends zero-copy, never a file body, and the client never does. Pinned by
-  `zero_copy_is_staged_only_above_the_threshold_on_plain_tcp`.
-- **Sent bytes go back at the notification, not at the result.** The kernel
-  reads the pages until the peer acknowledges them. Notifications can come
-  out of order, so each send has a sequence number in its `user_data`, and
-  an item waits until every send that carried it is notified. Pinned by
-  `zero_copy_bytes_go_back_at_the_notification_not_the_result`,
-  `notifications_in_any_order_release_oldest_first`,
-  `a_notified_send_releases_its_item_while_newer_sends_still_owe`,
-  `the_oldest_owed_send_is_named_from_every_window_position`,
-  `a_front_item_split_across_sends_waits_for_its_newest_carrier`,
-  `a_lent_reply_goes_back_only_once_the_peer_acknowledges_it` and
-  `several_zero_copy_sends_are_owed_at_once_and_all_go_back`.
-- **A send counts once the ring takes it.** Admission only checks. After
-  the SQE is staged, the send is owed and its armed bytes count against
-  `max_pinned` until its result, so the cap holds within one loop and a
-  refused SQE owes nothing. Pinned by
-  `the_cap_counts_a_staged_zero_copy_send_before_its_result`,
-  `a_zero_copy_send_the_ring_refuses_owes_nothing` and
-  `the_pinned_total_comes_back_at_every_notification`.
-- **A notification follows only a result with `IORING_CQE_F_MORE`**, and
-  the op stays in flight until then (`counted`). A send the kernel refuses
-  goes again with a copy. Pinned by
-  `a_zero_copy_send_ends_at_its_notification`,
-  `a_zero_copy_result_without_more_owes_nothing`,
-  `a_refused_zero_copy_send_is_resent_with_a_copy` and
-  `a_socket_with_a_ulp_sends_with_a_copy`.
-- **A closing connection holds its `CLOSE` until nothing is owed**, so its
-  slot and fd index stay taken while the kernel may read. Its socket gets
-  `TCP_USER_TIMEOUT`, so the kernel resets a peer that never acknowledges.
-  Pinned by `a_closing_connection_holds_its_close_until_notified`,
-  `a_held_close_waits_for_every_notification_and_for_the_linger`,
-  `a_closed_connection_keeps_its_slot_until_the_peer_acknowledges` and
-  `a_closed_connection_whose_peer_never_reads_is_reset_after_the_linger`.
-- **A connection that owes a notification never detaches**, since a
-  notification for a detaching slot is dropped. Pinned by
-  `a_connection_owing_a_zero_copy_notification_is_not_settled_for_a_detach`
-  and `zero_copy_refuses_a_detach_handler`.
-- **A stop waits the linger, then resets the peers that still owe.** The
-  sockets close only with the ring, after the drain, so without the reset a
-  silent peer would hold the drain for ever. The linger starts also when the
-  owed count is too high. Pinned by
-  `a_stop_with_a_stalled_peer_resets_it_after_the_linger` and
-  `the_stop_drain_lingers_when_the_owed_count_is_too_high`.
 
 ## Validating against the platform
 
