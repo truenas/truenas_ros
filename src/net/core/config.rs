@@ -8,9 +8,6 @@ use std::time::Duration;
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct CoreConfig {
     pub(crate) max_request_bytes: usize,
-    /// How many bytes the first read of a message may take beyond what its framer asked for. 0 reads exactly what the
-    /// framer asked for.
-    pub(crate) read_ahead: usize,
     pub(crate) body_placement_threshold: Option<usize>,
     pub(crate) max_send_coalesce: usize,
     pub(crate) max_send_backlog: usize,
@@ -51,7 +48,12 @@ impl CoreConfig {
     pub(crate) fn clocks(&self) -> Clocks {
         let ns = |d: Option<Duration>| d.map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
         let (idle, request) = (ns(self.idle_timeout), ns(self.request_timeout));
-        let (receipt, send) = (ns(self.max_receipt_time), ns(self.send_timeout));
+        let send = ns(self.send_timeout);
+        // Only a server uses the receipt budget.
+        #[cfg(feature = "net-server")]
+        let receipt = ns(self.max_receipt_time);
+        #[cfg(not(feature = "net-server"))]
+        let receipt: Option<u64> = None;
         let recv = idle.is_some() || request.is_some();
         Clocks {
             idle,
@@ -64,8 +66,6 @@ impl CoreConfig {
         }
     }
 
-    /// The sweep period. It is an eighth of the shortest clock, kept between [`SWEEP_FLOOR`] and [`SWEEP_CEILING`], so
-    /// an expiry is noticed at most an eighth of its clock late. It is `None` when no clock is set.
     pub(crate) fn sweep_period(&self) -> Option<Duration> {
         [
             self.idle_timeout,

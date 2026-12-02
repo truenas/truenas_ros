@@ -11,7 +11,8 @@ use crate::uring::sys::*;
 /// Whether a recv or send failed with the error a cancel produces. An op waiting on the socket completes with
 /// `-ECANCELED`. An op blocked on an io-wq worker completes with `-EINTR`, because the cancel signals the worker
 /// (`__io_wq_worker_cancel`, `io_uring/io-wq.c`) and the interrupted call's `-ERESTARTSYS` is reported as `-EINTR`
-/// (`io_recv`, `io_sendmsg`, `io_uring/net.c`). A kTLS send with a body is always the second kind.
+/// (`io_recv`, `io_sendmsg`, `io_uring/net.c`). A forced-async socket op is also the first kind. `io_wq_submit_work`
+/// polls a file that can poll. `-EINTR` is for a transport that cannot poll.
 fn cancelled(e: Errno) -> bool {
     e == Errno::ECANCELED || e == Errno::EINTR
 }

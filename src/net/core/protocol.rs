@@ -399,8 +399,8 @@ impl SendBuf {
     /// that ring to reuse. Meant for a buffer drawn from `BodyRecycler::claim`, so a reply built in it costs no
     /// allocation once the pool is warm. A deferred reply is marked by sending it with `Deferred::reply_recycled`.
     ///
-    /// Its storage goes home as well when its connection closes before it is sent. It is freed as any owned segment is
-    /// when it is empty or when the ring has no body pool.
+    /// The storage also goes back when the buffer is empty. It also goes back when the connection closes first. A ring
+    /// without a body pool frees it.
     pub fn recycled(bytes: Vec<u8>) -> SendBuf {
         SendBuf(Seg::Recycled(bytes))
     }

@@ -264,7 +264,10 @@ where
             // Deferred minted for it is now stale (its `req_id` was never opened).
             Response::Reply(bytes) if bytes.is_empty() => Ok(()),
             Response::Reply(bytes) => self.core.queue_reply(slot, generation, bytes),
-            Response::ReplyBuf(buf) if buf.is_empty() => Ok(()),
+            Response::ReplyBuf(buf) if buf.is_empty() => {
+                self.core.send_home_unqueued(buf);
+                Ok(())
+            }
             Response::ReplyBuf(buf) => self.core.queue_reply(slot, generation, buf),
             Response::ReplyClose(bytes) => {
                 // The server speaks last. Queue the final PDU, if any, and mark the flush-close, so the pump gate
@@ -282,6 +285,12 @@ where
             // Bump `outstanding` once if any bytes are queued, since the segment helper flags only the last non-empty
             // segment, then keep serving or flush-close.
             Response::ReplyVectored { segments, close } => {
+                // `enqueue_reply_segments` drops empty segments. Return their storage here.
+                let mut segments = segments;
+                for buf in segments.iter_mut().filter(|b| b.is_empty()) {
+                    let taken = std::mem::replace(buf, crate::net::core::protocol::SendBuf::recycled(Vec::new()));
+                    self.core.send_home_unqueued(taken);
+                }
                 let queued = {
                     let conn = self.core.table.conn_mut(slot);
                     let queued = conn.enqueue_reply_segments(segments);

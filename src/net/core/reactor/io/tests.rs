@@ -71,7 +71,6 @@ fn reactor_with_cfg(
     };
     let mut cfg = CoreConfig {
         max_request_bytes: MAX,
-        read_ahead: 0,
         body_placement_threshold: None,
         max_send_coalesce: 1,
         max_send_backlog: 8,
@@ -175,13 +174,13 @@ fn a_new_body_read_waits_behind_held_ones() {
 #[cfg(feature = "net-server")]
 type Closes = std::rc::Rc<std::cell::RefCell<Vec<CloseReason>>>;
 
-/// The reactor of [`reactor_with_one_conn`] with the clocks that `edit` sets. Its clock reads ten seconds, and its
+/// The reactor of [`reactor_with_one_conn`] with the clocks that `edit` sets. Its turn reading is the real clock. Its
 /// close hook records every close.
 #[cfg(feature = "net-server")]
 fn clock_reactor(edit: impl FnOnce(&mut CoreConfig)) -> Option<(Reactor<()>, Closes)> {
     let tcp = ClientAddr::Inet("127.0.0.1:1".parse::<std::net::SocketAddr>().unwrap());
     let mut r = reactor_with_cfg(edit, tcp, 1)?;
-    r.now = 10 * SEC;
+    r.now = super::clocks::mono_ns();
     let closes = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
     let seen = std::rc::Rc::clone(&closes);
     r.on_close = Some(Box::new(move |_, reason, _| seen.borrow_mut().push(reason)));
@@ -201,10 +200,18 @@ fn cancels_of(r: &Reactor<()>, target: u64) -> usize {
         .count()
 }
 
-/// Arm a 16-byte body read on slot 0. A body read is an active transfer, so it carries the request clock.
+/// Arm a 16-byte body read on `slot`. A body read carries the request clock.
+#[cfg(feature = "net-server")]
+fn arm_body_read_on(r: &mut Reactor<()>, slot: u32) {
+    let generation = r.table.generation_low(slot);
+    r.submit_recv(slot, generation, Op::RecvBody, 16, true, false, true)
+        .expect("arm");
+}
+
+/// [`arm_body_read_on`] for slot 0.
 #[cfg(feature = "net-server")]
 fn arm_body_read(r: &mut Reactor<()>) {
-    r.submit_recv(0, 0, Op::RecvBody, 16, true, false, true).expect("arm");
+    arm_body_read_on(r, 0);
 }
 
 /// A read whose clock has not run out is left alone, and the sweep keeps watching it. Once the clock runs out, the
@@ -248,7 +255,9 @@ fn a_read_cut_off_by_its_clock_resumes_and_a_truncated_one_closes() {
     r.now += 2 * SEC;
     r.on_sweep().expect("sweep");
     let before = r.engine.staged_sqes().len();
+    let started = super::clocks::mono_ns();
     r.on_recv_complete(0, 0, 5, Op::RecvBody).expect("short");
+    let ended = super::clocks::mono_ns();
     assert!(
         closes.borrow().is_empty(),
         "a read cut off by its clock closed: {closes:?}"
@@ -264,7 +273,11 @@ fn a_read_cut_off_by_its_clock_resumes_and_a_truncated_one_closes() {
         conn.recving && !conn.recv_timed_out,
         "the resumed read is not armed afresh"
     );
-    assert_eq!(conn.recv_due, r.now + SEC, "the resumed read runs on the old clock");
+    assert!(
+        conn.recv_due >= started + SEC && conn.recv_due <= ended + SEC,
+        "the resumed read has no fresh clock: due {}",
+        conn.recv_due
+    );
 
     let (mut r, closes) = clock_reactor(request).expect("ring was available");
     arm_body_read(&mut r);
@@ -304,12 +317,14 @@ fn an_idle_read_that_owes_a_reply_is_not_idle() {
     assert!(r.table.conn(0).recv_idle, "a header read with nothing buffered is idle");
     r.table.conn_mut(0).outstanding = 1;
     r.now += 2 * SEC;
+    let before = super::clocks::mono_ns();
     r.on_sweep().expect("sweep");
+    let after = super::clocks::mono_ns();
     assert_eq!(cancels_of(&r, read), 0, "a read owed a reply was reaped as idle");
-    assert_eq!(
-        r.table.conn(0).recv_due,
-        r.now + SEC,
-        "its idle clock did not start again"
+    let restarted = r.table.conn(0).recv_due;
+    assert!(
+        restarted >= before + SEC && restarted <= after + SEC,
+        "its idle clock did not start again from the restamp: due {restarted}, sweep ran in {before}..{after}"
     );
     r.table.conn_mut(0).outstanding = 0;
     r.now += 2 * SEC;
@@ -332,8 +347,14 @@ fn a_send_starts_the_idle_clock_again() {
     r.table.conn_mut(0).enqueue_reply(b"reply".to_vec());
     r.submit_send(0, 0).expect("send");
     r.now += SEC * 9 / 10;
+    let before = super::clocks::mono_ns();
     r.on_send_complete(0, 0, 5).expect("sent");
-    assert_eq!(r.table.conn(0).recv_due, r.now + SEC);
+    let after = super::clocks::mono_ns();
+    let restarted = r.table.conn(0).recv_due;
+    assert!(
+        restarted >= before + SEC && restarted <= after + SEC,
+        "the idle clock did not restart at the send: due {restarted}, completion ran in {before}..{after}"
+    );
 }
 
 /// A message's receipt budget starts at its first read. A later read does not restart it, and delivery retires it. A
@@ -349,9 +370,13 @@ fn a_receipt_budget_runs_from_a_messages_first_read_to_its_delivery() {
         r.submit_recv(0, 0, Op::RecvHeader, 64, false, false, true)
             .expect("arm")
     };
+    let armed = super::clocks::mono_ns();
     chunk(&mut r);
     let first = r.table.conn(0).receipt_due;
-    assert_eq!(first, r.now + SEC);
+    assert!(
+        first >= armed + SEC && first <= super::clocks::mono_ns() + SEC,
+        "the budget did not start at the read that armed it: due {first}, armed at {armed}"
+    );
     r.on_recv_complete(0, 0, 1, Op::RecvHeader).expect("a byte");
     r.now += SEC / 2;
     chunk(&mut r);
@@ -363,13 +388,14 @@ fn a_receipt_budget_runs_from_a_messages_first_read_to_its_delivery() {
     r.retire_receipt(0);
     assert_eq!(r.table.conn(0).receipt_due, 0, "delivery left the budget running");
     r.on_recv_complete(0, 0, 1, Op::RecvHeader).expect("a byte");
+    let next_armed = super::clocks::mono_ns();
     chunk(&mut r);
-    assert_eq!(
-        r.table.conn(0).receipt_due,
-        r.now + SEC,
-        "the next message has no budget of its own"
+    let next = r.table.conn(0).receipt_due;
+    assert!(
+        next >= next_armed + SEC && next <= super::clocks::mono_ns() + SEC,
+        "the next message has no budget of its own: due {next}, armed at {next_armed}"
     );
-    r.now += 2 * SEC;
+    r.now = next + SEC;
     r.on_sweep().expect("sweep");
     assert_eq!(*closes.borrow(), [CloseReason::ReceiptTimeout]);
 }
@@ -601,4 +627,75 @@ fn a_send_carries_iosqe_async_only_for_its_own_class() {
         let flags = staged_send_flags(wrong).expect("ring was available");
         assert_eq!(flags & IOSQE_ASYNC, 0, "a send must stay unflagged under {wrong:?}");
     }
+}
+
+#[cfg(feature = "net-server")]
+#[test]
+fn a_deadline_armed_late_in_a_turn_starts_from_when_it_is_armed() {
+    const CLOCK: u64 = 10_000_000; // 10 ms
+    let Some((mut r, _closes)) = clock_reactor(|c| {
+        c.request_timeout = Some(Duration::from_nanos(CLOCK));
+        c.send_timeout = Some(Duration::from_nanos(CLOCK));
+    }) else {
+        return;
+    };
+    let turn = r.now;
+    r.table.conn_mut(0).enqueue_reply(b"reply".to_vec());
+    std::thread::sleep(Duration::from_millis(25));
+    let before = super::clocks::mono_ns();
+    arm_body_read(&mut r);
+    r.submit_send(0, 0).expect("send");
+    let after = super::clocks::mono_ns();
+    assert!(turn + CLOCK < before, "the premise: the turn outlasted the clock");
+    let conn = r.table.conn(0);
+    for (due, what) in [(conn.recv_due, "recv"), (conn.send_due, "send")] {
+        assert!(
+            due >= before + CLOCK && due <= after + CLOCK,
+            "the {what} deadline did not start when it was armed: due {due}, armed in {before}..{after}"
+        );
+    }
+}
+
+/// One arm stamps both deadlines from one reading. The 1 ns margin depends on it.
+#[cfg(feature = "net-server")]
+#[test]
+fn the_earlier_of_two_due_clocks_answers() {
+    let Some((mut r, closes)) = clock_reactor(|c| {
+        c.request_timeout = Some(Duration::from_millis(300));
+        c.max_receipt_time = Some(Duration::from_nanos(300_000_001));
+    }) else {
+        return;
+    };
+    let read = pack(Op::RecvBody, 0, 0);
+    arm_body_read(&mut r);
+    let (recv_due, receipt_due) = (r.table.conn(0).recv_due, r.table.conn(0).receipt_due);
+    assert_eq!(
+        receipt_due.checked_sub(recv_due),
+        Some(1),
+        "the configured margin did not survive the arm: recv {recv_due}, receipt {receipt_due}"
+    );
+    r.now = receipt_due + 1;
+    r.on_sweep().expect("sweep");
+    assert_eq!(cancels_of(&r, read), 1, "the recv clock did not answer first");
+    assert!(closes.borrow().is_empty(), "the budget closed it instead: {closes:?}");
+}
+
+#[cfg(feature = "net-server")]
+#[test]
+fn the_sweep_walks_only_the_serving_slots() {
+    let Some((mut r, _closes)) = clock_reactor(|c| c.request_timeout = Some(Duration::from_secs(1))) else {
+        return;
+    };
+    let last = r.table.len() as u32 - 1;
+    assert!(last > 0, "the pool has room for a gap ahead of the serving slot");
+    assert!(r.table.free(0), "the slot the fixture installed is freed");
+    let tcp = ClientAddr::Inet("127.0.0.1:1".parse::<std::net::SocketAddr>().unwrap());
+    r.table.install(last, Connection::new(tcp, (), 1));
+    assert_eq!(r.table.active(), 1, "one serving slot, behind an empty gap");
+    let read = pack(Op::RecvBody, last, r.table.generation_low(last));
+    arm_body_read_on(&mut r, last);
+    r.now += 2 * SEC;
+    r.on_sweep().expect("sweep");
+    assert_eq!(cancels_of(&r, read), 1, "the last serving slot's clock never fired");
+    assert!(r.table.conn(last).recv_timed_out, "the expiry left no mark");
 }

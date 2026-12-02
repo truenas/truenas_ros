@@ -125,8 +125,6 @@ where
         self.next_req = self.next_req.wrapping_add(1);
         self.core.table.conn_mut(slot).enqueue_reply(pdu);
         self.awaiting.entry(slot).or_default().push_back(id);
-        // Read the clock, so the send's deadline runs from now. The last wait may have been long ago.
-        self.core.tick_clock();
         self.core.kick_send(slot, generation as u32)?;
         Ok(id)
     }

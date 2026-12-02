@@ -379,13 +379,7 @@ where
             });
         }
 
-        let ts_of = |d: Duration| KernelTimespec {
-            // A cast past `i64::MAX` wraps to a negative value, and the kernel refuses a negative `tv_sec`
-            // (`__io_timeout_prep`, `io_uring/timeout.c`). Without the clamp, a timer meant never to fire would
-            // complete at once.
-            tv_sec: d.as_secs().min(i64::MAX as u64) as i64,
-            tv_nsec: d.subsec_nanos() as i64,
-        };
+        let ts_of = KernelTimespec::relative;
         let pads = Box::new(KernelPads {
             deadline: KernelTimespec::default(),
             accept_retry: ts_of(Duration::from_millis(ACCEPT_RETRY_MS)),

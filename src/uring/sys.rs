@@ -147,6 +147,18 @@ pub(crate) struct KernelTimespec {
 }
 const _: () = assert!(core::mem::size_of::<KernelTimespec>() == 16);
 
+impl KernelTimespec {
+    /// A relative timespec for `d`. `tv_sec` is clamped. The kernel refuses a negative `tv_sec` (`__io_timeout_prep`,
+    /// `io_uring/timeout.c`).
+    #[cfg(feature = "net-core")]
+    pub(crate) fn relative(d: std::time::Duration) -> KernelTimespec {
+        KernelTimespec {
+            tv_sec: d.as_secs().min(i64::MAX as u64) as i64,
+            tv_nsec: i64::from(d.subsec_nanos()),
+        }
+    }
+}
+
 /// `struct io_uring_getevents_arg`, the [`IORING_ENTER_EXT_ARG`] argument. Only `ts` is used: the address of a relative
 /// [`KernelTimespec`]. The kernel copies both at entry, so they need only outlive the call.
 #[repr(C)]

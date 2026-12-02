@@ -20,9 +20,21 @@ pub(crate) fn due(now: u64, ns: u64) -> u64 {
     now.saturating_add(ns).max(1)
 }
 
+/// The clock reading of one arm ([`arm_now`]).
+pub(crate) type ArmedAt = Option<u64>;
+
+/// The start time for deadlines armed now.
+///
+/// Do not use the turn's reading. A long handler makes it old. The sweep can then cancel an op that was just armed. All
+/// deadlines of one arm use one reading. The sweep compares them. Do not update `now` here. An old `now` only makes an
+/// expiry late.
+#[inline]
+fn arm_now(at: &mut ArmedAt) -> u64 {
+    *at.get_or_insert_with(mono_ns)
+}
+
 impl<U> Reactor<U> {
-    /// Read the time for this loop turn when any connection clock is set. Every deadline stamped during the turn starts
-    /// from this time, so each role calls this right after it wakes and before it handles any completion.
+    /// Read the time for the sweep. Call this after the loop wakes and before it handles a completion.
     #[inline]
     pub(crate) fn tick_clock(&mut self) {
         if self.clocks.any {
@@ -34,7 +46,8 @@ impl<U> Reactor<U> {
     /// with no deadlines runs no timer.
     #[inline]
     pub(crate) fn arm_sweep(&mut self) -> errno::Result<()> {
-        if self.sweep_armed {
+        // With no clock `pads.sweep` is zero. A zero timer fires at once.
+        if self.sweep_armed || !self.clocks.any {
             return Ok(());
         }
         let ts = std::ptr::addr_of!(self.pads.sweep) as u64;
@@ -52,22 +65,23 @@ impl<U> Reactor<U> {
     /// peers, because `idle_timeout` cannot fire on a connection that is not idle. It bounds the whole transfer of an
     /// exact read and the time between bytes of a chunk read.
     #[inline(always)]
-    pub(super) fn stamp_recv(&mut self, slot: u32, op: Op, idle: bool) -> errno::Result<()> {
+    pub(super) fn stamp_recv(&mut self, slot: u32, op: Op, idle: bool, at: &mut ArmedAt) -> errno::Result<()> {
         // When neither receive clock is set, every deadline stays 0 and there is nothing to do. When either one is set,
         // every recv must stamp, because a read without a clock still has to clear the deadline the previous read left.
         if !self.clocks.recv {
             return Ok(());
         }
-        self.stamp_recv_clocked(slot, op, idle)
+        self.stamp_recv_clocked(slot, op, idle, at)
     }
 
     /// The part of [`stamp_recv`](Self::stamp_recv) that runs when a receive clock is set.
-    fn stamp_recv_clocked(&mut self, slot: u32, op: Op, idle: bool) -> errno::Result<()> {
+    fn stamp_recv_clocked(&mut self, slot: u32, op: Op, idle: bool, at: &mut ArmedAt) -> errno::Result<()> {
         let clock = if idle { self.clocks.idle } else { self.clocks.request };
+        let due_at = clock.map_or(0, |ns| due(arm_now(at), ns));
         let conn = self.table.conn_mut(slot);
         conn.recv_op = op;
         conn.recv_timed_out = false;
-        conn.recv_due = clock.map_or(0, |ns| due(self.now, ns));
+        conn.recv_due = due_at;
         if clock.is_some() { self.arm_sweep() } else { Ok(()) }
     }
 
@@ -83,9 +97,10 @@ impl<U> Reactor<U> {
 
     /// The part of [`stamp_send`](Self::stamp_send) that runs when the send clock is set to `ns`.
     fn stamp_send_clocked(&mut self, slot: u32, ns: u64) -> errno::Result<()> {
+        let due_at = due(mono_ns(), ns);
         let conn = self.table.conn_mut(slot);
         conn.send_timed_out = false;
-        conn.send_due = due(self.now, ns);
+        conn.send_due = due_at;
         self.arm_sweep()
     }
 
@@ -98,10 +113,9 @@ impl<U> Reactor<U> {
         let Some(ns) = self.clocks.idle else {
             return;
         };
-        let now = self.now;
         let conn = self.table.conn_mut(slot);
         if conn.recving && conn.recv_idle && !conn.recv_timed_out {
-            conn.recv_due = due(now, ns);
+            conn.recv_due = due(mono_ns(), ns);
         }
     }
 
@@ -112,7 +126,7 @@ impl<U> Reactor<U> {
     /// each read stamped the budget, a trickling peer would restart it with every chunk
     /// (`a_chunk_scan_budget_is_not_restarted_by_progress`).
     #[cfg(feature = "net-server")]
-    pub(super) fn stamp_receipt(&mut self, slot: u32) -> errno::Result<()> {
+    pub(super) fn stamp_receipt(&mut self, slot: u32, at: &mut ArmedAt) -> errno::Result<()> {
         let Some(ns) = self.clocks.receipt else {
             return Ok(());
         };
@@ -120,7 +134,7 @@ impl<U> Reactor<U> {
         if conn.receipt_due != 0 {
             return Ok(()); // one budget per message, not per read
         }
-        conn.receipt_due = due(self.now, ns);
+        conn.receipt_due = due(arm_now(at), ns);
         self.arm_sweep()
     }
 
@@ -159,18 +173,33 @@ impl<U> Reactor<U> {
         }
         let now = self.now;
         let idle = self.clocks.idle;
+        // The idle refresh is a stamp. Stamps read the clock.
+        let restamp = if idle.is_some() { mono_ns() } else { now };
         let mut live = false;
+        // Stop after the last serving slot.
+        let active = self.table.active();
+        let mut seen = 0;
         for slot in 0..self.table.len() as u32 {
+            if seen == active {
+                break;
+            }
             let generation = self.table.generation_low(slot);
             let Some(conn) = self.table.get_conn_mut(slot) else {
                 continue;
             };
+            seen += 1;
             if conn.closing {
                 continue;
             }
             #[cfg(feature = "net-server")]
             if conn.receipt_due != 0 {
-                if conn.receipt_due <= now {
+                // The earlier of two expired clocks sets the close reason.
+                let recv_earlier = conn.recving
+                    && conn.recv_due != 0
+                    && !conn.recv_timed_out
+                    && conn.recv_due <= now
+                    && conn.recv_due < conn.receipt_due;
+                if conn.receipt_due <= now && !recv_earlier {
                     // The message is still arriving after its whole budget, so the peer is slower than the configured
                     // floor.
                     conn.receipt_due = 0;
@@ -184,10 +213,9 @@ impl<U> Reactor<U> {
                 if conn.recv_due > now {
                     live = true;
                 } else if let Some(ns) = idle.filter(|_| conn.recv_idle && conn.owes_reply()) {
-                    conn.recv_due = due(now, ns);
+                    conn.recv_due = due(restamp, ns);
                     live = true;
                 } else {
-                    conn.recv_timed_out = true;
                     cancel_recv = Some(conn.recv_op);
                 }
             }
@@ -196,15 +224,17 @@ impl<U> Reactor<U> {
                 if conn.send_due > now {
                     live = true;
                 } else {
-                    conn.send_timed_out = true;
                     cancel_send = true;
                 }
             }
+            // Set the flag only after the cancel is staged. Later sweeps skip a flagged connection.
             if let Some(op) = cancel_recv {
                 self.cancel_op(pack(op, slot, generation))?;
+                self.table.conn_mut(slot).recv_timed_out = true;
             }
             if cancel_send {
                 self.cancel_op(pack(Op::Send, slot, generation))?;
+                self.table.conn_mut(slot).send_timed_out = true;
             }
         }
         if live {
