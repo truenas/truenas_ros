@@ -358,6 +358,10 @@ mod fs_files;
 #[path = "net_server/fs_chain.rs"]
 mod fs_chain;
 
+#[cfg(feature = "uring-fs")]
+#[path = "net_server/file_reply.rs"]
+mod file_reply;
+
 // The helpers it shares with `fs_files` run no ring under loom.
 #[cfg(all(feature = "uring-fs", not(loom)))]
 #[path = "net_server/write_lane.rs"]

@@ -85,8 +85,9 @@ impl<U> Reactor<U> {
         if clock.is_some() { self.arm_sweep() } else { Ok(()) }
     }
 
-    /// Stamp the deadline of the send that was just armed. When a cancelled send had made progress, it is re-armed from
-    /// where it stopped and gets a fresh deadline. A peer that reads slowly but steadily is therefore never cut off.
+    /// Stamp the deadline of the send that was just armed. A send that its clock cut short is re-armed from where it
+    /// stopped with a fresh deadline if, on TCP, the peer acknowledged data since the last cut (`on_send_probe`).
+    /// Elsewhere it is re-armed if it copied bytes.
     #[inline(always)]
     pub(super) fn stamp_send(&mut self, slot: u32) -> errno::Result<()> {
         let Some(ns) = self.clocks.send else {

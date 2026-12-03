@@ -70,9 +70,10 @@ pub struct ServerConfig {
     /// deployment runs. Default `uring_fs::core::OFFLOAD_FLOOR`.
     #[cfg(feature = "uring-fs")]
     pub fs_offload_floor: usize,
-    /// Ceiling the offload pool grows to when every worker is blocked, so one stalled walk does not hold up the rest.
-    /// Per ring. Workers spawn on demand and retire when idle, so size it to how many blocked operations one ring
-    /// should absorb before they queue, not to request volume. Default `uring_fs::core::OFFLOAD_CEILING`.
+    /// Ceiling the offload pool grows to when its running jobs pass the stall threshold, so one stalled walk does not
+    /// hold up the rest. Per ring. The threshold reads elapsed time, so CPU-bound jobs grow the pool as blocked ones
+    /// do. Workers spawn on demand and retire when idle. Size it to how many such operations one ring should absorb
+    /// before they queue, not to request volume. Default `uring_fs::core::OFFLOAD_CEILING`.
     #[cfg(feature = "uring-fs")]
     pub fs_offload_ceiling: usize,
     /// Warm floor of the lookup lane, each ring's second offload pool, for jobs that wait on another machine
@@ -121,8 +122,8 @@ pub struct ServerConfig {
     /// Draw receive buffers from a registered provided-buffer ring (`true`, the default), or have every connection own
     /// its receive buffer.
     ///
-    /// The kernel picks a pooled buffer at completion, so a connection holds one only while a message arrives and
-    /// buffer memory scales with arrivals rather than with [`pool_size`](ServerConfig::pool_size). At rest
+    /// The kernel keeps a pooled buffer only once data arrives, so a connection holds one only while a message arrives
+    /// and buffer memory scales with arrivals rather than with [`pool_size`](ServerConfig::pool_size). At rest
     /// [`recv_bufs_lent`](super::ServerStats::recv_bufs_lent) settles to zero. A message that outgrows its buffer moves
     /// to owned storage, and a kernel without provided-buffer rings gets owned buffers rather than a bind failure.
     pub recv_pool: bool,
@@ -149,9 +150,14 @@ pub struct ServerConfig {
     pub buf_pool_initial_bytes: usize,
     /// The most storage one growth step adds to a ring; a step otherwise doubles it. Default 16 MiB.
     pub buf_pool_max_step_bytes: usize,
-    /// The most storage each ring may hold, per reactor. At the cap a receive parks or falls back to an owned buffer
-    /// ([`recv_shortage_retry`](ServerConfig::recv_shortage_retry)) and a file-body read uses an owned buffer, so a
-    /// handler holding windows must fit its share. `None` (the default): no cap below the demand.
+    /// The most storage each ring may hold, per reactor. At the cap a receive that finds every buffer lent parks or
+    /// falls back to an owned buffer ([`recv_shortage_retry`](ServerConfig::recv_shortage_retry)) and a file-body read
+    /// uses an owned buffer, so a handler holding windows must fit its share. A read that stops partway through a
+    /// message keeps its buffer while the pool still counts it as free. When such reads hold every buffer under the
+    /// cap, the other reads on the ring fail and are issued again at once. No request is read until a held buffer comes
+    /// back, and the ring keeps a CPU busy meanwhile. A cap therefore wants
+    /// [`max_receipt_time`](ServerConfig::max_receipt_time) set so that such reads end. `None` (the default): no cap
+    /// below the demand.
     pub buf_pool_max_bytes: Option<usize>,
     /// The bytes of body pool storage a ring may hold, as
     /// [`BodyRecycler::held`](crate::net::server::BodyRecycler::held) counts them with the consumer's own figure,
@@ -169,13 +175,14 @@ pub struct ServerConfig {
     /// [`send_timeout`](ServerConfig::send_timeout) and [`max_send_backlog`](ServerConfig::max_send_backlog) do not
     /// close a slow reader.
     pub held_cap: Option<usize>,
-    /// How a read answers a buffer pool that is genuinely exhausted, at its registered bound with every buffer lent.
-    /// `Some(backoff)` (the default, 10 ms) parks the read and retries it a `backoff` later on a kernel `TIMEOUT`, so
-    /// TCP pushes back on the peer and pool memory stays at its bound. `None` reads into a buffer the connection owns,
-    /// which keeps every connection moving at the cost of allocation that scales with the spike.
+    /// How a read answers a buffer pool that is genuinely exhausted, with every buffer lent and no more to be had at
+    /// its registered bound or from the allocator. `Some(backoff)` (the default, 10 ms) parks the read and retries it a
+    /// `backoff` later on a kernel `TIMEOUT`, so TCP pushes back on the peer and pool memory stays at its bound. `None`
+    /// reads into a buffer the connection owns, which keeps every connection moving at the cost of allocation that
+    /// scales with the spike.
     ///
-    /// Ordinary shortage under the bound grows the pool and re-arms at once either way, so only claims held past their
-    /// message, such as a pipelined ingest handler's floating writes, can reach this.
+    /// Ordinary shortage under the bound grows the pool and re-arms at once either way. Only claims held past their
+    /// message, such as a pipelined ingest handler's floating writes, or an allocation failure can reach this.
     pub recv_shortage_retry: Option<Duration>,
     /// `listen(2)` backlog.
     pub backlog: i32,
@@ -195,7 +202,9 @@ pub struct ServerConfig {
     /// sends a length prefix and then stalls, which `idle_timeout` does not cover. Any progress buys one more period,
     /// so this checks that the peer is still there and is not a rate floor (see `max_receipt_time`). It bounds receipt
     /// only, never handling, so a request offloaded with [`Response::Defer`] may run as long as it likes. The sweep
-    /// reads this clock (see `idle_timeout`). `None` (the default) never times a request out.
+    /// reads this clock (see `idle_timeout`). `None` (the default) never times a request out. Without it a peer that
+    /// starts a message and then stops holds its pool slot until `max_receipt_time` closes it. With that unset too
+    /// nothing closes it because `idle_timeout` does not apply while a message is under way.
     pub request_timeout: Option<Duration>,
     /// If set, close a connection that has not finished receiving the message it started within this long. The clock
     /// runs from a message's first byte to its delivery, and progress never restarts it. That makes it the rate floor
@@ -208,6 +217,11 @@ pub struct ServerConfig {
     /// that each send one byte per `request_timeout` can hold every slot, because a slot is taken at accept, before any
     /// authentication. It must exceed `request_timeout`.
     ///
+    /// The budget keeps running while a read waits for a buffer of an exhausted pool
+    /// ([`recv_shortage_retry`](ServerConfig::recv_shortage_retry)). The server's own shortage can therefore spend it
+    /// and close the peer as a receipt timeout. A read held at [`held_cap`](ServerConfig::held_cap) gets a new budget
+    /// instead because that wait happens only once for each message.
+    ///
     /// [`Response::Defer`]: super::Response::Defer
     pub max_receipt_time: Option<Duration>,
     /// Maximum requests in flight per connection before read-ahead pauses. `1` (the default) answers each request
@@ -217,7 +231,10 @@ pub struct ServerConfig {
     pub max_in_flight_requests: usize,
     /// If set, close a connection whose send makes no progress for this long. The sweep reads this clock (see
     /// `idle_timeout`). Without it, a peer that stops reading holds its slot until shutdown, because TCP zero-window
-    /// probing never gives up. Progress resets the clock. `None` (the default) never times sends out. See also
+    /// probing never gives up. Progress is data that the peer acknowledged since the clock last cut a send. On TCP a
+    /// peer that stops reading is therefore closed within two periods after it stops. On a unix socket the kernel
+    /// cannot report what the peer acknowledged, and on kTLS its count includes bytes that the sends never handed over.
+    /// There a cut send resumes while it still copies bytes. `None` (the default) never times sends out. See also
     /// `tcp_user_timeout`.
     pub send_timeout: Option<Duration>,
     /// If set, shed a kTLS connection whose handshake has not completed within this long. The slot is parked across the
@@ -520,7 +537,8 @@ impl ServerConfig {
             ("keepalive", self.keepalive),
             ("tcp_user_timeout", self.tcp_user_timeout),
         ] {
-            // A zero clock lets the sweep cancel an op as soon as it is armed.
+            // A zero duration is a bound that nothing can meet. For `request_timeout`, `max_receipt_time` and
+            // `send_timeout` the sweep would also cancel an op as soon as it is armed.
             if matches!(d, Some(d) if d.is_zero()) {
                 return Err(Error::Validation(format!("{name} must be non-zero")));
             }

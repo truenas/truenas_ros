@@ -123,6 +123,13 @@ fn a_redelivery_does_not_take_the_read_ahead_frame() {
                 }
                 // The redelivery: an empty frame, whatever the pump has recorded for the request behind it.
                 1 => {
+                    // The body is clamped to what is buffered. Only the header can show a frame that the redelivery
+                    // should not have.
+                    assert!(
+                        req.header.is_empty(),
+                        "a redelivery took the next request's header, got {} bytes",
+                        req.header.len()
+                    );
                     assert!(
                         req.body.is_empty(),
                         "a redelivery must see an empty frame, got {} bytes",

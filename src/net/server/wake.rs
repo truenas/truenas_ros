@@ -153,10 +153,7 @@ impl<U, AcceptFn, HeaderFn, BodyFn> Server<U, AcceptFn, HeaderFn, BodyFn> {
 
         // Grace-period deadline (a standalone TIMEOUT op).
         let ms = self.core.engine.shared.graceful_requested().unwrap_or(0).max(1);
-        self.core.pads.deadline = KernelTimespec {
-            tv_sec: (ms / 1000) as i64,
-            tv_nsec: ((ms % 1000) * 1_000_000) as i64,
-        };
+        self.core.pads.deadline = KernelTimespec::relative(std::time::Duration::from_millis(ms));
         let ts = std::ptr::addr_of!(self.core.pads.deadline) as u64;
         self.core.stage(pack(Op::Deadline, 0, 0), move |sqe| {
             sqe.opcode = IORING_OP_TIMEOUT;

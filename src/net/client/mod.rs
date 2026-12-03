@@ -260,6 +260,7 @@ where
             }
             Some(op @ (Op::RecvHeader | Op::RecvBody)) => self.on_recv(slot, generation, cqe.res, op)?,
             Some(Op::Send) => self.on_send(slot, generation, cqe.res)?,
+            Some(Op::SendProbe) => self.core.on_send_probe(slot, generation, cqe.res)?,
             Some(Op::Close) => self.on_closed(slot)?,
             Some(Op::Shutdown) => self.core.on_shutdown(slot, generation)?,
             Some(Op::FdInstall) => self.on_fd_install(slot, generation, cqe.res)?,

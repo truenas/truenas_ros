@@ -1132,7 +1132,8 @@ mod owned_write_tests;
 pub(crate) enum PumpDest {
     /// A buffer this side supplies and gets back on the completion.
     Owned(Vec<u8>),
-    /// A registered buffer group; the kernel picks one at completion and names it in `IORING_CQE_F_BUFFER`.
+    /// A registered buffer group. The kernel picks a buffer from it when it issues the read and names it in the
+    /// completion (`IORING_CQE_F_BUFFER`).
     Group(u16),
 }
 

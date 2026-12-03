@@ -55,6 +55,9 @@ reasoning lives.
 - Bound a body's range in `begin_file_reply` and never in the submit path.
 - A second `ReplyFile` queues behind the first instead of closing the
   connection.
+- The head of a file body of at most 64 KiB that fits one read waits for that
+  read so that both leave in one send (`HEAD_WAIT_MAX`). A read that does not
+  go out does not hold the head back (`install_file_reply`).
 - A full op table parks a body read and refuses a handler op with a marked
   `EBUSY`. Leased writes are refused rather than parked.
 - Count both kinds of retiring wall-clock slot (`WallClock`).
@@ -69,6 +72,9 @@ reasoning lives.
 
 - Never gate a submit on a free buffer count. Handle a shortage only at
   `-ENOBUFS` (`recv_buffer_shortage`, `on_pump_read`).
+- The first recv shortage of a loop turn grows the pool even when buffers
+  look free (`BufPool::grow_recv`). Buffers that earlier completions in the
+  same batch gave back hide the shortage.
 - `post` never writes `resv` because entry zero's `resv` is the ring tail.
 - A completion with `IORING_CQE_F_BUFFER` returns its buffer on every path
   (`requeue_body_bid`).
@@ -98,6 +104,11 @@ reasoning lives.
   delivery from the wire. A read that waited at `held_cap` gets a new budget
   when it continues.
 - `validate` refuses `max_receipt_time <= request_timeout`.
+- A send that its clock cut short resumes only if the peer acknowledged data
+  since the last cut (`on_send_probe`). Bytes that the local socket took do
+  not count. A send that finishes in time clears the last cut. On kTLS and
+  unix sockets the probe cannot answer, and a cut send resumes while it copies
+  bytes.
 - `close_conn` must cancel every standalone timer. Today the only one is
   `RecvRetry`.
 - A redelivery owns neither the frame nor the budget (`Delivery`).
@@ -259,5 +270,6 @@ done
 
 - A lone ring-setup `ENOMEM` under `REQUIRE_IO_URING` comes from the machine.
   Run the test again before you believe it.
-- CI also runs `miri.yml`. A new Miri test needs a bump to `MIRI_TESTS`. A new
-  loom model needs a bump to `MODELS`.
+- CI also runs `miri.yml`. A new Miri test needs a bump to `MIRI_TESTS`, or to
+  `MIRI_HTTP_TESTS` for a test under `http::protocol::`. A new loom model needs
+  a bump to `MODELS`.

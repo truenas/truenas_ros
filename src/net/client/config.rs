@@ -56,7 +56,9 @@ pub struct ClientConfig {
     /// so set both against a hostile server.
     pub response_timeout: Option<Duration>,
     /// If set, close a connection whose in-flight send makes no progress for this long (a peer that stopped reading).
-    /// `None` (the default) never times sends out.
+    /// Progress is data that the peer acknowledged since the clock last cut a send. On a unix socket or kTLS that count
+    /// is not available, and a cut send resumes while it still copies bytes. `None` (the default) never times sends
+    /// out.
     pub send_timeout: Option<Duration>,
     /// If set, close a connection left idle for longer than this, reclaiming its slot. "Idle" includes a connection
     /// awaiting a reply whose first byte has not arrived. `None` (the default) keeps idle connections open.
@@ -139,7 +141,6 @@ impl ClientConfig {
     pub(super) fn to_core(self) -> CoreConfig {
         CoreConfig {
             max_request_bytes: self.max_reply_bytes,
-            // A client reads replies to its own requests, so it reads exactly what its framer asks for.
             body_placement_threshold: self.body_placement_threshold,
             max_send_coalesce: self.max_send_coalesce,
             max_send_backlog: self.max_send_backlog,

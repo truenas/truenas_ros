@@ -87,10 +87,7 @@ impl FsCore {
         // is not a `LINK_TIMEOUT`). The two-slot charge was checked before the open's pop, so this pop cannot fail.
         if let Some(after) = deadline {
             let guard_slot = self.pop_op().expect("reserved before the open's pop");
-            let ts = Box::new(KernelTimespec {
-                tv_sec: i64::try_from(after.as_secs()).unwrap_or(i64::MAX),
-                tv_nsec: i64::from(after.subsec_nanos()),
-            });
+            let ts = Box::new(KernelTimespec::relative(after));
             let ts_ptr = std::ptr::addr_of!(*ts) as u64;
             let gentry = &mut self.ops[guard_slot as usize];
             let ggen32 = gentry.generation as u32;
@@ -481,10 +478,10 @@ impl FsCore {
     /// body).
     ///
     /// `dest` is a buffer this side supplies, arriving empty with `capacity() >= want`, or a group id to let the kernel
-    /// pick one from a registered ring at completion. No personality is stamped, so the read runs as the ring's own
-    /// credentials, since the access was decided at the file's open. A failure is returned (`EBUSY` on a full op table,
-    /// or the staging error), as there is no callback to report it, and a dropped pump read would strand its connection
-    /// mid-body.
+    /// pick one from a registered ring when it issues the read. No personality is stamped, so the read runs as the
+    /// ring's own credentials, since the access was decided at the file's open. A failure is returned (`EBUSY` on a
+    /// full op table, or the staging error), as there is no callback to report it, and a dropped pump read would strand
+    /// its connection mid-body.
     ///
     /// `IORING_OP_READV` carries `buffer_select` (`io_uring/opdef.c`) with a single iovec, since
     /// `io_iov_buffer_select_prep` answers `-EINVAL` above one (`io_uring/rw.c`). The kernel reads that iovec for its
@@ -634,12 +631,7 @@ impl FsCore {
         };
         let waiter = self.park(op_slot, waiter);
 
-        // Saturating, as every Duration-to-timespec conversion in the crate is. `timespec64_valid` only refuses a bad
-        // `tv_nsec` (`__io_timeout_prep`, `io_uring/timeout.c`), so a clamped `i64::MAX` is effectively forever.
-        let ts = Box::new(KernelTimespec {
-            tv_sec: i64::try_from(after.as_secs()).unwrap_or(i64::MAX),
-            tv_nsec: i64::from(after.subsec_nanos()),
-        });
+        let ts = Box::new(KernelTimespec::relative(after));
         let addr = std::ptr::addr_of!(*ts) as u64;
         let entry = &mut self.ops[op_slot as usize];
         let gen32 = entry.generation as u32;

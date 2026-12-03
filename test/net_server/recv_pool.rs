@@ -375,7 +375,7 @@ fn a_placed_body_never_takes_a_pool_buffer() {
 /// A burst of file bodies wider than the ring's current buffer count must grow the ring and serve every one - never
 /// shed.
 ///
-/// The kernel picks a provided buffer when the read completes, so a burst can outrun what is posted and the shortage
+/// The kernel picks a provided buffer when it issues the read, so a burst can outrun what is posted and the shortage
 /// arrives as `-ENOBUFS` on the pump read's completion. That is pressure, not a failed read, so the ring grows, or the
 /// read is reissued with an owned buffer when it cannot. The barrier fires every request in the same instant against a
 /// ring that starts with fewer buffers than their first reads want.
@@ -639,4 +639,73 @@ fn a_truncated_body_close_returns_its_buffer() {
     let s = client.join().expect("client thread");
     assert!(s.recv_bufs_total > 0, "no ring registered: {s:?}");
     assert_eq!(s.recv_bufs_lent, 0, "buffers outstanding: {s:?}");
+}
+
+/// A load that delivers each request in one read gives each pool buffer back within the completion that took it.
+#[test]
+fn a_request_response_load_settles_the_recv_pool_near_the_connection_count() {
+    use std::sync::Barrier;
+    const CONNS: usize = 64;
+    const ROUNDS: usize = 200;
+    const REPLY: &[u8] = b"0123456789abcdef";
+    let cfg = ServerConfig {
+        pool_size: 2 * CONNS as u32,
+        max_request_bytes: 4096,
+        recv_buffer_bytes: 4096,
+        body_placement_threshold: None,
+        buf_pool_initial_bytes: 0,
+        ..ServerConfig::default()
+    };
+    let proto = Protocol {
+        accept: |_: Incoming<'_>| Some(()),
+        header: lsp_header,
+        body: |_req: Request<'_, ()>| Response::Reply(REPLY.to_vec()),
+    };
+    let addr = ServerAddr::Tcp("127.0.0.1:0".parse::<SocketAddrV4>().unwrap());
+    let mut server = match Server::with_config([addr], cfg, proto) {
+        Ok(s) => s,
+        Err(e) if should_skip(&e) => return,
+        Err(e) => panic!("bind: {e}"),
+    };
+    let ServerAddr::Tcp(v4) = server.local_addrs().remove(0) else {
+        panic!("expected Tcp");
+    };
+    let stats = server.stats_handle();
+    let stop = server.shutdown_handle();
+    let client = thread::spawn(move || {
+        let _stop = ShutdownOnDrop(stop);
+        let start = Arc::new(Barrier::new(CONNS));
+        let clients: Vec<_> = (0..CONNS)
+            .map(|_| {
+                let start = Arc::clone(&start);
+                thread::spawn(move || {
+                    let mut s = connect_tcp(v4).expect("connect");
+                    let mut got = [0u8; REPLY.len()];
+                    start.wait();
+                    for _ in 0..ROUNDS {
+                        s.write_all(b"Content-Length: 5\r\n\r\nhello").expect("request");
+                        s.read_exact(&mut got).expect("reply");
+                    }
+                })
+            })
+            .collect();
+        for c in clients {
+            c.join().expect("client");
+        }
+    });
+    server.serve_forever().expect("serve_forever");
+    client.join().expect("client thread");
+    let s = stats.snapshot();
+    assert_eq!(s.requests, (CONNS * ROUNDS) as u64, "every request was answered");
+    assert!(
+        s.recv_bufs_total as usize <= 2 * CONNS,
+        "the pool grew to {} buffers for {CONNS} connections",
+        s.recv_bufs_total
+    );
+    assert!(
+        s.buf_shortages < (CONNS * ROUNDS / 10) as u64,
+        "{} failed reads for {} requests: the pool stopped growing",
+        s.buf_shortages,
+        CONNS * ROUNDS
+    );
 }

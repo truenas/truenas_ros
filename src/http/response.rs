@@ -243,8 +243,8 @@ impl HttpResponse {
     /// chunks (`ServerConfig::fs_body_chunk`) rather than buffered. A range is an `offset` and `len`.
     ///
     /// `len` IS the `Content-Length`. Reads are clamped to it, so growth mid-send is invisible, and a file that shrinks
-    /// below it closes the connection mid-body ([`CloseReason`](crate::net::server::CloseReason)
-    /// `::FileBodyTruncated`). On a HEAD the length is declared
+    /// below it closes the connection ([`CloseReason`](crate::net::server::CloseReason) `::FileBodyTruncated`). A body
+    /// small enough for its head to wait for that read sends nothing at all. On a HEAD the length is declared
     /// ([`head_content_length`](HttpResponse::head_content_length) still overrides it) and no read is issued, and on a
     /// bodyless status (1xx/204/304) the handle is dropped unread. This and [`body`](HttpResponse::body) set the same
     /// slot, and the last call wins.

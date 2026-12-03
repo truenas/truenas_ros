@@ -148,6 +148,12 @@ impl<U> Reactor<U> {
         }
         if res <= 0 {
             let reason = self.send_close_reason(res, fired);
+            // A cut that copied nothing asks the probe too, because a blocked send wakes only once about half the send
+            // buffer is free, and a peer that reads less than that per period still acknowledges data.
+            if matches!(reason, CloseReason::SendTimeout) && !self.table.conn(slot).is_ktls() {
+                self.probe_send(slot, generation, true)?;
+                return Ok(SendStep::Done);
+            }
             self.close_conn(slot, generation, reason)?;
             return Ok(SendStep::Done);
         }
@@ -156,6 +162,10 @@ impl<U> Reactor<U> {
         // Retire the PDUs the gather flushed: replies free read-ahead slots (pushes don't participate in the cap).
         let progress = {
             let conn = self.table.conn_mut(slot);
+            conn.sent_total = conn.sent_total.wrapping_add(res as u64);
+            if !fired {
+                conn.send_acked_mark = None;
+            }
             let progress = conn.advance_sent(res as usize);
             conn.outstanding = conn.outstanding.saturating_sub(progress.replies);
             progress
@@ -175,6 +185,13 @@ impl<U> Reactor<U> {
             self.mark_buf_stats();
         }
         if progress.armed_remaining > 0 {
+            // On kTLS the count is plaintext while `SIOCOUTQ` counts the TCP stream, which also carries the record
+            // framing and the handshake (`tcp_ioctl`, `net/ipv4/tcp.c`). The difference does not show what the peer
+            // acknowledged. A cut kTLS send therefore resumes on the bytes it copied.
+            if fired && !self.table.conn(slot).is_ktls() {
+                self.probe_send(slot, generation, false)?;
+                return Ok(SendStep::Done);
+            }
             // Under WAITALL a short send happens on a mid-flight error or a > 2 GiB gather (the kernel clamps every op
             // at `MAX_RW_COUNT`, and `send_single` clamps its SQE length to match); the re-submit - re-armed from the
             // cursor - continues the tail or surfaces the error as a close.
@@ -207,6 +224,52 @@ impl<U> Reactor<U> {
         }
         // With a recv in flight, `pump_gate` would stop the pump at once, so there is nothing to pump for.
         Ok(if recving { SendStep::Done } else { SendStep::Pump })
+    }
+
+    /// Ask the kernel how much of this connection's output the peer has not acknowledged (`SIOCOUTQ`). The bytes a send
+    /// that its clock cut short still copied are no sign that the peer reads, because the local queue keeps taking
+    /// bytes after the peer stops. The send stays in flight with its clock off until
+    /// [`on_send_probe`](Self::on_send_probe) answers.
+    fn probe_send(&mut self, slot: u32, generation: u32, copied_nothing: bool) -> errno::Result<()> {
+        self.stage(pack(Op::SendProbe, slot, generation), move |sqe| {
+            sqe.opcode = IORING_OP_URING_CMD;
+            // The command lives in the low half of `off_addr2`.
+            sqe.off_addr2 = u64::from(SOCKET_URING_OP_SIOCOUTQ);
+            sqe.fd = slot as i32;
+            sqe.flags = IOSQE_FIXED_FILE;
+        })?;
+        let conn = self.table.conn_mut(slot);
+        conn.sending = true;
+        conn.send_due = 0;
+        conn.send_cut_empty = copied_nothing;
+        conn.ops += 1;
+        Ok(())
+    }
+
+    /// Resume or close a send that its clock cut short. The peer has acknowledged `sent_total - res` bytes. A count
+    /// that has not grown since the clock last cut a send means the peer took nothing for a whole period. A failed
+    /// probe resumes a send that copied bytes and closes one that copied nothing.
+    pub(crate) fn on_send_probe(&mut self, slot: u32, generation: u32, res: i32) -> errno::Result<()> {
+        let Some(conn) = self.table.conn_at_cqe_mut(slot, generation) else {
+            return Ok(());
+        };
+        conn.sending = false;
+        conn.ops -= 1;
+        if conn.closing {
+            self.closing_op_done(slot)?;
+            return Ok(());
+        }
+        if let Ok(queued) = u64::try_from(res) {
+            let acked = conn.sent_total.saturating_sub(queued);
+            if conn.send_acked_mark.is_some_and(|mark| acked <= mark) {
+                return self.close_conn(slot, generation, CloseReason::SendTimeout);
+            }
+            conn.send_acked_mark = Some(acked);
+        } else if conn.send_cut_empty {
+            // Without an answer only copied bytes show progress, and this cut copied none.
+            return self.close_conn(slot, generation, CloseReason::SendTimeout);
+        }
+        self.submit_send(slot, generation)
     }
 
     /// The loop-top gate of the role pump. Returns [`Gate::Stop`], after performing any close itself, or
