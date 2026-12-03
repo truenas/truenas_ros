@@ -598,6 +598,7 @@ where
             // What this turn gave back may let what the cap holds back go on, the reads and the consumer's turns, in
             // the order they came.
             self.redrive_held_reads()?;
+            self.core.end_buf_turn();
             self.core.publish_buf_stats();
             // A drain's quiescence, re-read where everything that can reach it has already run. `reclaim_slot` is
             // edge-triggered on connections and cannot see a task retire; see `maybe_finish_drain`. Inert unless
@@ -686,6 +687,7 @@ where
             Some(Op::Wake) => self.on_wake()?,
             Some(op @ (Op::RecvHeader | Op::RecvBody)) => self.on_recv(slot, generation, cqe.res, cqe.flags, op)?,
             Some(Op::Send) => self.on_send(slot, generation, cqe.res)?,
+            Some(Op::SendProbe) => self.core.on_send_probe(slot, generation, cqe.res)?,
             Some(Op::Close) => self.core.on_closed(slot)?,
             // The graceful-shutdown grace period expired (or the op was cancelled at teardown): if still draining,
             // escalate to a hard stop - `serve_forever`'s drain cancels whatever remains.

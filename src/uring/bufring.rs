@@ -1,8 +1,10 @@
-//! A registered **provided-buffer ring**: buffers the kernel picks from at completion time, rather than an address each
-//! SQE names.
+//! A registered **provided-buffer ring**: buffers the kernel picks from when it issues a read, rather than an address
+//! each SQE names.
 //!
-//! An op, not a connection, holds a buffer. It is taken when an op completes and released when its bytes have been
-//! consumed, so the pool is sized for concurrent transfers rather than for the connection table.
+//! An op, not a connection, holds a buffer. The pool counts it as taken when the op completes and released when its
+//! bytes have been consumed, so the pool is sized for concurrent transfers rather than for the connection table. The
+//! kernel picks the buffer earlier, when it issues the read. The pool's free count can therefore lag what the kernel
+//! sees ([`BufPool::grow_recv`]).
 //!
 //! # The ring is a conveyor, not a slab
 //!
@@ -24,8 +26,10 @@
 //! - `ring_entries` must be a power of two under 65536 (`io_uring/kbuf.c`).
 //! - A completion carries a buffer **iff** `IORING_CQE_F_BUFFER` is set in `cqe.flags`, with the id in the upper 16
 //!   bits. That flag is the whole rule for whether [`BufRing::release`] is owed.
-//! - A buffer cannot be **reserved**. The kernel picks one when the op completes (`io_ring_buffer_select`,
-//!   `io_uring/kbuf.c`), so shortage is reported as `-ENOBUFS` on the completion, the only place it can be answered.
+//! - A buffer cannot be **reserved**. The kernel picks one each time it issues a read that holds none and fails the
+//!   read with `-ENOBUFS` when the ring is empty (`io_recv_buf_select`, `io_uring/net.c`). A read that already holds a
+//!   buffer does not pick again (`io_do_buffer_select`, `io_uring/kbuf.h`). That lets a partial read keep its buffer. A
+//!   shortage is therefore only seen on a completion.
 
 use crate::errno::{self, Errno};
 use crate::uring::page_size;
@@ -99,6 +103,9 @@ pub(crate) struct BufRing {
     /// same-sized buffer usually returns the same address.
     #[cfg(test)]
     allocs: u64,
+    /// Test-only. Refuse every allocation as if memory had run out.
+    #[cfg(test)]
+    refuse_alloc: bool,
 }
 
 impl BufRing {
@@ -178,6 +185,8 @@ impl BufRing {
             ring_fd,
             #[cfg(test)]
             allocs: 0,
+            #[cfg(test)]
+            refuse_alloc: false,
         };
         br.set_target(initial.clamp(1, entries));
         Ok(br)
@@ -194,9 +203,14 @@ impl BufRing {
         // The only allocation site. An id keeps its storage, so re-posting a buffer back from `release` is a descriptor
         // write and nothing else.
         if self.bufs[i].is_none() {
-            // Fallible on purpose: a server under memory pressure should hold fewer buffers, not abort. `-ENOBUFS` then
-            // drops the connection back to owning one, which is the same fallback a pool at its ceiling takes.
+            // Fallible so that the pool holds fewer buffers rather than abort where an allocation can fail, as under an
+            // address-space limit. A shortage then takes the path of a pool at its limit. Under overcommit an
+            // allocation this size does not fail, and memory pressure kills the process instead.
             // Not zeroed: every reader stops at the bytes the kernel wrote.
+            #[cfg(test)]
+            if self.refuse_alloc {
+                return false;
+            }
             let mut buf = Vec::<std::mem::MaybeUninit<u8>>::new();
             if buf.try_reserve_exact(self.buf_len).is_err() {
                 return false;
@@ -262,7 +276,10 @@ impl BufRing {
             let Some(bid) = self.absent_id() else { break };
             if !self.post(bid) {
                 self.absent.push(bid);
-                break; // out of memory: hold what we have
+                // Out of memory. Hold what we have and aim the target at it, because `at_limit` reads the target as the
+                // pool's size and a target left above it would refuse every later step.
+                self.target = self.allocated().max(1);
+                break;
             }
             posted_any = true;
         }
@@ -505,6 +522,11 @@ pub(crate) struct BufPool {
     idle_rounds: u8,
     /// When the last observation that counted was made: a loan seen, or an idle round taken.
     marked: Instant,
+    /// Whether [`grow_recv`](Self::grow_recv) or [`grow_ahead`](Self::grow_ahead) has taken this loop turn's step while
+    /// buffers still looked free. A turn takes at most one such step. Once the free count reaches zero,
+    /// [`grow`](Self::grow) steps for each shortage as before. Only `grow_recv` reads the flag. The reactor clears it
+    /// through [`end_turn`](Self::end_turn) for the recv pool alone.
+    turn_stepped: bool,
 }
 
 impl BufPool {
@@ -527,13 +549,14 @@ impl BufPool {
             max_step: buffers(sizing.max_step_bytes).max(1),
             idle_rounds: 0,
             marked: Instant::now(),
+            turn_stepped: false,
         })
     }
 
     /// The group to stamp into an op's `sqe.buf_group`.
     ///
-    /// Nothing is checked here, since a provided buffer cannot be reserved at submit time and the kernel answers a
-    /// full pool with `-ENOBUFS`.
+    /// Nothing is checked here, since a provided buffer cannot be reserved at submit time and the kernel answers an
+    /// empty ring with `-ENOBUFS`.
     pub(crate) fn bgid(&self) -> u16 {
         self.ring.bgid()
     }
@@ -572,6 +595,8 @@ impl BufPool {
         }
         self.idle_rounds = 0;
         self.ring.set_target(self.stepped(base));
+        // A recv shortage later in this turn rides this step (`grow_recv`).
+        self.turn_stepped = true;
     }
 
     /// `base` doubled, but by at most `max_step` buffers and never past the limit.
@@ -609,9 +634,6 @@ impl BufPool {
     /// answers them all, so growing per completion would be 2^N for one batch. The same check keeps a pool at its
     /// ceiling that still holds free buffers from reporting failure, which would demote the connection to owned buffers
     /// for good (`set_recv_owned` is one-way).
-    ///
-    /// The step is measured from the larger of target and allocated, since an idle stretch may have lowered the target
-    /// below the buffers still lent, and doubling the target would then add nothing.
     pub(crate) fn grow(&mut self, armed: u32) -> bool {
         self.idle_rounds = 0;
         // `free` records a pick only at its completion. A selecting read punted to io-wq holds its buffer for the whole
@@ -620,13 +642,53 @@ impl BufPool {
         if u32::from(self.ring.free()) > armed {
             return true;
         }
-        let allocated = self.ring.allocated();
-        let base = self.ring.target().max(allocated);
-        if base >= self.limit {
+        self.step()
+    }
+
+    /// [`grow`](Self::grow) for a socket recv, whose free count can be stale.
+    ///
+    /// The free count misses a shortage because the reactor reads it after earlier completions of the same batch have
+    /// given their buffers back. [`grow_ahead`](Self::grow_ahead) never fires for a load that delivers each request in
+    /// one read because such a load never holds many buffers lent. The first shortage of a loop turn that has not yet
+    /// taken a step therefore takes one even when buffers look free. The reactor calls [`end_turn`](Self::end_turn)
+    /// after each batch.
+    ///
+    /// At the limit this answers as [`grow`](Self::grow) does because a step can add nothing there. A half-received
+    /// `MSG_WAITALL` read keeps its buffer while the free count still shows it as free. The kernel marks it
+    /// `REQ_F_BL_NO_RECYCLE` and retries it without a completion (`io_net_kbuf_recyle`, `io_uring/net.c`). A capped
+    /// pool that such reads fill therefore keeps re-arming reads that fail again. Parking every shortage at the limit
+    /// would stop that but would also park the stale shortages that reap order makes.
+    pub(crate) fn grow_recv(&mut self) -> bool {
+        if self.at_limit() || std::mem::replace(&mut self.turn_stepped, true) {
+            return self.grow(0);
+        }
+        self.idle_rounds = 0;
+        // A step that an allocation failure refused leaves the free count to answer, as `grow` would.
+        self.step() || self.ring.free() > 0
+    }
+
+    /// Whether the pool already holds or targets as many buffers as it may.
+    fn at_limit(&self) -> bool {
+        self.ring.target().max(self.ring.allocated()) >= self.limit
+    }
+
+    /// Add a step of buffers and say whether any were added.
+    ///
+    /// The step is measured from the larger of target and allocated because an idle stretch can lower the target below
+    /// the buffers still lent. Doubling that target would add nothing.
+    fn step(&mut self) -> bool {
+        if self.at_limit() {
             return false;
         }
+        let allocated = self.ring.allocated();
+        let base = self.ring.target().max(allocated);
         self.ring.set_target(self.stepped(base));
         self.ring.allocated() > allocated
+    }
+
+    /// Close a loop turn so that the next turn's first recv shortage can take a step ([`grow_recv`](Self::grow_recv)).
+    pub(crate) fn end_turn(&mut self) {
+        self.turn_stepped = false;
     }
 
     /// Lower what the pool is trying to hold, once it has been idle for long enough. Halving, to match the growth.

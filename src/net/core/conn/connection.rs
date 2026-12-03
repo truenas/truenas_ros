@@ -52,6 +52,9 @@ impl<U> Connection<U> {
             recv_op: Op::RecvHeader,
             recv_timed_out: false,
             send_timed_out: false,
+            sent_total: 0,
+            send_acked_mark: None,
+            send_cut_empty: false,
             recv_retry_armed: false,
             #[cfg(feature = "net-server")]
             receipt_due: 0,
@@ -607,8 +610,8 @@ impl<U> Connection<U> {
     /// Claim this connection's share of the ring for one more chunk.
     ///
     /// `false` when it already holds [`FILE_TAIL_BUFS`] - one being read into, the rest queued or sending. The read
-    /// then waits for a flush, and that wait is the body's memory bound. Nothing is allocated here: the buffer comes
-    /// from the reactor's ring, chosen by the kernel when the read completes.
+    /// then waits for a flush, and that wait is the body's memory bound. Nothing is allocated here. The kernel takes
+    /// the buffer from the reactor's ring when it issues the read.
     #[cfg(all(feature = "net-server", feature = "uring-fs"))]
     pub(crate) fn tail_claim_chunk(&mut self) -> bool {
         if self.file_tail.is_none() || self.chunk_out >= FILE_TAIL_BUFS {

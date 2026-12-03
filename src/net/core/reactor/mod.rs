@@ -105,9 +105,9 @@ pub(crate) struct Reactor<U> {
     pub(crate) has_fs_pool: bool,
     /// Recv buffers drawn from a registered ring rather than owned per connection.
     ///
-    /// A provided-buffer ring and not a free list, since `IOSQE_BUFFER_SELECT` has the kernel pick at completion, so a
-    /// keep-alive connection parked on an idle recv holds nothing. Declared after `table` so connections drop first,
-    /// since a claim points into this pool's storage.
+    /// A provided-buffer ring and not a free list, since `IOSQE_BUFFER_SELECT` has the kernel keep a buffer only once
+    /// data arrives, so a keep-alive connection parked on an idle recv holds nothing. Declared after `table` so
+    /// connections drop first, since a claim points into this pool's storage.
     #[cfg(feature = "net-server")]
     pub(crate) recv_bufs: Option<BufPool>,
     /// Ring-owned storage for placed and promoted request bodies - the recv-side sibling of the chunk ring's rule that

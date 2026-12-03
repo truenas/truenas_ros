@@ -498,7 +498,7 @@ fn a_message_on_storage_of_its_own_waits_at_the_cap() {
 
 /// A reply given to `Deferred::reply_recycled` counts from that call, before the loop has it, and stays counted once
 /// the loop queues it until it is sent, with no turn where neither side counts it. One that reaches no request leaves
-/// the count as it goes home, and an empty one goes as `Done` and adds nothing.
+/// the count as it goes home, and an empty one counts from the hand-off like any other.
 #[test]
 fn a_deferred_recycled_reply_counts_from_its_hand_off() {
     use std::cell::{OnceCell, RefCell};
@@ -585,7 +585,12 @@ fn a_deferred_recycled_reply_counts_from_its_hand_off() {
             }
             // An empty reply sends nothing, so the next reply is the probe's.
             send_framed(&mut s, b"empty")?;
-            assert_eq!(held(&mut s)?, 0, "the empty reply's storage was not given home");
+            // This checks the count. `recv_alloc` checks where the storage went.
+            assert_eq!(
+                held(&mut s)?,
+                0,
+                "the empty reply stayed counted after the loop took it"
+            );
             send_framed(&mut s, b"spill")?;
             let mut rest = Vec::new();
             s.read_to_end(&mut rest)?;

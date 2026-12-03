@@ -225,8 +225,9 @@ impl Deferred {
 
     /// As [`reply`](Self::reply), for bytes in storage claimed from the ring's body pool. Once sent, the storage goes
     /// back to the pool, as a [`SendBuf::recycled`](crate::net::server::SendBuf::recycled) segment's does in a reply
-    /// given inline. The reply counts in [`BodyRecycler::held`](crate::net::server::BodyRecycler::held) from this call,
-    /// before the loop has it. Consumes the handle.
+    /// given inline. The storage of an empty reply goes back although nothing is sent. The reply counts in
+    /// [`BodyRecycler::held`](crate::net::server::BodyRecycler::held) from this call, before the loop has it. Consumes
+    /// the handle.
     pub fn reply_recycled(mut self, bytes: Vec<u8>) {
         // Only the loop can return storage to the pool. An empty reply goes this way too. Add to `handed` before the
         // send. The loop must not subtract first.

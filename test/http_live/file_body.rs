@@ -274,10 +274,17 @@ fn http_file_body_refuses_a_wrapped_range() {
 /// as that does rather than severing a download mid-stream.
 ///
 /// Both slots are pinned here by reads on a FIFO that cannot complete until the client writes to it, which is what a
-/// handler fan-out looks like from the reply path. The object must still arrive whole.
+/// handler fan-out looks like from the reply path. The head must arrive while the body waits. The object must still
+/// arrive whole. The two sizes are a body larger than one chunk and one that fits a single read.
 #[cfg(feature = "uring-fs")]
 #[test]
 fn http_file_body_waits_for_an_op_slot() {
+    file_body_waits_for_an_op_slot(300_000);
+    file_body_waits_for_an_op_slot(4096);
+}
+
+#[cfg(feature = "uring-fs")]
+fn file_body_waits_for_an_op_slot(size: usize) {
     use std::io::Write as _;
     use std::sync::mpsc;
     use std::sync::{Arc, OnceLock};
@@ -286,9 +293,8 @@ fn http_file_body_waits_for_an_op_slot() {
     use truenas_ros::sync_fs::{OFlag, OpenHow};
     use truenas_ros::uring_fs::{Anchor, Personality, RwFlags};
 
-    const SIZE: usize = 300_000; // more than one 256 KiB chunk
     let dir = truenas_ros::tempdir().unwrap();
-    let content = patterned(SIZE);
+    let content = patterned(size);
     std::fs::write(dir.path().join("obj"), &content).unwrap();
     let fifo = dir.path().join("fifo");
     let cpath = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).expect("path has no NUL");
@@ -335,6 +341,7 @@ fn http_file_body_waits_for_an_op_slot() {
             who: Personality,
             held: &Rc<RefCell<Held>>,
             armed: &mpsc::Sender<()>,
+            size: usize,
         ) {
             let mut h = held.borrow_mut();
             let (pipe, obj, deferred) = &mut *h;
@@ -357,19 +364,19 @@ fn http_file_body_waits_for_an_op_slot() {
             deferred
                 .take()
                 .expect("one finisher")
-                .reply(HttpResponse::new(200).file_body(obj, 0, SIZE as u64));
+                .reply(HttpResponse::new(200).file_body(obj, 0, size as u64));
             let _ = armed.send(());
         }
 
         let (h1, a1) = (Rc::clone(&held), armed.clone());
         fs.open(who, &anchor, c"fifo", fifo_how, move |done, fs| {
             h1.borrow_mut().0 = Some(done.file().expect("fifo opens"));
-            finish(fs, who, &h1, &a1);
+            finish(fs, who, &h1, &a1, size);
         });
         let (h2, a2) = (Rc::clone(&held), armed);
         fs.open(who, &anchor, c"obj", obj_how, move |done, fs| {
             h2.borrow_mut().1 = Some(done.file().expect("obj opens"));
-            finish(fs, who, &h2, &a2);
+            finish(fs, who, &h2, &a2, size);
         });
         HttpVerdict::Defer(permit)
     });
@@ -387,16 +394,20 @@ fn http_file_body_waits_for_an_op_slot() {
             let mut s = connect_tcp(v4)?;
             s.set_read_timeout(Some(Duration::from_secs(20)))?;
             s.write_all(b"GET /obj HTTP/1.1\r\nHost: t\r\n\r\n")?;
-            // Wait for the reply to be handed over, then release the pinned reads: their completions are what re-drive
-            // the parked body.
+            // The head arrives while the pinned reads still hold the table. Their release then re-drives the parked
+            // body.
             armed_rx.recv().expect("handler armed the table");
+            s.set_read_timeout(Some(Duration::from_secs(5)))?;
+            let (status, head) = read_head(&mut s)?;
+            assert_eq!(status, 200);
+            assert!(head.contains(&format!("Content-Length: {size}\r\n")), "{head}");
+            s.set_read_timeout(Some(Duration::from_secs(20)))?;
             let mut w = std::fs::OpenOptions::new().write(true).open(&fifo)?;
             w.write_all(b"go")?;
             drop(w);
 
-            let (status, head, body) = read_response(&mut s)?;
-            assert_eq!(status, 200);
-            assert!(head.contains(&format!("Content-Length: {SIZE}\r\n")), "{head}");
+            let mut body = vec![0u8; size];
+            s.read_exact(&mut body)?;
             assert_eq!(body, content, "the whole object, after waiting");
             Ok(())
         },
@@ -796,6 +807,90 @@ fn http_file_body_truncation_closes_mid_body() {
     ) else {
         return; // io_uring unavailable
     };
+}
+
+/// The head of a small body is still queued when its read finds the file empty. The close then sends the peer nothing,
+/// unlike a larger body whose head already went out (`http_file_body_truncation_closes_mid_body`).
+#[cfg(feature = "uring-fs")]
+#[test]
+fn http_file_body_truncation_under_the_head_wait_sends_nothing() {
+    use std::io::Read as _;
+    use std::sync::{Arc, OnceLock};
+    use truenas_ros::http::HttpVerdict;
+    use truenas_ros::sync_fs::{OFlag, OpenHow};
+    use truenas_ros::uring_fs::{Anchor, Personality};
+
+    // Small enough for the head to wait for the read.
+    const SIZE: usize = 4096;
+    let dir = truenas_ros::tempdir().unwrap();
+    let content = patterned(SIZE);
+    let fp = dir.path().join("obj");
+    std::fs::write(&fp, &content).unwrap();
+    let anchor = match Anchor::open(dir.path()) {
+        Ok(a) => a,
+        Err(e) if should_skip(&e) => return,
+        Err(e) => panic!("anchor open: {e}"),
+    };
+    let pers: Arc<OnceLock<Personality>> = Arc::new(OnceLock::new());
+    // An empty read is also what a server that never replied gives, so count the replies.
+    let replied = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+    let pc = Arc::clone(&pers);
+    let rc = Arc::clone(&replied);
+    let handler: FsHandler<()> = Box::new(move |req, _state, fs| {
+        let Some(mut fs) = fs else {
+            return HttpVerdict::Respond(HttpResponse::new(500));
+        };
+        let (deferred, permit) = req.defer();
+        let who = *pc.get().expect("personality set before serving");
+        let anchor = anchor.clone();
+        let how = OpenHow::new().flags(OFlag::O_RDONLY);
+        let fp = fp.clone();
+        let rc = Arc::clone(&rc);
+        fs.open(who, &anchor, c"obj", how, move |done, _fs| {
+            match done.file() {
+                Some(file) => {
+                    // Empty the file after the open so that the first read finds nothing.
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .open(&fp)
+                        .and_then(|f| f.set_len(0))
+                        .expect("truncate");
+                    deferred.reply(HttpResponse::new(200).file_body(file, 0, SIZE as u64));
+                    rc.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                None => deferred.close(),
+            }
+        });
+        HttpVerdict::Defer(permit)
+    });
+
+    let Some(()) = with_http_fs_server(
+        || (),
+        handler,
+        pers,
+        move |v4| {
+            let mut s = connect_tcp(v4)?;
+            s.set_read_timeout(Some(Duration::from_secs(10)))?;
+            s.write_all(b"GET /obj HTTP/1.1\r\nHost: t\r\n\r\n")?;
+            let mut got = Vec::new();
+            s.read_to_end(&mut got)?;
+            assert!(
+                got.is_empty(),
+                "the held head reached the peer after all, got {} bytes: {:?}",
+                got.len(),
+                String::from_utf8_lossy(&got[..got.len().min(64)])
+            );
+            Ok(())
+        },
+    ) else {
+        return; // io_uring unavailable
+    };
+    assert_eq!(
+        replied.load(std::sync::atomic::Ordering::Relaxed),
+        1,
+        "the handler never handed over a reply, so the empty read proves nothing"
+    );
 }
 
 /// A file-sourced body over kernel TLS takes the ordinary send path, with chunks encrypted in the kernel, so the same

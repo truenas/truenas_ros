@@ -414,7 +414,277 @@ fn a_send_whose_clock_ran_out_closes_as_a_send_timeout() {
     r.on_sweep().expect("sweep");
     assert_eq!(cancels_of(&r, pack(Op::Send, 0, 0)), 1);
     r.on_send_complete(0, 0, -libc::ECANCELED).expect("complete");
+    assert!(
+        closes.borrow().is_empty(),
+        "a cut that copied nothing closed before its probe answered"
+    );
+    // A unix socket refuses the probe. A cut that copied nothing then closes.
+    r.on_send_probe(0, 0, -libc::EOPNOTSUPP).expect("probe");
     assert_eq!(*closes.borrow(), [CloseReason::SendTimeout]);
+}
+
+/// Let the send clock cut the send in flight on slot 0 after it copied `copied` bytes.
+#[cfg(feature = "net-server")]
+fn cut_send(r: &mut Reactor<()>, copied: i32) {
+    r.now = r.table.conn(0).send_due + 1;
+    r.on_sweep().expect("sweep");
+    r.on_send_complete(0, 0, copied).expect("the cut send");
+}
+
+/// How many ops of this kind slot 0 has staged.
+#[cfg(feature = "net-server")]
+fn staged_of(r: &Reactor<()>, op: Op) -> usize {
+    let user_data = pack(op, 0, 0);
+    r.engine
+        .staged_sqes()
+        .iter()
+        .filter(|sqe| sqe.user_data == user_data)
+        .count()
+}
+
+/// The fields of the probe's SQE pick the question and the socket. `staged_of` checks none of them.
+#[cfg(feature = "net-server")]
+#[test]
+fn the_send_probe_asks_the_right_question_of_the_right_socket() {
+    let Some((mut r, _closes)) = clock_reactor(|c| c.send_timeout = Some(Duration::from_secs(1))) else {
+        return;
+    };
+    r.table.conn_mut(0).enqueue_reply(vec![0; 1000]);
+    r.submit_send(0, 0).expect("send");
+    cut_send(&mut r, 100);
+
+    let want = pack(Op::SendProbe, 0, 0);
+    let staged: Vec<_> = r
+        .engine
+        .staged_sqes()
+        .into_iter()
+        .filter(|s| s.user_data == want)
+        .collect();
+    assert_eq!(staged.len(), 1, "the cut send staged no probe");
+    let sqe = &staged[0];
+    assert_eq!(sqe.opcode, IORING_OP_URING_CMD, "not a socket command");
+    assert_eq!(
+        sqe.off_addr2,
+        u64::from(SOCKET_URING_OP_SIOCOUTQ),
+        "the command asks the wrong queue"
+    );
+    assert_eq!(sqe.fd, 0, "the probe names another connection's index");
+    assert_eq!(
+        sqe.flags, IOSQE_FIXED_FILE,
+        "the index is not read as a registered file"
+    );
+    assert_eq!(r.table.conn(0).send_due, 0, "the probe left the send clock running");
+}
+
+/// On kTLS the probe's count is plaintext while `SIOCOUTQ` counts the TCP stream. The numbers below come from a live
+/// kTLS socket whose peer kept reading. On a plain connection they read as a stall and close. On kTLS the send
+/// resumes.
+#[cfg(feature = "net-server")]
+#[test]
+fn a_cut_ktls_send_resumes_rather_than_reading_a_drain_as_a_stall() {
+    const SENT: [i32; 2] = [294_200, 7_400];
+    const QUEUED: [i32; 2] = [354_340, 357_224];
+
+    // The control: the same pair on a plain connection answers with a close.
+    let Some((mut plain, closes)) = clock_reactor(|c| c.send_timeout = Some(Duration::from_secs(1))) else {
+        return;
+    };
+    plain.table.conn_mut(0).enqueue_reply(vec![0; 1_000_000]);
+    plain.submit_send(0, 0).expect("send");
+    cut_send(&mut plain, SENT[0]);
+    assert_eq!(staged_of(&plain, Op::SendProbe), 1, "a plain cut send was not probed");
+    plain.on_send_probe(0, 0, QUEUED[0]).expect("probe");
+    cut_send(&mut plain, SENT[1]);
+    plain.on_send_probe(0, 0, QUEUED[1]).expect("probe");
+    assert_eq!(
+        *closes.borrow(),
+        [CloseReason::SendTimeout],
+        "the control did not reach the floored comparison"
+    );
+
+    let Some((mut tls, tls_closes)) = clock_reactor(|c| c.send_timeout = Some(Duration::from_secs(1))) else {
+        return;
+    };
+    tls.table.conn_mut(0).install_ktls();
+    tls.table.conn_mut(0).enqueue_reply(vec![0; 1_000_000]);
+    tls.submit_send(0, 0).expect("send");
+    cut_send(&mut tls, SENT[0]);
+    assert_eq!(staged_of(&tls, Op::SendProbe), 0, "a kTLS cut send was probed");
+    assert_eq!(staged_of(&tls, Op::Send), 2, "the kTLS send did not resume");
+    cut_send(&mut tls, SENT[1]);
+    assert!(
+        tls_closes.borrow().is_empty(),
+        "a draining kTLS peer was closed: {tls_closes:?}"
+    );
+    // A kTLS cut that copied nothing still closes, since the probe cannot answer there.
+    cut_send(&mut tls, -libc::ECANCELED);
+    assert_eq!(
+        staged_of(&tls, Op::SendProbe),
+        0,
+        "a kTLS cut that copied nothing was probed"
+    );
+    assert_eq!(*tls_closes.borrow(), [CloseReason::SendTimeout]);
+}
+
+/// The probe rides the connection's fixed descriptor. The index-freeing CLOSE must wait for it, or the accept that is
+/// handed the same index overwrites a connection still serving.
+#[cfg(feature = "net-server")]
+#[test]
+fn a_close_during_a_send_probe_waits_for_it() {
+    let Some((mut r, _closes)) = clock_reactor(|c| c.send_timeout = Some(Duration::from_secs(1))) else {
+        return;
+    };
+    r.table.conn_mut(0).enqueue_reply(vec![0; 1000]);
+    r.submit_send(0, 0).expect("send");
+    let sends = staged_of(&r, Op::Send);
+    cut_send(&mut r, 100);
+    assert_eq!(staged_of(&r, Op::SendProbe), 1, "the cut send staged no probe");
+
+    // While the probe is out, `kick_send` must not start a second send from the same cursor.
+    r.kick_send(0, 0).expect("kick");
+    assert_eq!(
+        staged_of(&r, Op::Send),
+        sends,
+        "a second send was staged from the same cursor while the probe was in flight"
+    );
+
+    r.close_conn(0, 0, CloseReason::SendTimeout).expect("close");
+    assert!(
+        r.table.conn(0).teardown_deferred,
+        "the close did not wait for the probe"
+    );
+    assert_eq!(
+        staged_of(&r, Op::Shutdown) + staged_of(&r, Op::Close),
+        0,
+        "the teardown ran while the probe was in flight on the same index"
+    );
+
+    // The probe's answer is the last op to drain and releases the teardown.
+    r.on_send_probe(0, 0, 60).expect("probe");
+    assert!(
+        staged_of(&r, Op::Shutdown) + staged_of(&r, Op::Close) > 0,
+        "the teardown never ran"
+    );
+}
+
+/// A send that finishes before its clock runs out clears the last cut. A close then needs two cuts with no such send
+/// between them.
+#[cfg(feature = "net-server")]
+#[test]
+fn an_uncut_send_forgives_the_previous_cut() {
+    let Some((mut r, closes)) = clock_reactor(|c| c.send_timeout = Some(Duration::from_secs(1))) else {
+        return;
+    };
+    r.table.conn_mut(0).enqueue_reply(vec![0; 1000]);
+    r.submit_send(0, 0).expect("send");
+    cut_send(&mut r, 100);
+    r.on_send_probe(0, 0, 60).expect("probe");
+    assert!(closes.borrow().is_empty(), "the first cut closed the connection");
+
+    // A send that the clock did not cut, with the peer still acknowledging nothing.
+    r.on_send_complete(0, 0, 50).expect("the uncut send");
+    cut_send(&mut r, 50);
+    // The peer has still acknowledged only 40 of the 200 bytes.
+    r.on_send_probe(0, 0, 160).expect("probe");
+    assert!(
+        closes.borrow().is_empty(),
+        "the cut before the uncut send still counted: {closes:?}"
+    );
+}
+
+/// the peer stops reading. Only what the peer acknowledged counts.
+#[cfg(feature = "net-server")]
+#[test]
+fn a_cut_send_closes_once_the_peer_acknowledges_nothing_for_a_period() {
+    let Some((mut r, closes)) = clock_reactor(|c| c.send_timeout = Some(Duration::from_secs(1))) else {
+        return;
+    };
+    r.table.conn_mut(0).enqueue_reply(vec![0; 1000]);
+    r.submit_send(0, 0).expect("send");
+    cut_send(&mut r, 100);
+    assert_eq!(staged_of(&r, Op::SendProbe), 1, "the cut send was not probed");
+    assert_eq!(
+        staged_of(&r, Op::Send),
+        1,
+        "the cut send resumed before the probe answered"
+    );
+    // The peer acknowledged 40 of the 100 bytes.
+    r.on_send_probe(0, 0, 60).expect("probe");
+    assert_eq!(staged_of(&r, Op::Send), 2, "the send did not resume");
+    cut_send(&mut r, 50);
+    // The peer acknowledged nothing more, so the 50 new bytes are still queued as well.
+    r.on_send_probe(0, 0, 110).expect("probe");
+    assert_eq!(*closes.borrow(), [CloseReason::SendTimeout]);
+}
+
+/// A blocked send wakes only once about half the send buffer is free. A peer that reads less than that per period gets
+/// cuts that copied nothing, and it still acknowledges data.
+#[cfg(feature = "net-server")]
+#[test]
+fn a_cut_that_copied_nothing_resumes_while_the_peer_acknowledges() {
+    let Some((mut r, closes)) = clock_reactor(|c| c.send_timeout = Some(Duration::from_secs(1))) else {
+        return;
+    };
+    r.table.conn_mut(0).enqueue_reply(vec![0; 1000]);
+    r.submit_send(0, 0).expect("send");
+    cut_send(&mut r, 100);
+    // The peer acknowledged 40 of the 100 bytes.
+    r.on_send_probe(0, 0, 60).expect("probe");
+    cut_send(&mut r, -libc::ECANCELED);
+    assert_eq!(
+        staged_of(&r, Op::SendProbe),
+        2,
+        "a cut that copied nothing was not probed"
+    );
+    // The peer acknowledged 10 more bytes.
+    r.on_send_probe(0, 0, 50).expect("probe");
+    assert!(
+        closes.borrow().is_empty(),
+        "a peer that still acknowledges was closed: {closes:?}"
+    );
+    assert_eq!(staged_of(&r, Op::Send), 3, "the send did not resume");
+    cut_send(&mut r, -libc::ECANCELED);
+    r.on_send_probe(0, 0, 50).expect("probe");
+    assert_eq!(*closes.borrow(), [CloseReason::SendTimeout]);
+}
+
+#[cfg(feature = "net-server")]
+#[test]
+fn a_cut_send_resumes_while_the_peer_acknowledges() {
+    let Some((mut r, closes)) = clock_reactor(|c| c.send_timeout = Some(Duration::from_secs(1))) else {
+        return;
+    };
+    r.table.conn_mut(0).enqueue_reply(vec![0; 1000]);
+    r.submit_send(0, 0).expect("send");
+    cut_send(&mut r, 100);
+    r.on_send_probe(0, 0, 60).expect("probe");
+    cut_send(&mut r, 50);
+    // The peer acknowledged 10 more bytes.
+    r.on_send_probe(0, 0, 100).expect("probe");
+    assert!(
+        closes.borrow().is_empty(),
+        "a peer that still acknowledges was closed: {closes:?}"
+    );
+    assert_eq!(staged_of(&r, Op::Send), 3, "the send did not resume");
+}
+
+#[cfg(feature = "net-server")]
+#[test]
+fn a_cut_send_whose_probe_fails_resumes() {
+    let Some((mut r, closes)) = clock_reactor(|c| c.send_timeout = Some(Duration::from_secs(1))) else {
+        return;
+    };
+    r.table.conn_mut(0).enqueue_reply(vec![0; 1000]);
+    r.submit_send(0, 0).expect("send");
+    cut_send(&mut r, 100);
+    r.on_send_probe(0, 0, -libc::EOPNOTSUPP).expect("probe");
+    cut_send(&mut r, 50);
+    r.on_send_probe(0, 0, -libc::EOPNOTSUPP).expect("probe");
+    assert!(
+        closes.borrow().is_empty(),
+        "a failed probe closed the connection: {closes:?}"
+    );
+    assert_eq!(staged_of(&r, Op::Send), 3, "the send did not resume");
 }
 
 const MAX: usize = 1024 * 1024;
@@ -639,9 +909,10 @@ fn a_deadline_armed_late_in_a_turn_starts_from_when_it_is_armed() {
     }) else {
         return;
     };
+    // The reading of a turn that has already spent longer than the clock these arms carry.
+    r.now -= 2 * CLOCK;
     let turn = r.now;
     r.table.conn_mut(0).enqueue_reply(b"reply".to_vec());
-    std::thread::sleep(Duration::from_millis(25));
     let before = super::clocks::mono_ns();
     arm_body_read(&mut r);
     r.submit_send(0, 0).expect("send");
@@ -678,6 +949,195 @@ fn the_earlier_of_two_due_clocks_answers() {
     r.on_sweep().expect("sweep");
     assert_eq!(cancels_of(&r, read), 1, "the recv clock did not answer first");
     assert!(closes.borrow().is_empty(), "the budget closed it instead: {closes:?}");
+}
+
+/// A later read of the same message pushes the recv deadline past the budget. That is the only way the budget can be
+/// the earlier clock because `validate` refuses a budget at or under the request clock.
+#[cfg(feature = "net-server")]
+#[test]
+fn the_budget_answers_when_the_recv_clock_is_later() {
+    let Some((mut r, closes)) = clock_reactor(|c| {
+        c.request_timeout = Some(Duration::from_millis(300));
+        c.max_receipt_time = Some(Duration::from_millis(301));
+    }) else {
+        return;
+    };
+    arm_body_read(&mut r);
+    let receipt_due = r.table.conn(0).receipt_due;
+    std::thread::sleep(Duration::from_millis(2));
+    arm_body_read(&mut r);
+    assert_eq!(
+        r.table.conn(0).receipt_due,
+        receipt_due,
+        "the later read re-stamped the budget"
+    );
+    let recv_due = r.table.conn(0).recv_due;
+    assert!(
+        recv_due > receipt_due,
+        "the later read did not push the recv deadline past the budget"
+    );
+    // Both deadlines have run out and the budget is the earlier one.
+    r.now = recv_due + 1;
+    r.on_sweep().expect("sweep");
+    assert_eq!(*closes.borrow(), [CloseReason::ReceiptTimeout]);
+}
+
+/// The ops of a turn reach the kernel at the end of the turn. A stamp that moved the turn's reading could make the
+/// sweep cancel an op that the kernel has not seen yet.
+#[cfg(feature = "net-server")]
+#[test]
+fn a_stamp_does_not_move_the_reading_of_the_turn() {
+    const CLOCK: u64 = 10_000_000; // 10 ms
+    let Some((mut r, closes)) = clock_reactor(|c| {
+        c.request_timeout = Some(Duration::from_nanos(CLOCK));
+        c.send_timeout = Some(Duration::from_secs(10));
+    }) else {
+        return;
+    };
+    let read = pack(Op::RecvBody, 0, 0);
+    // The turn's reading is two clocks old, as a long handler leaves it. Each arm must stamp from its own reading.
+    r.now -= 2 * CLOCK;
+    let turn = r.now;
+    arm_body_read(&mut r);
+    let tcp = ClientAddr::Inet("127.0.0.1:1".parse::<std::net::SocketAddr>().unwrap());
+    r.table.install(1, Connection::new(tcp, (), 1));
+    arm_body_read_on(&mut r, 1);
+    assert_eq!(r.now, turn, "a recv stamp moved the reading of the turn");
+    r.table.conn_mut(0).enqueue_reply(b"reply".to_vec());
+    r.submit_send(0, 0).expect("send");
+    assert_eq!(r.now, turn, "a send stamp moved the reading of the turn");
+    // The next turn reads the clock before it sweeps. A deadline stamped from the old reading would be in the past by
+    // now.
+    r.now = super::clocks::mono_ns();
+    r.on_sweep().expect("sweep");
+    assert_eq!(
+        cancels_of(&r, read),
+        0,
+        "the sweep cancelled an op armed in the last turn"
+    );
+    assert!(closes.borrow().is_empty(), "the sweep closed a connection: {closes:?}");
+}
+
+/// `on_sweep` also sets the send flag only after it staged the cancel. A flag without a cancel would leave a deadline
+/// that nothing acts on.
+#[cfg(feature = "net-server")]
+#[test]
+fn a_sweep_whose_send_cancel_cannot_be_staged_leaves_no_flag() {
+    let Some((mut r, closes)) = clock_reactor(|c| c.send_timeout = Some(Duration::from_secs(1))) else {
+        return;
+    };
+    let send = pack(Op::Send, 0, 0);
+    r.table.conn_mut(0).enqueue_reply(b"reply".to_vec());
+    r.submit_send(0, 0).expect("send");
+    r.now += 2 * SEC;
+
+    r.engine.stage_seam.refuse_next = true;
+    assert_eq!(
+        r.on_sweep().expect_err("the cancel could not be staged"),
+        crate::errno::Errno::EBUSY
+    );
+    let conn = r.table.conn(0);
+    assert!(
+        !conn.send_timed_out,
+        "a cancel that no ring took flagged the connection"
+    );
+    assert_ne!(conn.send_due, 0, "the deadline is gone");
+    assert!(conn.sending, "the send is no longer in flight");
+    assert_eq!(cancels_of(&r, send), 0, "a cancel reached the ring");
+    assert!(closes.borrow().is_empty(), "the connection closed: {closes:?}");
+
+    // A later sweep finds the same deadline because no flag hides it.
+    r.now += 2 * SEC;
+    r.on_sweep().expect("the second sweep");
+    assert_eq!(cancels_of(&r, send), 1, "the expiry was not tried again");
+    assert!(r.table.conn(0).send_timed_out, "the cancel left no flag");
+}
+
+/// The flag makes every later sweep skip the connection. A flag without a cancel would leave a deadline that nothing
+/// acts on.
+#[cfg(feature = "net-server")]
+#[test]
+fn a_sweep_whose_cancel_cannot_be_staged_leaves_no_flag() {
+    let Some((mut r, closes)) = clock_reactor(|c| c.request_timeout = Some(Duration::from_secs(1))) else {
+        return;
+    };
+    let read = pack(Op::RecvBody, 0, 0);
+    arm_body_read(&mut r);
+    r.now += 2 * SEC;
+
+    // What `push_sqe` answers for a full submission queue that a flush does not empty.
+    r.engine.stage_seam.refuse_next = true;
+    assert_eq!(
+        r.on_sweep().expect_err("the cancel could not be staged"),
+        crate::errno::Errno::EBUSY
+    );
+    let conn = r.table.conn(0);
+    assert!(
+        !conn.recv_timed_out,
+        "a cancel that no ring took flagged the connection"
+    );
+    assert_ne!(conn.recv_due, 0, "the deadline is gone");
+    assert!(conn.recving, "the read is no longer in flight");
+    assert_eq!(cancels_of(&r, read), 0, "a cancel reached the ring");
+    assert!(closes.borrow().is_empty(), "the connection closed: {closes:?}");
+
+    // A later sweep finds the same deadline because no flag hides it.
+    r.now += 2 * SEC;
+    r.on_sweep().expect("the second sweep");
+    assert_eq!(cancels_of(&r, read), 1, "the expiry was not tried again");
+    assert!(r.table.conn(0).recv_timed_out, "the cancel left no flag");
+}
+
+/// `on_recv_retry` reads the latch as a timer in the ring. A latch without a timer would park every later read of the
+/// connection.
+#[cfg(feature = "net-server")]
+#[test]
+fn a_shortage_park_whose_timer_cannot_be_staged_leaves_no_latch() {
+    let tcp = ClientAddr::Inet("127.0.0.1:1".parse::<std::net::SocketAddr>().unwrap());
+    let Some(mut r) = reactor_with_cfg(|c| c.recv_shortage_retry = Some(Duration::from_millis(5)), tcp, 1) else {
+        return;
+    };
+    const BUF: usize = 64;
+    // A pool at its limit with every buffer lent cannot grow. The shortage therefore parks the read.
+    let mut pool = crate::uring::bufring::BufPool::new(
+        r.engine.ring.raw_fd(),
+        crate::uring::bufring::BGID_RECV,
+        BUF,
+        64,
+        crate::uring::bufring::PoolSizing {
+            initial_bytes: 0,
+            max_step_bytes: usize::MAX,
+            max_bytes: Some(BUF * 8),
+        },
+    )
+    .expect("registers");
+    for bid in 0..pool.allocated() {
+        assert!(pool.lend_as_the_kernel(bid), "lend {bid}");
+    }
+    r.recv_bufs = Some(pool);
+    r.table.conn_mut(0).set_recv_pooled();
+
+    r.engine.stage_seam.refuse_next = true;
+    assert_eq!(
+        r.recv_buffer_shortage(0, 0).expect_err("the timer could not be staged"),
+        crate::errno::Errno::EBUSY
+    );
+    assert!(
+        !r.table.conn(0).recv_retry_armed,
+        "a timer that no ring took latched the connection"
+    );
+    // The next shortage parks for real.
+    assert!(!r.recv_buffer_shortage(0, 0).expect("parks"), "it took owned storage");
+    assert!(r.table.conn(0).recv_retry_armed, "the timer left no latch");
+    assert_eq!(
+        r.engine
+            .staged_sqes()
+            .iter()
+            .filter(|sqe| sqe.opcode == IORING_OP_TIMEOUT)
+            .count(),
+        1,
+        "the park that was not refused staged no timer"
+    );
 }
 
 #[cfg(feature = "net-server")]

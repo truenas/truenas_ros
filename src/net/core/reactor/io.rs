@@ -323,9 +323,9 @@ impl<U> Reactor<U> {
         place_body: bool,
         in_message: bool,
     ) -> errno::Result<()> {
-        // Nothing is reserved here and nothing can be. `IOSQE_BUFFER_SELECT` has the kernel pick a buffer at
-        // completion, so gating this submit on the pool's free count would shed connections. A dry pool comes back as
-        // `-ENOBUFS` on the completion, where `recv_buffer_shortage` grows it and re-arms.
+        // Nothing is reserved here and nothing can be. `IOSQE_BUFFER_SELECT` has the kernel pick a buffer each time it
+        // tries the read, so gating this submit on the pool's free count would shed connections. A dry pool comes back
+        // as `-ENOBUFS` on the completion, where `recv_buffer_shortage` grows it and re-arms.
         //
         // A placed body reads into its own allocation and must not take a pool buffer. The kernel clamps a selecting
         // read to the buffer it picked (`io_ring_buffer_select`, `io_uring/kbuf.c`), so an exact read longer than one
@@ -487,8 +487,8 @@ impl<U> Reactor<U> {
         };
         self.stage(user_data, fill)?;
         // The sweep cancels a send that makes no progress for `send_timeout`, such as a send to a peer that stopped
-        // reading. A cancelled send that made some progress completes with that progress, and the re-submit gets a
-        // fresh deadline. A peer that reads slowly but steadily is therefore not cut off.
+        // reading. On TCP a cancelled send resumes with a fresh deadline if the peer acknowledged data since the last
+        // cut (`on_send_probe`). Elsewhere it resumes if it copied bytes.
         self.stamp_send(slot)
     }
 
@@ -572,17 +572,14 @@ impl<U> Reactor<U> {
     /// Answer a recv that found the pool dry (`-ENOBUFS`). Returns whether the caller should re-pump now. `false` means
     /// the read is parked on a `RecvRetry` timer and the pump is that timer's to run.
     ///
-    /// The kernel picks a provided buffer at completion, so this is the only place a shortage is seen, and growing here
-    /// sizes the pool to concurrent arrivals. Growth fails only at the ring's registered bound with every buffer lent.
-    /// Then `recv_shortage_retry` picks between parking the read on a timer, so TCP slows the peer, and falling back to
-    /// an owned buffer. Either way the read cannot come back `-ENOBUFS` unanswered, since a parked retry that finds the
-    /// pool still dry parks again. One live timer per connection (`recv_retry_armed`), never a stacked second.
+    /// Growing here sizes the pool to the reads that arrive together. Growth fails with every buffer lent, at the
+    /// pool's limit or when the allocator refuses a step. `recv_shortage_retry` then decides between parking the read
+    /// on a timer so that TCP slows the peer and falling back to an owned buffer. A parked retry that finds the pool
+    /// still dry parks again. A connection has at most one live retry timer (`recv_retry_armed`).
     #[cfg(feature = "net-server")]
     pub(crate) fn recv_buffer_shortage(&mut self, slot: u32, generation: u32) -> errno::Result<bool> {
         stat!(self, buf_shortages);
-        // Nothing to subtract: a recv picks its buffer when data arrives, so the pool's free count is already what the
-        // kernel sees.
-        let grew = self.recv_bufs.as_mut().is_some_and(|p| p.grow(0));
+        let grew = self.recv_bufs.as_mut().is_some_and(|p| p.grow_recv());
         if grew {
             self.mark_buf_stats();
             return Ok(true);
@@ -640,6 +637,15 @@ impl<U> Reactor<U> {
     #[inline]
     pub(crate) fn mark_buf_stats(&self) {
         self.bufs_dirty.set(true);
+    }
+
+    /// Close the recv pool's loop turn (`BufPool::grow_recv`). The loop calls this once after it dispatches each batch
+    /// of completions.
+    #[cfg(feature = "net-server")]
+    pub(crate) fn end_buf_turn(&mut self) {
+        if let Some(p) = self.recv_bufs.as_mut() {
+            p.end_turn();
+        }
     }
 
     /// Publish the pool gauges if a pool changed since the last publish. This runs at the end of every loop turn, after

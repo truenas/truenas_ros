@@ -864,3 +864,204 @@ fn a_pool_keeps_a_last_buffer() {
     assert!(p.target() >= 1, "never aims at nothing");
     assert!(p.free() >= 1, "and what it keeps is available");
 }
+
+#[test]
+fn a_request_response_load_grows_the_recv_pool_to_the_load() {
+    let Some(r) = ring() else {
+        return;
+    };
+    const CONNS: u16 = 64;
+    for shrunk in [false, true] {
+        let start = if shrunk { CONNS } else { POOL_INITIAL };
+        let sizing = PoolSizing {
+            initial_bytes: usize::from(start) * 64,
+            ..NO_BUDGET
+        };
+        let mut p = BufPool::new(r.raw_fd(), 0, 64, 4096, sizing).expect("registers");
+        assert_eq!(p.allocated(), start);
+        if shrunk {
+            let mut t = Instant::now();
+            quiet(&mut p, &mut t, 40);
+            assert_eq!(p.target(), 1, "an idle stretch shrank the target");
+        }
+        let (mut served, mut short) = (0u32, 0u32);
+        for batch in 0..200 {
+            // Every connection has a request waiting. The kernel picks from the posted buffers before the reactor sees
+            // any completion.
+            let mut posted = posted_ids(&p);
+            let picks: Vec<Option<u16>> = (0..CONNS).map(|_| posted.pop()).collect();
+            // The reactor reaps in order. A read's buffer goes back within its own completion. A shortage asks the pool
+            // for more.
+            for pick in picks {
+                match pick {
+                    Some(bid) => {
+                        assert!(p.take_lent(bid).is_some(), "lend {bid}");
+                        p.release(bid);
+                        served += u32::from(batch >= 100);
+                    }
+                    None => {
+                        assert!(p.grow_recv(), "a shortage below the limit is answered");
+                        short += u32::from(batch >= 100);
+                    }
+                }
+            }
+            p.end_turn();
+        }
+        let held = p.allocated();
+        assert!(
+            held >= CONNS,
+            "shrunk {shrunk}: the pool holds {held} for {CONNS} connections"
+        );
+        assert!(
+            held <= 2 * CONNS,
+            "shrunk {shrunk}: the pool grew past its load, to {held}"
+        );
+        assert_eq!(
+            short, 0,
+            "shrunk {shrunk}: {short} shortages against {served} served reads once settled"
+        );
+    }
+}
+
+#[test]
+fn a_loop_turn_takes_one_recv_growth_step() {
+    let Some(r) = ring() else {
+        return;
+    };
+    let mut p = BufPool::new(r.raw_fd(), 0, 64, 4096, NO_BUDGET).expect("registers");
+    let start = p.allocated();
+    // The pool's own loans grow it ahead once a quarter or less is free.
+    for b in 0..start {
+        assert!(p.take_lent(b).is_some(), "lend {b}");
+    }
+    let ahead = p.allocated();
+    assert!(ahead > start, "the loans grew the pool ahead");
+    assert!(p.grow_recv(), "free buffers answer the shortage");
+    assert_eq!(
+        p.allocated(),
+        ahead,
+        "the step taken ahead answers this turn's shortage"
+    );
+    p.end_turn();
+    assert!(p.grow_recv(), "the next turn's first shortage");
+    let stepped = p.allocated();
+    assert!(stepped > ahead, "steps even with buffers free");
+    assert!(p.grow_recv(), "a later shortage of the turn");
+    assert_eq!(p.allocated(), stepped, "rides the turn's step");
+}
+
+#[test]
+fn a_recv_shortage_at_the_limit_answers_from_the_free_count() {
+    let Some(r) = ring() else {
+        return;
+    };
+    let sizing = PoolSizing {
+        max_bytes: Some(usize::from(POOL_INITIAL) * 64),
+        ..NO_BUDGET
+    };
+    let mut p = BufPool::new(r.raw_fd(), 0, 64, 4096, sizing).expect("registers");
+    assert_eq!(p.allocated(), POOL_INITIAL, "the pool starts at its limit");
+    assert!(p.grow_recv(), "a shortage with buffers free parked");
+    for b in 0..POOL_INITIAL {
+        assert!(p.take_lent(b).is_some(), "lend {b}");
+    }
+    assert!(!p.grow_recv(), "a shortage with every buffer lent re-armed");
+}
+
+/// The limit is far off and the step is one buffer. Every turn's shortage therefore takes `grow_recv`'s own branch
+/// rather than `grow`.
+#[test]
+fn a_recv_shortage_below_the_limit_keeps_the_pool_from_shrinking() {
+    let Some(r) = ring() else {
+        return;
+    };
+    let sizing = PoolSizing {
+        max_step_bytes: 64,
+        max_bytes: Some(4096 * 64),
+        ..NO_BUDGET
+    };
+    let mut p = BufPool::new(r.raw_fd(), 0, 64, 4096, sizing).expect("registers");
+    let mut now = Instant::now();
+    let mut trace = Vec::new();
+    for _ in 0..4 * u32::from(SHRINK_AFTER) {
+        assert!(!p.at_limit(), "the shortage takes grow_recv's own branch, not grow's");
+        assert!(p.grow_recv(), "a shortage below the limit is answered");
+        p.end_turn();
+        now += IDLE_ROUND;
+        p.rebalance_at(now);
+        trace.push(p.target());
+    }
+    assert!(
+        trace.windows(2).all(|w| w[1] >= w[0]),
+        "the pool shrank while shortages kept arriving: {trace:?}"
+    );
+}
+
+#[test]
+fn a_recv_shortage_at_the_limit_keeps_the_pool_from_shrinking() {
+    let Some(r) = ring() else {
+        return;
+    };
+    let sizing = PoolSizing {
+        max_bytes: Some(usize::from(POOL_INITIAL) * 64),
+        ..NO_BUDGET
+    };
+    let mut p = BufPool::new(r.raw_fd(), 0, 64, 4096, sizing).expect("registers");
+    let mut now = Instant::now();
+    for _ in 0..2 * SHRINK_AFTER {
+        p.grow_recv();
+        p.end_turn();
+        now += IDLE_ROUND;
+        p.rebalance_at(now);
+    }
+    assert_eq!(
+        p.target(),
+        POOL_INITIAL,
+        "the pool shrank while shortages kept arriving"
+    );
+}
+
+/// `set_target` raises the target before it posts. A target left above what a refused allocation posted would reach the
+/// limit and refuse every later step.
+#[test]
+fn a_refused_allocation_aims_the_target_at_what_it_posted() {
+    let Some(r) = ring() else {
+        return;
+    };
+    let sizing = PoolSizing {
+        max_bytes: Some(1024 * 64),
+        ..NO_BUDGET
+    };
+    let mut p = BufPool::new(r.raw_fd(), 0, 64, 1024, sizing).expect("registers");
+    let held = p.allocated();
+    assert!(!p.at_limit(), "the pool can still grow");
+    // Lend as the kernel does, because `take_lent` would grow the pool.
+    p.ring.refuse_alloc = true;
+    for b in 0..held {
+        assert!(kernel_picks(&mut p, b), "lend {b}");
+    }
+    assert_eq!(p.free(), 0, "every buffer is lent, so only a step can answer");
+    for turn in 0..12 {
+        assert!(!p.grow_recv(), "turn {turn}: a refused step answered the shortage");
+        p.end_turn();
+        assert_eq!(p.allocated(), held, "turn {turn}: a refused step posted a buffer");
+        assert_eq!(
+            p.target(),
+            held,
+            "turn {turn}: the target left what the pool holds behind"
+        );
+        assert!(!p.at_limit(), "turn {turn}: the pool stopped believing it could grow");
+    }
+}
+
+#[test]
+fn a_recv_step_refused_by_an_allocation_failure_falls_back_to_the_free_count() {
+    let Some(r) = ring() else {
+        return;
+    };
+    let mut p = BufPool::new(r.raw_fd(), 0, 64, 4096, NO_BUDGET).expect("registers");
+    assert!(!p.at_limit(), "the pool can still grow");
+    assert!(p.free() > 0, "the buffers are free");
+    p.ring.refuse_alloc = true;
+    assert!(p.grow_recv(), "a refused step hid the free buffers");
+}

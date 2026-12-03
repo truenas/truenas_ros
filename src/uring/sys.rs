@@ -148,14 +148,28 @@ pub(crate) struct KernelTimespec {
 const _: () = assert!(core::mem::size_of::<KernelTimespec>() == 16);
 
 impl KernelTimespec {
-    /// A relative timespec for `d`. `tv_sec` is clamped. The kernel refuses a negative `tv_sec` (`__io_timeout_prep`,
-    /// `io_uring/timeout.c`).
-    #[cfg(feature = "net-core")]
+    /// A relative timespec for `d`. `tv_sec` is clamped so that a duration that means "never" does not wrap negative.
+    /// The kernel refuses a negative `tv_sec` (`__io_timeout_prep`, `io_uring/timeout.c`).
     pub(crate) fn relative(d: std::time::Duration) -> KernelTimespec {
         KernelTimespec {
             tv_sec: d.as_secs().min(i64::MAX as u64) as i64,
             tv_nsec: i64::from(d.subsec_nanos()),
         }
+    }
+}
+
+#[cfg(test)]
+mod relative_tests {
+    use super::KernelTimespec;
+    use std::time::Duration;
+
+    #[test]
+    fn a_relative_timespec_clamps_what_cannot_fit() {
+        let never = KernelTimespec::relative(Duration::new(u64::MAX, 999_999_999));
+        assert_eq!(never.tv_sec, i64::MAX, "`tv_sec` did not clamp");
+        assert_eq!(never.tv_nsec, 999_999_999);
+        let ordinary = KernelTimespec::relative(Duration::from_millis(1500));
+        assert_eq!((ordinary.tv_sec, ordinary.tv_nsec), (1, 500_000_000));
     }
 }
 
@@ -555,10 +569,7 @@ pub(crate) fn io_uring_enter_timeout(
     flags: u32,
     timeout: std::time::Duration,
 ) -> errno::Result<u32> {
-    let ts = KernelTimespec {
-        tv_sec: i64::try_from(timeout.as_secs()).unwrap_or(i64::MAX),
-        tv_nsec: i64::from(timeout.subsec_nanos()),
-    };
+    let ts = KernelTimespec::relative(timeout);
     let arg = GeteventsArg {
         ts: ptr::addr_of!(ts) as u64,
         ..GeteventsArg::default()

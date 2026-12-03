@@ -47,13 +47,14 @@ pub enum Response {
     },
     /// Send `head`, then stream exactly `len` bytes of `file` from `offset` as the rest of this reply, read on the
     /// server's own ring in `ServerConfig::fs_body_chunk` chunks and sent as they arrive, so the copy in flight is
-    /// bounded by the chunk size, never the body size.
+    /// bounded by the chunk size, never the body size. The head of a body of at most 64 KiB that fits one chunk waits
+    /// for that chunk so that both leave in one send.
     ///
     /// Requires an fs pool (`ServerConfig::fs_ops`), and without one the connection is closed
     /// ([`CloseReason::FileBody`]) rather than a short body sent. `len` is a contract the protocol already framed, so
-    /// reads are clamped to it, and an EOF before `len` closes the connection mid-body
-    /// ([`CloseReason::FileBodyTruncated`]) rather than present a short body as complete. `len == 0` behaves as
-    /// [`Reply`](Response::Reply)`(head)`.
+    /// reads are clamped to it, and an EOF before `len` closes the connection ([`CloseReason::FileBodyTruncated`])
+    /// rather than present a short body as complete. A body small enough for its head to wait for that read sends
+    /// nothing at all, so the peer sees no response. `len == 0` behaves as [`Reply`](Response::Reply)`(head)`.
     ///
     /// While the body streams, every other PDU for this connection queues behind it, a second `ReplyFile` included,
     /// which starts once the first finishes. `close` matches [`ReplyVectored`](Response::ReplyVectored)'s,

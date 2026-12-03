@@ -162,8 +162,9 @@ pub enum CloseReason {
     /// this one connection, never the server), or a body read failed with this errno.
     FileBody(Errno),
     /// A file-sourced reply body hit EOF before its declared length: the file shrank after the header committed to a
-    /// Content-Length, which the framing cannot renegotiate. The connection closes mid-body so the peer sees a
-    /// truncated transfer rather than a short body presented as complete.
+    /// Content-Length, which the framing cannot renegotiate. The connection closes so that the peer never takes a
+    /// short body for a complete one. A body small enough for its head to wait for the read has sent nothing at all, so
+    /// its peer sees no response.
     FileBodyTruncated,
     /// A kTLS connection delivered a non-`application_data` record (a post-handshake handshake message, TLS 1.3
     /// KeyUpdate, or alert). The server closes rather than handle it (renegotiation/rekey are out of scope); a

@@ -27,6 +27,11 @@ pub(super) enum Delivery {
 }
 use crate::sync::Arc;
 
+/// The largest file body whose head waits for the body's read. A larger body sends its head at once because the read it
+/// would wait for grows with its size while the send it saves does not.
+#[cfg(feature = "uring-fs")]
+const HEAD_WAIT_MAX: u64 = 64 * 1024;
+
 // The stages that run the consumer's framer/body handler - the only bounds this file needs (the accept handler never
 // runs here).
 impl<U, AcceptFn, HeaderFn, BodyFn> Server<U, AcceptFn, HeaderFn, BodyFn>
@@ -344,10 +349,9 @@ impl<U, AcceptFn, HeaderFn, BodyFn> Server<U, AcceptFn, HeaderFn, BodyFn> {
     /// Enact [`Response::ReplyFile`]. Queue the head, install the tail, and issue the first read. With no fs pool to
     /// read on, or a range whose arithmetic wrapped, the connection closes, never a short body.
     ///
-    /// A body already streaming is not a refusal and must not become one. Two tails' chunks would interleave on the
-    /// wire, but the first response's head is already sent, so shedding the connection would destroy the response that
-    /// did nothing wrong. The second queues behind the current body through the diversion every other PDU uses, and
-    /// installs when it retires.
+    /// A body already streaming is not a refusal and must not become one. Shedding the connection would destroy the
+    /// first response although it did nothing wrong. The second body queues behind the current one through the
+    /// diversion that every other PDU uses and installs when the first retires.
     #[cfg(feature = "uring-fs")]
     #[allow(clippy::too_many_arguments)] // a Response variant unpacked
     pub(super) fn begin_file_reply(
@@ -428,6 +432,7 @@ impl<U, AcceptFn, HeaderFn, BodyFn> Server<U, AcceptFn, HeaderFn, BodyFn> {
     #[cfg(feature = "uring-fs")]
     fn install_file_reply(&mut self, slot: u32, generation: u32, next: PendingFile) -> errno::Result<()> {
         let close = next.close;
+        let hold = next.len <= HEAD_WAIT_MAX.min(self.cfg.fs_body_chunk as u64);
         {
             let conn = self.core.table.conn_mut(slot);
             // Head first - the diversion is not yet on - then the tail; its chunks follow as reads complete, the last
@@ -438,12 +443,27 @@ impl<U, AcceptFn, HeaderFn, BodyFn> Server<U, AcceptFn, HeaderFn, BodyFn> {
                 conn.close_on_flush = Some(CloseReason::HandlerClosed);
             }
         }
+        // The head of a small body that fits one read waits for that read so that both leave in one send. Any other
+        // head is staged before its read because the kernel takes them in order and a read it takes first can delay
+        // the head.
+        if hold {
+            self.drive_file_tail(slot, generation, false)?;
+            let Some(conn) = self.core.table.get_conn(slot) else {
+                return Ok(());
+            };
+            if conn.closing || conn.file_tail.as_ref().is_some_and(|t| t.reading) {
+                return Ok(());
+            }
+        }
         // The dry checks are tail-guarded, so a flush-close armed here waits for the last chunk rather than truncating
         // the body.
         if close {
             self.core.drive_flush_close(slot, generation)?;
         } else {
             self.core.kick_send(slot, generation)?;
+        }
+        if hold {
+            return Ok(());
         }
         self.drive_file_tail(slot, generation, false)
     }
@@ -491,8 +511,8 @@ impl<U, AcceptFn, HeaderFn, BodyFn> Server<U, AcceptFn, HeaderFn, BodyFn> {
         if !self.core.table.conn_mut(slot).tail_claim_chunk() {
             return Ok(()); // this body's share is out; a flush frees one
         }
-        // The ring picks the buffer when the read completes. Without one registered the read supplies its own, freed
-        // when the chunk flushes - the same degradation the recv path takes.
+        // The kernel picks the buffer from the ring when it issues the read. Without one registered the read supplies
+        // its own, freed when the chunk flushes - the same degradation the recv path takes.
         let dest = match (&self.core.body_bufs, owned) {
             (Some(_), false) => crate::uring_fs::core::PumpDest::Group(crate::uring::bufring::BGID_FILE_BODY),
             _ => crate::uring_fs::core::PumpDest::Owned(Vec::with_capacity(chunk)),
@@ -602,7 +622,10 @@ impl<U, AcceptFn, HeaderFn, BodyFn> Server<U, AcceptFn, HeaderFn, BodyFn> {
                 let grew = self.core.body_bufs.as_mut().is_some_and(|p| p.grow(armed));
                 self.core.mark_buf_stats();
                 self.core.table.conn_mut(slot).tail_release_chunk();
-                return self.drive_file_tail(slot, generation, !grew);
+                self.drive_file_tail(slot, generation, !grew)?;
+                // A head that waited for this read goes out now because a parked body can take this read's op slot
+                // first (`redrive_parked_tail`) and park the retry.
+                return self.core.kick_send(slot, generation);
             }
             Err(e) => {
                 self.core.requeue_body_bid(bid);
@@ -611,9 +634,9 @@ impl<U, AcceptFn, HeaderFn, BodyFn> Server<U, AcceptFn, HeaderFn, BodyFn> {
             Ok(n) => n as u64,
         };
         if n == 0 {
-            // EOF before the declared length: the file shrank after the header committed to a Content-Length. The
-            // framing cannot renegotiate, so close mid-body - the peer sees a truncated transfer, never a short body
-            // presented as complete.
+            // EOF before the declared length means the file shrank after the head declared a Content-Length. Closing
+            // keeps the peer from taking a short body for a complete one. When the head waited for this read, the peer
+            // sees no response at all.
             self.core.requeue_body_bid(bid);
             return self.core.close_conn(slot, generation, CloseReason::FileBodyTruncated);
         }

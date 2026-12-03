@@ -15,6 +15,9 @@ enum Sent {
     Plain,
     /// Inline as an empty `SendBuf::recycled` buffer.
     SingleEmpty,
+    /// Inline as a vectored reply of an empty `SendBuf::recycled` buffer and a plain segment that holds the bytes. Each
+    /// request makes one claim. The large counter sees each claim that the pool cannot serve.
+    MarkedWithEmpty,
     /// An empty reply through a `Deferred`.
     MarkedDeferredEmpty,
 }
@@ -62,6 +65,16 @@ fn reply_cost(warmup: usize, measured: usize, sent: Sent) -> Option<(usize, usiz
                 Sent::SingleEmpty => {
                     reply.clear();
                     Response::ReplyBuf(SendBuf::recycled(reply))
+                }
+                Sent::MarkedWithEmpty => {
+                    reply.clear();
+                    let mut bytes = Vec::new();
+                    bytes.extend_from_slice(&(ANSWER.len() as u32).to_be_bytes());
+                    bytes.extend_from_slice(ANSWER);
+                    Response::ReplyVectored {
+                        segments: vec![SendBuf::recycled(reply), bytes.into()],
+                        close: false,
+                    }
                 }
                 Sent::MarkedDeferredEmpty => {
                     reply.clear();
@@ -190,33 +203,64 @@ fn a_single_buffer_reply_from_the_pool_allocates_nothing() {
     );
 }
 
+/// A claimed buffer that comes back empty still goes home whether it is given inline or through a `Deferred`. No `Home`
+/// can return such a buffer because it never becomes a queue entry. A lost buffer costs each such request a new
+/// allocation.
+///
+/// The window of an empty reply closes on the connection's half-close and so includes the teardown. The large counter
+/// does not see the teardown. A lost claim shows there as one large allocation for each request.
 #[test]
 fn an_empty_reply_from_the_pool_gives_its_storage_back() {
     let _turn = MEASURING.lock().unwrap_or_else(|e| e.into_inner());
-    // The window includes the fixed cost of the teardown. The test checks the cost per request.
     const FEW: usize = 4;
     const MANY: usize = 64;
     for sent in [Sent::SingleEmpty, Sent::MarkedDeferredEmpty] {
-        let Some((_, few)) = reply_cost(8, FEW, sent) else {
+        let Some((few, _)) = reply_cost(8, FEW, sent) else {
             return; // io_uring unavailable
         };
-        let Some((_, many)) = reply_cost(8, MANY, sent) else {
+        let Some((many, _)) = reply_cost(8, MANY, sent) else {
             return;
         };
-        let per_request = many.saturating_sub(few) as f64 / (MANY - FEW) as f64;
         assert!(
-            per_request < 0.25,
-            "an empty {sent:?} reply from the pool allocates {per_request:.2} per request: \
-             {FEW} cost {few}, {MANY} cost {many}"
+            many <= few + 4,
+            "an empty {sent:?} reply costs a claim a request: {FEW} cost {few} large allocations, {MANY} cost {many}"
         );
     }
     // This control fails if the window measured nothing.
-    let Some((_, plain)) = reply_cost(8, MANY, Sent::Plain) else {
+    let Some((plain, _)) = reply_cost(8, MANY, Sent::Plain) else {
         return;
     };
     assert!(
         plain >= 60,
-        "{MANY} unmarked replies cost {plain} allocations, so the rows above may have measured an empty window"
+        "{MANY} unmarked replies cost {plain} large allocations, so the rows above may have measured an empty window"
+    );
+}
+
+/// `enqueue_reply_segments` drops an empty segment. No queue entry can therefore return its storage.
+///
+/// The reply's bytes ride a plain segment. Each request makes one claim. The large counter reads the claims that the
+/// pool could not serve. The control is the same measurement with the storage unmarked.
+#[test]
+fn an_empty_segment_of_a_vectored_reply_gives_its_storage_back() {
+    let _turn = MEASURING.lock().unwrap_or_else(|e| e.into_inner());
+    const FEW: usize = 4;
+    const MANY: usize = 64;
+    let Some((few, _)) = reply_cost(8, FEW, Sent::MarkedWithEmpty) else {
+        return; // io_uring unavailable
+    };
+    let Some((many, _)) = reply_cost(8, MANY, Sent::MarkedWithEmpty) else {
+        return;
+    };
+    assert!(
+        many <= few + 4,
+        "an empty segment costs a claim a request: {FEW} cost {few} large allocations, {MANY} cost {many}"
+    );
+    let Some((plain, _)) = reply_cost(8, MANY, Sent::Plain) else {
+        return;
+    };
+    assert!(
+        plain >= 60,
+        "{MANY} unmarked replies cost {plain} large allocations, so the rows above may have measured nothing"
     );
 }
 

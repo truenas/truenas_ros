@@ -66,9 +66,7 @@ openssl = { version = "0.10", optional = true }
 #
 # The count is `MODELS` in `.github/workflows/ci.yml`, and this comment
 # names it rather than repeating it. A third copy is a third thing to keep
-# in step, and it was already out: this line read 24 against a lane and a
-# CLAUDE.md that both read 25, so the command documented HERE exited 1 on
-# a tree where the real lane was green.
+# in step.
 [target.'cfg(loom)'.dependencies]
 loom = { version = "0.7" }
 

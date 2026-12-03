@@ -385,9 +385,10 @@ fn user_data_round_trip() {
             | Op::RecvRetry
             | Op::Maintain
             | Op::Handoff
+            | Op::SendProbe
             | Op::Handed => {}
         }
-        21
+        22
     };
     // Every decodable op value: `from_u8` must invert the discriminant (a renumbered enum with a stale table shows
     // up here), and the decoded set must cover every variant.

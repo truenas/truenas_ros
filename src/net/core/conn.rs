@@ -62,6 +62,9 @@ pub(crate) enum Op {
     /// An `IORING_OP_MSG_RING` sending an accepted connection's descriptor to the ring of a spread with the fewest
     /// connections (server-only). The slot field is this ring's slot and the generation field the listener index.
     Handoff = 24,
+    /// A `SIOCOUTQ` socket `URING_CMD` for a send that its clock cut short (`Reactor::on_send_probe`). It is counted in
+    /// `conn.ops`.
+    SendProbe = 25,
     /// The completion another ring's `Handoff` posts here: `res` is the slot the kernel installed the connection in,
     /// and the slot field is the listener index (server-only). Its tag is
     /// [`TAG_POSTED`](crate::uring::user_data::TAG_POSTED), since nothing on this ring staged it.
@@ -92,6 +95,7 @@ impl Op {
             21 => Op::RecvRetry,
             23 => Op::Maintain,
             24 => Op::Handoff,
+            25 => Op::SendProbe,
             crate::uring::user_data::TAG_POSTED => Op::Handed,
             _ => return None,
         })
@@ -807,6 +811,13 @@ pub(crate) struct Connection<U> {
     // `io_uring/net.c`). A peer FIN in the middle of a frame looks the same, and only the flag tells them apart.
     pub recv_timed_out: bool,
     pub send_timed_out: bool,
+    /// Bytes the kernel has taken from this connection's sends.
+    pub sent_total: u64,
+    /// How many of `sent_total` the peer had acknowledged when the send clock last cut a send short. A send that
+    /// finishes in time clears it.
+    pub send_acked_mark: Option<u64>,
+    /// Whether the cut that the probe in flight answers copied nothing.
+    pub send_cut_empty: bool,
     // A `RecvRetry` backoff timer is pending for this connection's parked read. Set at arm, cleared when the timer's
     // CQE is consumed - the dedup that keeps a connection whose park is re-entered (another path pumped it meanwhile
     // and hit the dry pool again) at one live timer.
