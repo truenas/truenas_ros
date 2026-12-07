@@ -431,3 +431,70 @@ fn protocol_context_types_are_debug() {
         "Request Debug must not print the connection state: {request}"
     );
 }
+
+/// A control hook handed a facade of the fs reactor submits an op through it, and the op's callback runs with the op's
+/// own result, with no connection behind the facade.
+#[cfg(feature = "uring-fs")]
+#[test]
+fn a_control_hook_with_fs_submits_ops_whose_callbacks_run() {
+    use std::ffi::CString;
+    use truenas_ros::sync_fs::{OFlag, OpenHow};
+    use truenas_ros::uring_fs::Anchor;
+
+    let dir = truenas_ros::tempdir().unwrap();
+    std::fs::write(dir.path().join("f.txt"), b"x").unwrap();
+    let anchor = match Anchor::open(dir.path()) {
+        Ok(a) => a,
+        Err(e) if should_skip(&e) => return,
+        Err(e) => panic!("anchor open: {e}"),
+    };
+    let cfg = ServerConfig {
+        pool_size: 4,
+        fs_ops: 8,
+        ..ServerConfig::default()
+    };
+    let addr = ServerAddr::Tcp("127.0.0.1:0".parse::<SocketAddrV4>().unwrap());
+    let proto = length_prefixed(PrefixWidth::U32, Endian::Big, false, echo);
+    let mut server = match Server::with_config([addr], cfg, proto) {
+        Ok(s) => s,
+        Err(e) if should_skip(&e) => return,
+        Err(e) => panic!("bind with fs pool: {e}"),
+    };
+    let who = server.register_self().expect("register_self");
+    let (opened_tx, opened_rx) = std::sync::mpsc::channel::<bool>();
+    server.set_control_hook_with_fs(move |message, fs| {
+        let name: Box<CString> = message.downcast().expect("a name");
+        let mut fs = fs.expect("a server with an fs pool hands a facade");
+        let opened = opened_tx.clone();
+        fs.open(
+            who,
+            &anchor,
+            &name,
+            OpenHow::new().flags(OFlag::O_RDONLY),
+            move |done, fs| {
+                let file = done.file();
+                let found = file.is_some();
+                file.into_iter().for_each(|file| fs.close(file));
+                opened.send(found).expect("the test holds the receiver");
+            },
+        );
+    });
+    let control = server.control_handle();
+    let stop = server.shutdown_handle();
+    let client = thread::spawn(move || {
+        let _stop = ShutdownOnDrop(stop.clone());
+        control.send(Box::new(c"f.txt".to_owned()));
+        control.send(Box::new(c"missing".to_owned()));
+        let wait = || {
+            opened_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the open's callback ran")
+        };
+        let opened = (wait(), wait());
+        stop.shutdown();
+        opened
+    });
+    server.serve_forever().expect("serve_forever");
+    let opened = client.join().expect("client thread");
+    assert_eq!(opened, (true, false), "each open answers with its own result");
+}

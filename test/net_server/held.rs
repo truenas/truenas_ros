@@ -895,3 +895,87 @@ fn turns_and_placed_bodies_go_on_in_the_order_they_came() {
         "in the order they came"
     );
 }
+
+/// A held hook handed a facade of the fs reactor submits an op through it at its turn, and the op's callback runs with
+/// the op's own result.
+#[cfg(feature = "uring-fs")]
+#[test]
+fn a_held_hook_with_fs_submits_an_op_whose_callback_runs() {
+    use std::cell::OnceCell;
+    use std::rc::Rc;
+    use truenas_ros::net::server::BodyRecycler;
+    use truenas_ros::sync_fs::{OFlag, OpenHow};
+    use truenas_ros::uring_fs::Anchor;
+
+    let dir = truenas_ros::tempdir().unwrap();
+    std::fs::write(dir.path().join("f.txt"), b"x").unwrap();
+    let anchor = match Anchor::open(dir.path()) {
+        Ok(a) => a,
+        Err(e) if should_skip(&e) => return,
+        Err(e) => panic!("anchor open: {e}"),
+    };
+    let seam: Rc<OnceCell<BodyRecycler>> = Rc::new(OnceCell::new());
+    let h_seam = Rc::clone(&seam);
+    let proto = Protocol {
+        accept: |_: Incoming<'_>| Some(()),
+        header: length_prefix_header::<()>(PrefixWidth::U32, Endian::Big, false),
+        body: move |req: Request<'_, ()>| {
+            if &*req.body == b"turn" {
+                h_seam.get().expect("filled before serving").queue_turn();
+            }
+            Response::Reply(echo_frame(b"ok"))
+        },
+    };
+    let cfg = ServerConfig {
+        pool_size: 4,
+        fs_ops: 8,
+        held_cap: Some(256 * 1024),
+        ..ServerConfig::default()
+    };
+    let addr = ServerAddr::Tcp("127.0.0.1:0".parse::<SocketAddrV4>().unwrap());
+    let mut server = match Server::with_config([addr], cfg, proto) {
+        Ok(s) => s,
+        Err(e) if should_skip(&e) => return,
+        Err(e) => panic!("bind with fs pool: {e}"),
+    };
+    let recycler = server.body_recycler().expect("a server keeps a body pool");
+    seam.set(recycler).unwrap_or_else(|_| panic!("set once"));
+    let who = server.register_self().expect("register_self");
+    let (opened_tx, opened_rx) = std::sync::mpsc::channel::<bool>();
+    server.set_held_hook_with_fs(move |fs| {
+        let mut fs = fs.expect("a server with an fs pool hands a facade");
+        let opened = opened_tx.clone();
+        fs.open(
+            who,
+            &anchor,
+            c"f.txt",
+            OpenHow::new().flags(OFlag::O_RDONLY),
+            move |done, fs| {
+                let file = done.file();
+                let found = file.is_some();
+                file.into_iter().for_each(|file| fs.close(file));
+                opened.send(found).expect("the test holds the receiver");
+            },
+        );
+    });
+    let ServerAddr::Tcp(v4) = server.local_addrs().remove(0) else {
+        panic!("expected Tcp");
+    };
+    let stop = server.shutdown_handle();
+    let client = thread::spawn(move || {
+        let _stop = ShutdownOnDrop(stop.clone());
+        let mut s = connect_tcp(v4).expect("connect");
+        send_framed(&mut s, b"turn").expect("send");
+        assert_eq!(recv_framed(&mut s).expect("reply"), b"ok");
+        let opened = opened_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the open's callback ran");
+        stop.shutdown();
+        opened
+    });
+    server.serve_forever().expect("serve_forever");
+    assert!(
+        client.join().expect("client thread"),
+        "the file the hook opened was found"
+    );
+}

@@ -169,12 +169,46 @@ struct Handlers<U, AcceptFn, HeaderFn, BodyFn> {
     /// messages are dropped.
     control: Option<ControlFn>,
     /// Runs once for each turn the consumer queued, as the loop reaches it ([`Server::set_held_hook`]).
-    held: Option<Box<dyn FnMut()>>,
+    held: Option<HeldFn>,
 }
 
-/// The control hook: the message, on the loop thread, nothing else - the state it acts on is whatever it captured when
-/// it was built there.
-type ControlFn = Box<dyn FnMut(Box<dyn std::any::Any + Send>)>;
+/// The control hook, on the loop thread. The state it acts on is whatever it captured when it was built there.
+enum ControlFn {
+    /// It takes the message alone ([`Server::set_control_hook`]).
+    Message(Box<dyn FnMut(Box<dyn std::any::Any + Send>)>),
+    /// It takes the message and a facade of the fs reactor ([`Server::set_control_hook_with_fs`]).
+    #[cfg(feature = "uring-fs")]
+    WithFs(ControlWithFs),
+}
+
+/// A control hook that takes the message and a facade of the fs reactor.
+#[cfg(feature = "uring-fs")]
+type ControlWithFs = Box<dyn FnMut(Box<dyn std::any::Any + Send>, Option<crate::uring_fs::FsConn<'_>>)>;
+
+/// The held hook, on the loop thread.
+enum HeldFn {
+    /// It takes nothing ([`Server::set_held_hook`]).
+    Plain(Box<dyn FnMut()>),
+    /// It takes a facade of the fs reactor ([`Server::set_held_hook_with_fs`]).
+    #[cfg(feature = "uring-fs")]
+    WithFs(HeldWithFs),
+}
+
+/// A held hook that takes a facade of the fs reactor.
+#[cfg(feature = "uring-fs")]
+type HeldWithFs = Box<dyn FnMut(Option<crate::uring_fs::FsConn<'_>>)>;
+
+/// A facade of the fs reactor `fs` that acts for no connection, for a hook, or `None` with no fs pool. No connection's
+/// close cancels an op submitted through it, so its callback runs whatever becomes of the connection whose work the
+/// hook carries on.
+#[cfg(feature = "uring-fs")]
+fn hook_fs<'a>(
+    fs: &'a mut Option<crate::uring_fs::core::FsCore>,
+    engine: &'a mut Engine,
+) -> Option<crate::uring_fs::FsConn<'a>> {
+    fs.as_mut()
+        .map(|fs| crate::uring_fs::core::FsConn::new(fs, engine, None))
+}
 
 /// Work injected by other threads, drained on each wake. Deferred replies, pushes and control messages ride `inject_*`,
 /// and kTLS handshake outcomes ride `handshake_*`, typed over `U` and kept apart so [`Injected`] stays non-generic.
@@ -843,12 +877,24 @@ impl<U, AcceptFn, HeaderFn, BodyFn> Server<U, AcceptFn, HeaderFn, BodyFn> {
     /// Install the hook that receives every [`ControlHandle::send`] message, on the loop thread, between two batches of
     /// completions. Built here, before serving, it can share state with the protocol handlers (an `Rc` both captured)
     /// and swap it in place; the message it is handed is the `Send` part, which it downcasts. A message arriving with
-    /// no hook installed is dropped.
+    /// no hook installed is dropped. A second call of either form replaces the first hook.
     pub fn set_control_hook<F>(&mut self, hook: F)
     where
         F: FnMut(Box<dyn std::any::Any + Send>) + 'static,
     {
-        self.handlers.control = Some(Box::new(hook));
+        self.handlers.control = Some(ControlFn::Message(Box::new(hook)));
+    }
+
+    /// Install the control hook as [`Server::set_control_hook`] does, handing it with each message a facade of the fs
+    /// reactor that acts for no connection, or `None` on a server with no fs pool ([`ServerConfig::fs_ops`] of 0). No
+    /// connection's close cancels an op the hook submits through it, so the hook can carry on the work of a request
+    /// whose connection has gone, and only the op table bounds those ops.
+    #[cfg(feature = "uring-fs")]
+    pub fn set_control_hook_with_fs<F>(&mut self, hook: F)
+    where
+        F: FnMut(Box<dyn std::any::Any + Send>, Option<crate::uring_fs::FsConn<'_>>) + 'static,
+    {
+        self.handlers.control = Some(ControlFn::WithFs(Box::new(hook)));
     }
 
     /// Install a hook that runs on the loop thread once for each turn the consumer queues with
@@ -858,12 +904,23 @@ impl<U, AcceptFn, HeaderFn, BodyFn> Server<U, AcceptFn, HeaderFn, BodyFn> {
     /// neither kind keeps the other back for good. The hook never runs inside [`BodyRecycler::queue_turn`] or any other
     /// call of the consumer's. What it takes out ([`BodyRecycler::take_out`]) counts before the next thing held back is
     /// looked at, so what is held back passes the cap by one at most. A turn whose call the consumer no longer has runs
-    /// it with nothing to let go. A second call replaces the first hook.
+    /// it with nothing to let go. A second call of either form replaces the first hook.
     pub fn set_held_hook<F>(&mut self, hook: F)
     where
         F: FnMut() + 'static,
     {
-        self.handlers.held = Some(Box::new(hook));
+        self.handlers.held = Some(HeldFn::Plain(Box::new(hook)));
+    }
+
+    /// Install the held hook as [`Server::set_held_hook`] does, handing it for each turn a facade of the fs reactor
+    /// that acts for no connection, as [`Server::set_control_hook_with_fs`] hands one, or `None` on a server with no fs
+    /// pool.
+    #[cfg(feature = "uring-fs")]
+    pub fn set_held_hook_with_fs<F>(&mut self, hook: F)
+    where
+        F: FnMut(Option<crate::uring_fs::FsConn<'_>>) + 'static,
+    {
+        self.handlers.held = Some(HeldFn::WithFs(Box::new(hook)));
     }
 
     /// Install a hook invoked once per connection as it begins closing:

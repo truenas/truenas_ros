@@ -143,8 +143,11 @@ where
             let (slot, gen64) = match next {
                 None => return Ok(()),
                 Some(HeldBack::Turn) => {
-                    if let Some(hook) = self.handlers.held.as_mut() {
-                        hook();
+                    match self.handlers.held.as_mut() {
+                        Some(super::HeldFn::Plain(hook)) => hook(),
+                        #[cfg(feature = "uring-fs")]
+                        Some(super::HeldFn::WithFs(hook)) => hook(super::hook_fs(&mut self.fs, &mut self.core.engine)),
+                        None => {}
                     }
                     continue;
                 }

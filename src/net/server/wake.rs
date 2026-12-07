@@ -220,8 +220,13 @@ where
             // A control message concerns no connection, so it needs no liveness check, and it runs here between
             // completion batches whatever the loop's state, a drain included.
             if let Injected::Control(message) = msg {
-                if let Some(hook) = self.handlers.control.as_mut() {
-                    hook(message);
+                match self.handlers.control.as_mut() {
+                    Some(super::ControlFn::Message(hook)) => hook(message),
+                    #[cfg(feature = "uring-fs")]
+                    Some(super::ControlFn::WithFs(hook)) => {
+                        hook(message, super::hook_fs(&mut self.fs, &mut self.core.engine))
+                    }
+                    None => {}
                 }
                 continue;
             }
