@@ -764,6 +764,7 @@ fn placed_bodies_past_the_held_cap_wait_their_turn() {
 /// a time while each takes the count to the cap, so a stream of turns keeps no body back and a stream of bodies keeps
 /// no turn back. The hook runs once for each turn, from the loop and never inside the call that queued it, and only
 /// under the cap.
+#[cfg(feature = "uring-fs")]
 #[test]
 fn turns_and_placed_bodies_go_on_in_the_order_they_came() {
     use std::cell::{Cell, OnceCell, RefCell};
@@ -834,7 +835,7 @@ fn turns_and_placed_bodies_go_on_in_the_order_they_came() {
     let recycler = server.body_recycler().expect("a server keeps a body pool");
     seam.set(recycler.clone()).unwrap_or_else(|_| panic!("set once"));
     let (k_went, k_runs, k_ran) = (Rc::clone(&went), Rc::clone(&runs), Arc::clone(&ran));
-    server.set_held_hook(move || {
+    server.set_held_hook_with_fs(move |_| {
         assert!(recycler.held() < CAP, "a turn goes on only under the cap");
         k_runs.set(k_runs.get() + 1);
         k_went.borrow_mut().push(format!("turn {}", k_runs.get()));
