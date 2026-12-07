@@ -168,8 +168,9 @@ struct Handlers<U, AcceptFn, HeaderFn, BodyFn> {
     /// Runs each [`ControlHandle::send`] message on the loop thread ([`Server::set_control_hook`]); without one the
     /// messages are dropped.
     control: Option<ControlFn>,
-    /// Runs once for each turn the consumer queued, as the loop reaches it ([`Server::set_held_hook`]).
-    held: Option<HeldFn>,
+    /// Runs once for each turn the consumer queued, as the loop reaches it ([`Server::set_held_hook_with_fs`]).
+    #[cfg(feature = "uring-fs")]
+    held: Option<HeldWithFs>,
 }
 
 /// The control hook, on the loop thread. The state it acts on is whatever it captured when it was built there.
@@ -185,16 +186,7 @@ enum ControlFn {
 #[cfg(feature = "uring-fs")]
 type ControlWithFs = Box<dyn FnMut(Box<dyn std::any::Any + Send>, Option<crate::uring_fs::FsConn<'_>>)>;
 
-/// The held hook, on the loop thread.
-enum HeldFn {
-    /// It takes nothing ([`Server::set_held_hook`]).
-    Plain(Box<dyn FnMut()>),
-    /// It takes a facade of the fs reactor ([`Server::set_held_hook_with_fs`]).
-    #[cfg(feature = "uring-fs")]
-    WithFs(HeldWithFs),
-}
-
-/// A held hook that takes a facade of the fs reactor.
+/// The held hook, on the loop thread, which takes a facade of the fs reactor.
 #[cfg(feature = "uring-fs")]
 type HeldWithFs = Box<dyn FnMut(Option<crate::uring_fs::FsConn<'_>>)>;
 
@@ -529,6 +521,7 @@ where
                 body: protocol.body,
                 tls_handshake: None,
                 control: None,
+                #[cfg(feature = "uring-fs")]
                 held: None,
             },
             listeners,
@@ -899,28 +892,20 @@ impl<U, AcceptFn, HeaderFn, BodyFn> Server<U, AcceptFn, HeaderFn, BodyFn> {
 
     /// Install a hook that runs on the loop thread once for each turn the consumer queues with
     /// [`BodyRecycler::queue_turn`], as the loop reaches the turn with [`BodyRecycler::held`] under
-    /// [`held_cap`](ServerConfig::held_cap). Turns and the reads the cap holds back go on in one queue in the order
-    /// they came, so a call held for bytes goes on with no tick and no poll, even when every connection waits, and
-    /// neither kind keeps the other back for good. The hook never runs inside [`BodyRecycler::queue_turn`] or any other
-    /// call of the consumer's. What it takes out ([`BodyRecycler::take_out`]) counts before the next thing held back is
-    /// looked at, so what is held back passes the cap by one at most. A turn whose call the consumer no longer has runs
-    /// it with nothing to let go. A second call of either form replaces the first hook.
-    pub fn set_held_hook<F>(&mut self, hook: F)
-    where
-        F: FnMut() + 'static,
-    {
-        self.handlers.held = Some(HeldFn::Plain(Box::new(hook)));
-    }
-
-    /// Install the held hook as [`Server::set_held_hook`] does, handing it for each turn a facade of the fs reactor
-    /// that acts for no connection, as [`Server::set_control_hook_with_fs`] hands one, or `None` on a server with no fs
-    /// pool.
+    /// [`held_cap`](ServerConfig::held_cap), handing it a facade of the fs reactor that acts for no connection, as
+    /// [`Server::set_control_hook_with_fs`] hands one, or `None` on a server with no fs pool. Turns and the reads the
+    /// cap holds back go on in one queue in the order they came, so a call held for bytes goes on with no tick and no
+    /// poll, even when every connection waits, and neither kind keeps the other back for good. The hook never runs
+    /// inside [`BodyRecycler::queue_turn`] or any other call of the consumer's. What it takes out
+    /// ([`BodyRecycler::take_out`]) counts before the next thing held back is looked at, so what is held back passes
+    /// the cap by one at most. A turn whose call the consumer no longer has runs it with nothing to let go. A second
+    /// call replaces the first hook. With no hook installed, a turn runs nothing.
     #[cfg(feature = "uring-fs")]
     pub fn set_held_hook_with_fs<F>(&mut self, hook: F)
     where
         F: FnMut(Option<crate::uring_fs::FsConn<'_>>) + 'static,
     {
-        self.handlers.held = Some(HeldFn::WithFs(Box::new(hook)));
+        self.handlers.held = Some(Box::new(hook));
     }
 
     /// Install a hook invoked once per connection as it begins closing:

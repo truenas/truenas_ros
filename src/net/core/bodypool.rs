@@ -437,8 +437,8 @@ impl BodyRecycler {
     }
 
     /// Queue a turn behind what the ring holds back, the reads and the turns queued before it, for which the server
-    /// runs its held hook once (`Server::set_held_hook`) as its loop reaches the turn with the bytes held under the
-    /// cap. The hook never runs inside this call.
+    /// runs its held hook once (`Server::set_held_hook_with_fs`) as its loop reaches the turn with the bytes held under
+    /// the cap. The hook never runs inside this call.
     #[cfg(feature = "net-server")]
     pub fn queue_turn(&self) {
         self.pool.borrow_mut().hold_back(HeldBack::Turn);
