@@ -131,7 +131,7 @@ env:
   # single_flight, offload_pool, user_data, sys, path::shape, errno - so
   # they genuinely execute, taking real coverage from ~9 tests to the
   # executing count above.
-  # `uring::engine`'s 7 are guard-gated and will skip; they are counted
+  # `uring::engine`'s 6 are guard-gated and will skip; they are counted
   # for the tripwire, not claimed as coverage.
   #
   # No libtest assertion can distinguish executed from vacuous. Making
@@ -165,11 +165,12 @@ env:
   # here; 131 added the closed gate of a `SelfRegistrar` and 132 the
   # zero-copy rows of the completion count, and removing both took the
   # count back to 130; 131 adds the clamp test of
-  # `KernelTimespec::relative`.) If that friction is unwanted,
+  # `KernelTimespec::relative`, and 130 drops the engine test that pinned
+  # an io_uring bug the kernel has since fixed.) If that friction is unwanted,
   # `-lt` pinned at the TRUE count still catches deletion, which is
   # the failure mode; what it must not be again is a floor far below
   # what runs.
-  MIRI_TESTS: "131"
+  MIRI_TESTS: "130"
 
   # The `http` band, run as its own step under its own feature set.
   # Exact for the same reason, and bumped by the same rule: 32 at the

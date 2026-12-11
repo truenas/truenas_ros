@@ -158,21 +158,11 @@ impl Engine {
     /// link still completes `-ECANCELED`, so the countdown reaches zero. `IOSQE_CQE_SKIP_SUCCESS` is deliberately not
     /// used, since the accounting assumes one CQE per SQE.
     ///
-    /// # Fail-fast applies to some opcodes and not others
+    /// # A failed op cancels the links after it
     ///
-    /// The kernel breaks a chain only when the failing op calls `req_set_fail()`.
-    ///
-    /// | family | breaks the chain? |
-    /// |---|---|
-    /// | `rw.c`, `splice.c`, `openclose.c`, `nop.c` | yes |
-    /// | `fs.c` - linkat/renameat/unlinkat/mkdirat/symlinkat | **no** |
-    /// | `sync.c` - fsync/fallocate/sync_file_range | **no** |
-    /// | `statx.c`, `xattr.c` - statx, f/getxattr, f/setxattr | **no** |
-    /// | any op failing at submission (bad fd, bad prep) | yes |
-    ///
-    /// An fs op that fails sets its result and its successors run regardless, so chaining `linkat` to `renameat` and
-    /// expecting the rename to be skipped is wrong (`linked_fs_ops_do_not_break_the_chain`). Sequence fs ops from
-    /// completions instead.
+    /// An op that fails calls `req_set_fail()`, at submission (`io_init_req`) or with any negative result at issue
+    /// (`io_issue_sqe` in `io_uring/io_uring.c`), and each link after it completes `-ECANCELED`. A link marked
+    /// `IOSQE_IO_HARDLINK` runs whatever the op before it gave.
     #[cfg(feature = "uring-fs")]
     pub(crate) fn stage_chain(
         &mut self,
@@ -408,8 +398,7 @@ mod tests {
         );
     }
 
-    /// Link-breaking works when the failure happens at **submission**: a bad fd fails `io_init_req`, which marks the
-    /// request and cancels the rest of the chain. Contrast `linked_fs_ops_do_not_break_the_chain`.
+    /// A bad fd fails `io_init_req` at submission, which marks the request and cancels the rest of the chain.
     #[test]
     fn chain_breaks_on_a_submission_time_failure() {
         let Some(mut eng) = engine_or_skip() else {
@@ -436,80 +425,6 @@ mod tests {
         eng.inflight = 0;
         // SAFETY: our fd.
         unsafe { libc::close(good) };
-    }
-
-    /// **A failing filesystem op does NOT break its chain.**
-    ///
-    /// `IOSQE_IO_LINK` cancels successors only when the failing op calls `req_set_fail()`, and `fs.c` and `sync.c` do
-    /// not, so a link that fails `EEXIST` is followed by a rename that runs anyway. That is why the durable-create
-    /// commit is not built as a chain. If this test starts failing, the kernel gained fail-fast for fs ops.
-    #[test]
-    fn linked_fs_ops_do_not_break_the_chain() {
-        let Some(mut eng) = engine_or_skip() else {
-            return;
-        };
-        let d = crate::tempdir().expect("tempdir");
-        let p = d.path();
-        std::fs::create_dir(p.join("s")).unwrap();
-        std::fs::create_dir(p.join("o")).unwrap();
-        std::fs::write(p.join("s/taken"), b"unrelated").unwrap();
-        std::fs::write(p.join("o/key"), b"live object").unwrap();
-        let cs = std::ffi::CString::new(p.join("s").to_str().unwrap()).unwrap();
-        let co = std::ffi::CString::new(p.join("o").to_str().unwrap()).unwrap();
-        // SAFETY: valid NUL-terminated paths; the fds are ours to close.
-        let (sfd, ofd, tmp) = unsafe {
-            (
-                libc::open(cs.as_ptr(), libc::O_PATH | libc::O_DIRECTORY),
-                libc::open(co.as_ptr(), libc::O_PATH | libc::O_DIRECTORY),
-                libc::open(cs.as_ptr(), libc::O_TMPFILE | libc::O_RDWR, 0o644),
-            )
-        };
-        assert!(sfd >= 0 && ofd >= 0 && tmp >= 0);
-        let (empty, taken, key) = (c"", c"taken", c"key");
-
-        // Link the unnamed file onto an occupied name (fails EEXIST), with a rename of that same name linked behind it.
-        eng.stage_chain(0x5678, 2, |i, sqe| match i {
-            0 => {
-                sqe.opcode = IORING_OP_LINKAT;
-                sqe.fd = tmp;
-                sqe.addr = empty.as_ptr() as u64;
-                sqe.off_addr2 = taken.as_ptr() as u64;
-                sqe.len = sfd as u32;
-                sqe.op_flags = libc::AT_EMPTY_PATH as u32;
-            }
-            _ => {
-                sqe.opcode = IORING_OP_RENAMEAT;
-                sqe.fd = sfd;
-                sqe.addr = taken.as_ptr() as u64;
-                sqe.off_addr2 = key.as_ptr() as u64;
-                sqe.len = ofd as u32;
-            }
-        })
-        .expect("stage");
-        eng.ring.submit_and_wait(2).expect("submit");
-        let mut got = Vec::new();
-        while let Some(c) = eng.ring.reap() {
-            got.push(c.res);
-        }
-        assert_eq!(
-            got,
-            vec![-libc::EEXIST, 0],
-            "fs ops do not set REQ_F_FAIL, so the rename runs despite the \
-             link failing (see the doc comment)"
-        );
-        assert_eq!(
-            std::fs::read(p.join("o/key")).unwrap(),
-            b"unrelated",
-            "and it clobbered the target with an unrelated file - exactly the \
-             corruption that rules chains out for the commit path"
-        );
-        eng.inflight = 0;
-        // SAFETY: our fds.
-        unsafe {
-            libc::close(sfd);
-            libc::close(ofd);
-            libc::close(tmp);
-        }
     }
 
     /// **Personality ids are per-ring and both spaces start at 1**, so the first registration on any two rings gets the

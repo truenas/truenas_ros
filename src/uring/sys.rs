@@ -338,8 +338,8 @@ pub(crate) const IOSQE_IO_LINK: u8 = 1 << 2;
 pub(crate) const IOSQE_IO_HARDLINK: u8 = 1 << 3;
 
 /// `sqe.flags`: post no completion for this op unless it fails through `req_set_fail` (`io_uring/io_uring.h`), which
-/// only some opcodes call on their own errors. A ring that sets it can no longer take `IOSQE_IO_DRAIN`
-/// (`drain_disabled` in `io_init_req`, `io_uring/io_uring.c`).
+/// `io_issue_sqe` in `io_uring/io_uring.c` calls on any negative result. A ring that sets it can no longer take
+/// `IOSQE_IO_DRAIN` (`drain_disabled` in `io_init_req`, `io_uring/io_uring.c`).
 #[cfg(feature = "uring-fs")]
 pub(crate) const IOSQE_CQE_SKIP_SUCCESS: u8 = 1 << 6;
 
