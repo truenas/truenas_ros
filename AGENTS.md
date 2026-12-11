@@ -42,6 +42,9 @@ reasoning lives.
   refusal with `fchmodat2(AT_EMPTY_PATH)` or `/proc/self/fd` (`fchmod_fd`).
 - Reads and reopens through `/proc/thread-self/fd` are allowed
   (`FsConn::fgetxattr_proc`, `FsConn::reopen_proc`).
+- A chain may set xattrs through `/proc/thread-self/fd` on a file held
+  `O_PATH` that cannot be opened, such as a symlink, since each set answers
+  for itself and no other metadata rides on it (`Chain::through_proc`).
 - `copytree` refuses the mode of a socket or a device node (`guard`).
 - `query_tree` skips only `EACCES`, `EPERM` and `ENOENT` (`is_subtree_skip`).
 - `CredBroker::spawn` runs before any thread exists. Its forked child never

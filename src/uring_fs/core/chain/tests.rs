@@ -60,6 +60,7 @@ fn on(file: &File) -> Chain {
         sets: [None, None, None],
         statx: None,
         sync: false,
+        through_proc: false,
     }
 }
 
@@ -720,6 +721,7 @@ fn a_step_failed_as_a_cancel_is_still_followed_by_the_rest() {
             raw_fd: gone.unwrap_or_else(|| f.fd.as_raw_fd()),
             pers: r.me.0,
             set: (ZFS_SETATTR.as_ptr() as u64, value.as_ptr() as u64, value.len() as u32),
+            proc_path: None,
             stat: std::ptr::addr_of_mut!(*stat) as u64,
             mask: StatxMask::SIZE.bits(),
             len: 0,
@@ -971,4 +973,74 @@ fn a_chain_refused_at_its_first_stage_gives_each_value_back_at_its_place() {
     assert_eq!(done.into_values(), [None, Some(b"2".to_vec()), Some(b"3".to_vec())]);
     assert_eq!(r_free(&r), OPS);
     assert_eq!(r.eng.inflight, 0);
+}
+
+/// A file held `O_PATH` takes no `FSETXATTR`, which is `EBADF`, and a chain through `/proc` sets it through its path at
+/// each place, the second set staged from the completion of the first. The statx still reads the held file.
+#[test]
+fn a_chain_through_proc_sets_a_file_held_o_path_at_each_place() {
+    let mut r = rig();
+    let (f, p) = held(&r, "f", b"bytes");
+    let sets = || {
+        [
+            Some((c"user.first", b"one".to_vec())),
+            Some((c"user.second", b"two".to_vec())),
+            None,
+        ]
+    };
+    let (done, _) = run(&mut r, Chain { sets: sets(), ..on(&f) });
+    assert_eq!(err(done.step(ChainStep::Set(0))), Some(Errno::EBADF), "{done:?}");
+    assert_eq!(xattr(&p, c"user.first"), None);
+    let (done, _) = run(
+        &mut r,
+        Chain {
+            sets: sets(),
+            statx: Some(StatxMask::SIZE),
+            through_proc: true,
+            ..on(&f)
+        },
+    );
+    for place in 0..2 {
+        assert_eq!(
+            done.step(ChainStep::Set(place)).map(|r| r.ok()),
+            Some(Some(0)),
+            "set {place}: {done:?}"
+        );
+    }
+    assert_eq!(xattr(&p, c"user.first").as_deref(), Some(&b"one"[..]));
+    assert_eq!(xattr(&p, c"user.second").as_deref(), Some(&b"two"[..]));
+    assert_eq!(done.stat().expect("the statx ran").size(), 5);
+}
+
+/// A chain through `/proc` with a reopen, a size or an fsync is refused with a marked `EINVAL`, since none of them
+/// takes a file held `O_PATH`. It sets nothing, takes no op slot and gives its value back.
+#[test]
+fn a_chain_through_proc_with_a_reopen_a_size_or_an_fsync_is_refused() {
+    let mut r = rig();
+    let (f, p) = held(&r, "f", b"bytes");
+    let free = r_free(&r);
+    let through = |chain: Chain| Chain {
+        sets: [Some((c"user.x", b"x".to_vec())), None, None],
+        through_proc: true,
+        ..chain
+    };
+    for chain in [
+        through(Chain {
+            reopen: Some(Reopen::AsRing(ReopenAccess::Read)),
+            ..on(&f)
+        }),
+        through(Chain {
+            truncate: Some(1),
+            ..on(&f)
+        }),
+        through(Chain { sync: true, ..on(&f) }),
+    ] {
+        let (done, _) = run(&mut r, chain);
+        assert!(done.was_refused(), "{done:?}");
+        assert_eq!(err(done.step(ChainStep::Set(0))), Some(Errno::EINVAL), "{done:?}");
+        assert_eq!(done.into_values(), [Some(b"x".to_vec()), None, None]);
+    }
+    assert_eq!(xattr(&p, c"user.x"), None);
+    assert_eq!(len_of(&p), 5);
+    assert_eq!(r_free(&r), free, "no op slot was kept");
 }

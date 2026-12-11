@@ -540,6 +540,7 @@ mod tests {
             sets: [Some((c"user.value", b"value".to_vec())), None, None],
             statx: None,
             sync: true,
+            through_proc: false,
         };
         let out: Rc<RefCell<Option<ChainDone>>> = Rc::default();
         let o = Rc::clone(&out);
