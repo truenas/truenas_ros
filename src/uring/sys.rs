@@ -303,12 +303,15 @@ pub(crate) const IORING_OP_SYMLINKAT: u8 = 38;
 pub(crate) const IORING_OP_LINKAT: u8 = 39;
 
 // Extended attributes. The `f*` forms take `needs_file` and **do** accept registered-table files (`IOSQE_FIXED_FILE`) -
-// while still performing a full per-op credential check in `xattr_permission`. The path-based `SETXATTR = 42` is
-// deliberately absent, since the kernel resolves its path from `AT_FDCWD` with `LOOKUP_FOLLOW` (`io_setxattr` in
-// `io_uring/xattr.c`), which cannot be anchored. `GETXATTR` resolves the same way, so it is staged only with the path
-// of a held file under `/proc/thread-self/fd`. All are `REQ_F_FORCE_ASYNC`.
+// while still performing a full per-op credential check in `xattr_permission`. The path-based `SETXATTR` and
+// `GETXATTR` resolve their path from `AT_FDCWD` with `LOOKUP_FOLLOW` (`io_setxattr` in `io_uring/xattr.c`), which
+// cannot be anchored, so each is staged only with the path of a held file under `/proc/thread-self/fd`. All are
+// `REQ_F_FORCE_ASYNC`.
 /// `fd` = file, `addr` = name, `addr2` = value, `len` = size, `op_flags` = `XATTR_CREATE`/`XATTR_REPLACE`.
 pub(crate) const IORING_OP_FSETXATTR: u8 = 41;
+/// `addr` = name, `addr2` = value, `addr3` = path, `len` = size, `op_flags` = `XATTR_CREATE`/`XATTR_REPLACE`. `fd` is
+/// not read, and a registered-table file is `EBADF` (`io_setxattr_prep`).
+pub(crate) const IORING_OP_SETXATTR: u8 = 42;
 /// `fd` = file, `addr` = name, `addr2` = value buffer (written at issue -- must live to the CQE), `len` = size;
 /// `op_flags` must be 0. CQE `res` is the attribute's size.
 pub(crate) const IORING_OP_FGETXATTR: u8 = 43;

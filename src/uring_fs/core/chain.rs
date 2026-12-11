@@ -21,6 +21,11 @@
 //! plain one would cancel the statx, the fsync and the close too. After a set that fails the core stages those three
 //! alone. A link so holds one set at most, and the last set goes with the statx, the fsync and the close.
 //!
+//! **A file held `O_PATH` is set through `/proc`.** With [`Chain::through_proc`] each set is io_uring's `SETXATTR` of
+//! the file's path under `/proc/thread-self/fd`, since `FSETXATTR` of an `O_PATH` descriptor is `EBADF`
+//! (`path_setxattrat` in `fs/xattr.c`). The path names the object itself, a symlink and not its target. Such a chain
+//! has no reopen, no size and no fsync, since none of them takes an `O_PATH` descriptor, and nothing commits its sets.
+//!
 //! **No slot is left to the caller.** Op slot `i` reopens into slot `base + i` of the registered table, so a chain that
 //! has an op has a slot. A chain can end before its close once its reopen worked. A failed `ftruncate`, a close
 //! cancelled before it ran or a refused stage of a later link ends it so. It then leaves a file in the slot, which the
@@ -28,7 +33,9 @@
 //! failed reopen, and a failure at prep of a link the reopen heads, leave it empty.
 
 use super::*;
-use crate::uring::sys::{IORING_OP_CLOSE, IOSQE_CQE_SKIP_SUCCESS, IOSQE_FIXED_FILE, IOSQE_IO_HARDLINK, IoUringSqe};
+use crate::uring::sys::{
+    IORING_OP_CLOSE, IORING_OP_SETXATTR, IOSQE_CQE_SKIP_SUCCESS, IOSQE_FIXED_FILE, IOSQE_IO_HARDLINK, IoUringSqe,
+};
 use std::cell::UnsafeCell;
 
 /// The steps of one chain ([`FsConn::chain`]), each present or not, run in the order of the fields.
@@ -49,6 +56,10 @@ pub struct Chain {
     pub statx: Option<StatxMask>,
     /// Whether to `fsync` the file.
     pub sync: bool,
+    /// Whether to set through the path of `file` under `/proc/thread-self/fd`, for a file held `O_PATH` that cannot be
+    /// opened again, such as a symlink, a socket or a FIFO. A chain with it and a reopen, a size or an fsync is
+    /// refused.
+    pub through_proc: bool,
 }
 
 impl Chain {
@@ -141,7 +152,8 @@ impl ChainDone {
 
     /// Whether this crate refused to run the chain, or a later link of it, rather than the kernel answering. A marked
     /// `EBUSY` is for a full op table or submission queue, and is worth a retry. A marked `EINVAL` is for a chain with
-    /// no step or no personality, or on a ring without the slots.
+    /// no step or no personality, one [`Chain::through_proc`] with a reopen, a size or an fsync, or on a ring without
+    /// the slots.
     pub fn was_refused(&self) -> bool {
         self.refused
     }
@@ -242,6 +254,8 @@ struct ChainEntry {
     sync: bool,
     /// The chain reopened into its slot, so it closes it last.
     reopens: bool,
+    /// The sets name the file's path under `/proc/thread-self/fd`, which the op slot's name bytes hold.
+    proc: bool,
     /// The last step of the link in flight, whose completion is the one tagged [`TAG_CHAIN_END`].
     end: Step,
     /// The core refused to stage a later link.
@@ -262,6 +276,7 @@ impl ChainEntry {
             statx: false,
             sync: false,
             reopens: false,
+            proc: false,
             end: Step::Close,
             refused: false,
         }
@@ -322,6 +337,9 @@ struct Fill {
     pers: u16,
     /// The name and the value of the link's set ([`ChainEntry::set_operands`]).
     set: (u64, u64, u32),
+    /// The path of the file under `/proc/thread-self/fd` that a set names in place of the file, with
+    /// [`Chain::through_proc`].
+    proc_path: Option<u64>,
     stat: u64,
     mask: u32,
     len: u64,
@@ -377,8 +395,16 @@ fn stage_link(eng: &mut Engine, op_slot: u32, gen32: u32, steps: &[Step], f: &Fi
                 sqe.personality = f.pers;
             }
             Step::Set(_) => {
-                sqe.opcode = IORING_OP_FSETXATTR;
-                on_file(sqe);
+                match f.proc_path {
+                    Some(path) => {
+                        sqe.opcode = IORING_OP_SETXATTR;
+                        sqe.addr3 = path;
+                    }
+                    None => {
+                        sqe.opcode = IORING_OP_FSETXATTR;
+                        on_file(sqe);
+                    }
+                }
                 (sqe.addr, sqe.off_addr2, sqe.len) = f.set;
                 sqe.personality = f.pers;
             }
@@ -430,6 +456,7 @@ impl FsCore {
             sets,
             statx,
             sync,
+            through_proc,
         } = chain;
         let file = file.fd;
         // A refusal gives the values back in the order of their places ([`FsCore::chain_done`]).
@@ -438,7 +465,8 @@ impl FsCore {
         };
         let empty =
             reopen.is_none() && truncate.is_none() && sets.iter().all(Option::is_none) && statx.is_none() && !sync;
-        if self.chains.is_none() || pers == 0 || empty {
+        let opened = reopen.is_some() || truncate.is_some() || sync;
+        if self.chains.is_none() || pers == 0 || empty || through_proc && opened {
             self.refuse(eng, waiter, Errno::EINVAL, true, values_of(sets), Some(file));
             return;
         }
@@ -461,6 +489,9 @@ impl FsCore {
         e.state = FsOpState::InFlight { tag: TAG_CHAIN_END };
         e.waiter = Some(waiter);
         e.file = Some(file);
+        // The kernel copies the path at prep, inside the enter that submits each link, as it copies a reopen's name,
+        // and the file parked above keeps its number from being reused meanwhile.
+        let proc_path = through_proc.then(|| e.park_proc_path(raw_fd));
         let reopen = reopen.zip(dir).map(|(r, dir)| {
             let (mut how, _) = r.access().how();
             // A slot of the registered table takes no close-on-exec flag (`__io_openat_prep` in
@@ -500,6 +531,7 @@ impl FsCore {
         c.statx = statx.is_some();
         c.sync = sync;
         c.reopens = reopen.is_some();
+        c.proc = through_proc;
         c.refused = false;
         let mut steps = Steps::new();
         steps.push_if(reopen.is_some(), Step::Reopen);
@@ -516,6 +548,7 @@ impl FsCore {
             raw_fd,
             pers,
             set: c.set_operands(e.value.as_ref(), &steps),
+            proc_path,
             stat: stat as u64,
             mask: c.mask,
             len: truncate.unwrap_or(0),
@@ -590,6 +623,7 @@ impl FsCore {
                         raw_fd: e.file.as_ref().map_or(-1, |f| f.as_raw_fd()),
                         pers: c.pers,
                         set: c.set_operands(e.value.as_ref(), &steps),
+                        proc_path: c.proc.then_some(e.name.as_ptr() as u64),
                         stat,
                         mask: c.mask,
                         len: 0,
@@ -694,7 +728,8 @@ impl<'a> FsConn<'a> {
     ///
     /// It runs only on a ring of a server with
     /// [`fs_chain_slots`](crate::net::server::ServerConfig::fs_chain_slots), and is refused with a marked `EINVAL`
-    /// elsewhere, as it is with no step. A full op table refuses it with a marked `EBUSY`, as it refuses any op.
+    /// elsewhere, as it is with no step, or [`Chain::through_proc`] with a reopen, a size or an fsync. A full op table
+    /// refuses it with a marked `EBUSY`, as it refuses any op.
     pub fn chain<F>(&mut self, who: Personality, chain: Chain, on_done: F)
     where
         F: FnOnce(ChainDone, &mut FsConn<'_>) + 'static,
