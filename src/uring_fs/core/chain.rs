@@ -2,19 +2,19 @@
 //! slot of the ring's registered table and an `ftruncate`. Then come up to [`Chain::SETS`] sets of xattrs, a statx, an
 //! fsync and a close. Each step is present or not, and they run in that order.
 //!
-//! **How a link ends decides how the chain is counted.** Of these steps only a failed reopen or close ends a link
-//! (`req_set_fail` in `io_uring/openclose.c`), but a step cancelled on its worker ends one too (`io_wq_submit_work` in
+//! **How a link ends decides how the chain is counted.** A step that fails ends a plain link (`req_set_fail` from
+//! `io_issue_sqe` in `io_uring/io_uring.c`), and so does a step cancelled on its worker (`io_wq_submit_work` in
 //! `io_uring/io_uring.c`). So every step but the reopen and the last carries `IOSQE_IO_HARDLINK`, and once the reopen
 //! worked nothing ends the chain before its last step (`io_disarm_next` in `io_uring/timeout.c`). The reopen skips its
-//! completion, which then posts only when it ends the chain, and the statx skips its own, reading into a buffer whose
-//! mask shows whether it ran, since a failed statx posts nothing under the skip (`io_uring/statx.c`). A step that fails
-//! at prep fails them all (`io_submit_fail_init`), and only the first step posts when it skips its completion, so a
-//! statx first in its link posts its completion. Each link then posts exactly one completion that is counted in
-//! flight, its last step's or the reopen's, and the rest are [`chain_mid`].
+//! completion, which then posts only when it ends the chain. The statx skips its own and reads into a buffer whose mask
+//! shows whether it ran, and the chain reads that mask whether or not a failed statx posts a completion. A step that
+//! fails at prep fails them all (`io_submit_fail_init`), and only the first step posts when it skips its completion, so
+//! a statx first in its link posts its completion. Each link then posts exactly one completion that is counted in
+//! flight, its last step's or the reopen's, and the rest are [`chain_mid`], which nothing counts.
 //!
 //! **A size runs first, alone.** The reopen and the `ftruncate` go as one link, and the rest is staged from the
-//! `ftruncate`'s completion once it worked, since a failed `ftruncate` stops nothing after it, and a refused size must
-//! set nothing.
+//! `ftruncate`'s completion once it worked, since a hard link would run the rest after a failed `ftruncate`, and a
+//! refused size must set nothing.
 //!
 //! **A set with another after it runs alone.** The core stages each set after the first from the completion of the
 //! one before, once that set worked. So a set that fails stops the sets after it. A hard link would run them, and a

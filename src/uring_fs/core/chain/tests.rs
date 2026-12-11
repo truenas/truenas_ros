@@ -204,10 +204,11 @@ fn a_failed_set_lets_the_fsync_and_the_close_run() {
     assert!(!slot_holds_a_file(&mut r, op), "the close emptied the slot");
 }
 
-/// A statx that fails posts nothing, since its completion is skipped and its failure ends nothing, so its error is
-/// lost and only its cleared mask tells.
+/// A statx that fails shows no stat, since the chain reads its cleared mask, and the fsync and the close after it run.
+/// Whether the failed statx posts its completion is the kernel's to say. One that posts is all that comes before the
+/// fsync's, and it leaves the count in flight as it was, so the chain is counted once, at its last step.
 #[test]
-fn a_statx_that_fails_posts_nothing_and_shows_no_stat() {
+fn a_statx_that_fails_shows_no_stat_and_the_chain_is_counted_once() {
     let mut r = rig();
     let (f, _) = held(&r, "f", b"bytes");
     // `STATX__RESERVED`, which `do_statx` in `fs/stat.c` refuses with `EINVAL`.
@@ -222,8 +223,14 @@ fn a_statx_that_fails_posts_nothing_and_shows_no_stat() {
         },
     );
     assert!(done.stat().is_none(), "{done:?}");
-    assert_eq!(tags(&posted), [TAG_CHAIN_SYNC, TAG_CHAIN_END]);
     assert_eq!(done.step(ChainStep::Sync).map(|r| r.ok()), Some(Some(0)));
+    let tags = tags(&posted);
+    let (before, last) = tags.split_at(tags.len() - 2);
+    assert_eq!(last, [TAG_CHAIN_SYNC, TAG_CHAIN_END], "{posted:?}");
+    assert!(before.iter().all(|&tag| tag == TAG_CHAIN_STATX), "{posted:?}");
+    let held: Vec<u64> = posted.iter().map(|p| p.inflight).collect();
+    let (end, mid) = held.split_last().expect("the chain posted");
+    assert!(mid.iter().all(|&inflight| inflight == 1) && *end == 0, "{posted:?}");
 }
 
 /// The reopen opens the held file again into the op's own slot, and the steps after it name that slot, so an
@@ -705,7 +712,8 @@ fn a_cancelled_statx_or_set_still_ends_the_chain_at_its_last_step() {
 /// A step that fails through the path a cancelled one takes, `io_req_task_queue_fail` from `io_wq_submit_work`, lets
 /// the steps after it run under their hard links. A step whose file is gone fails that way, a slot of the table left
 /// empty or a descriptor closed, so the statx after the set still reads the file, and the fsync runs and fails for
-/// itself, rather than both being cancelled.
+/// itself, rather than both being cancelled. Whether a statx that fails posts its completion is the kernel's to say,
+/// so the steps are read until the last one posts.
 #[test]
 fn a_step_failed_as_a_cancel_is_still_followed_by_the_rest() {
     for slot in [true, false] {
@@ -728,17 +736,26 @@ fn a_step_failed_as_a_cancel_is_still_followed_by_the_rest() {
             reopen: None,
         };
         stage_link(&mut r.eng, 0, 0, &[Step::Set(0), Step::Statx, Step::Sync], &fill).expect("stage");
-        let mut got = Vec::new();
-        while got.len() < 2 {
+        let mut got: Vec<(u8, i32)> = Vec::new();
+        while !got.iter().any(|&(tag, _)| tag == TAG_CHAIN_END) {
             r.eng.ring.submit_and_wait(1).expect("submit");
             while let Some(cqe) = r.eng.ring.reap() {
                 got.push((cqe.user_data as u8, cqe.res));
             }
         }
         assert_eq!(
-            got,
-            [(TAG_CHAIN_SET, -libc::EBADF), (TAG_CHAIN_END, -libc::EBADF)],
-            "slot {slot}"
+            got.first(),
+            Some(&(TAG_CHAIN_SET, -libc::EBADF)),
+            "slot {slot}: {got:?}"
+        );
+        assert_eq!(got.last(), Some(&(TAG_CHAIN_END, -libc::EBADF)), "slot {slot}: {got:?}");
+        assert!(
+            got[1..got.len() - 1].iter().all(|&(tag, _)| tag == TAG_CHAIN_STATX),
+            "slot {slot}: {got:?}"
+        );
+        assert!(
+            got.iter().all(|&(_, res)| res != -libc::ECANCELED),
+            "no step was cancelled, slot {slot}: {got:?}"
         );
         if slot {
             assert_ne!(stat.stx_mask, 0, "the statx ran after the set");

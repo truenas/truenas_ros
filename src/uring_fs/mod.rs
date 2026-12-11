@@ -76,8 +76,7 @@
 //!
 //! - **Durable create.** Open `O_TMPFILE` without `O_EXCL`, write, sync, then [`linkat_file`](FsHandle::linkat_file) to
 //!   a private name and [`renameat`](FsHandle::renameat) onto the target. A reader sees the old file or the new one,
-//!   and an abandoned create leaves nothing behind. Do not chain these with `IOSQE_IO_LINK`, since a failed filesystem
-//!   op does not break a chain and the rename would run anyway.
+//!   and an abandoned create leaves nothing behind.
 //! - **Confinement.** [`open_confined`](FsHandle::open_confined) applies [`CONFINED_RESOLVE`] so the caller cannot
 //!   weaken it, and [`mkdir_path`](FsHandle::mkdir_path) creates a nested path by alternating confined walks with
 //!   single-[`Leaf`] `mkdirat`s, since `mkdirat` honours no resolve flags. [`FsConn::open_parent`] goes up one level as
