@@ -2,7 +2,7 @@
 
 ## Charter
 
-- The runtime dependencies are `libc` and `bitflags`. The MSRV is 1.98.1.
+- The runtime dependencies are `libc` and `bitflags`. The MSRV is 1.100.1.
 - A new runtime dependency is a design decision. `Cargo.toml` justifies the
   optional `httparse` and `openssl` dependencies.
 - `fuzz/` and `truenas_api_client/` are separate workspaces that do not count
