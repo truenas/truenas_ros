@@ -1,5 +1,6 @@
 use super::*;
 use crate::sync::atomic::{AtomicBool, AtomicU64};
+use crate::uring::offload_pool;
 use crate::uring::wake::{LoopShared, WakeHandle};
 
 fn bounded_model(f: impl Fn() + Sync + Send + 'static) {

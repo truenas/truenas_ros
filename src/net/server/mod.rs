@@ -770,6 +770,8 @@ where
             // slot it arrived in.
             Some(Op::Handed) => self.on_handed(slot, cqe.res)?,
             Some(Op::Connect) => unreachable!("server never connects"),
+            #[cfg(feature = "net-client-udp")]
+            Some(Op::DgramRecv | Op::DgramSend) => unreachable!("server never opens a datagram socket"),
             Some(Op::Cancel) | None => {}
         }
         Ok(())

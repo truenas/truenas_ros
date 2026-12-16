@@ -12,12 +12,12 @@
 //! ZFS it is a rename that changes the name that moves an entry across the cursor. A caller that needs a point-in-time
 //! view needs a snapshot underneath it (`.zfs/snapshot`).
 
-use super::offload_pool::{Job, SharedPool};
 use super::{Anchor, File, FsHandle, FsPending, Leaf, Personality};
 use crate::errno::{Errno, retry_on_eintr};
 use crate::sync::{Arc, mpsc};
 use crate::sync_fs::xattr::{XATTR_SIZE_MAX, XATTR_SIZE_RETRIES, flistxattr, is_short_buffer, xattr_retry_cap};
 use crate::sync_fs::{AtFlags, OFlag, OpenHow, Statx, StatxMask};
+use crate::uring::offload_pool::{Job, SharedPool};
 use bitflags::bitflags;
 use std::collections::VecDeque;
 use std::ffi::{CStr, CString, OsString};

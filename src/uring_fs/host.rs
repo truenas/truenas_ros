@@ -3,11 +3,11 @@
 //! on its own ring.)
 
 use super::core::{FsCore, FsWaiter, TAG_CANCEL, TAG_WAKE, deliver_embedded, deliver_pool_completions};
-use super::offload_pool::MAX_OFFLOAD_THREADS;
 use super::{FsHandle, FsInject, FsOutcome, OffloadBounds, Personality, PrivilegedXattrs};
 use crate::errno::{self, Errno};
 use crate::sync::{Arc, mpsc};
 use crate::uring::engine::Engine;
+use crate::uring::offload_pool::MAX_OFFLOAD_THREADS;
 use crate::uring::probe::probe_op_supported;
 use crate::uring::ring::RingFd;
 use crate::uring::sys::{IORING_CQE_F_MORE, IORING_OP_OPENAT2, IoUringCqe, register_personality};
@@ -680,7 +680,7 @@ mod tests {
     fn an_off_loop_burst_gets_a_worker_per_job() {
         use std::sync::{Arc, Condvar, Mutex};
         use std::time::{Duration, Instant};
-        const JOBS: usize = 2 * crate::uring_fs::core::OFFLOAD_FLOOR;
+        const JOBS: usize = 2 * crate::uring::offload_pool::OFFLOAD_FLOOR;
 
         let mut host = match UringFs::new(FsConfig::default()) {
             Ok(h) => h,

@@ -1160,3 +1160,31 @@ fn the_sweep_walks_only_the_serving_slots() {
     assert_eq!(cancels_of(&r, read), 1, "the last serving slot's clock never fired");
     assert!(r.table.conn(last).recv_timed_out, "the expiry left no mark");
 }
+
+/// Every armed read records the op it was armed with, whatever clocks are set. A cancel of the read in flight names
+/// that op in its `user_data`, and a role may cancel one with no clock set at all (`Client::start_tls`). This catches
+/// the op being recorded only where a receive clock stamps a deadline, which leaves a stale op behind and a cancel
+/// that matches nothing.
+#[cfg(feature = "net-server")]
+#[test]
+fn an_armed_read_records_its_op_whatever_the_clocks() {
+    for clocked in [false, true] {
+        let Some((mut r, _closes)) = clock_reactor(|c| {
+            if clocked {
+                c.request_timeout = Some(Duration::from_secs(1));
+            }
+        }) else {
+            return;
+        };
+        r.submit_recv(0, 0, Op::RecvHeader, 4, true, false, false).expect("arm");
+        assert_eq!(r.table.conn(0).recv_op, Op::RecvHeader, "clocked {clocked}");
+        r.table.conn_mut(0).recving = false;
+        r.table.conn_mut(0).ops -= 1;
+        r.submit_recv(0, 0, Op::RecvBody, 16, true, false, true).expect("arm");
+        assert_eq!(
+            r.table.conn(0).recv_op,
+            Op::RecvBody,
+            "clocked {clocked}: a cancel of this read would name the wrong op"
+        );
+    }
+}

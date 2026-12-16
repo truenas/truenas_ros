@@ -18,7 +18,7 @@ const MAX_POOL: u32 = 0x00ff_ffff;
 /// Ceiling on the fs offload pool's own thread count - the pool's own constant, shared with the standalone host, which
 /// screens the same bound in `UringFs::check`.
 #[cfg(feature = "uring-fs")]
-use crate::uring_fs::offload_pool::MAX_OFFLOAD_THREADS;
+use crate::uring::offload_pool::MAX_OFFLOAD_THREADS;
 /// Bounds for `fs_body_chunk`: below 4 KiB a multi-GB body is all per-op overhead; above 16 MiB two buffers per
 /// streaming connection stop being "bounded" in any useful sense (and a read result must fit an i32).
 #[cfg(feature = "uring-fs")]
@@ -67,13 +67,13 @@ pub struct ServerConfig {
     pub fs_callback_bytes: usize,
     /// Warm floor of offload worker threads for the embedded fs reactor's blocking work (`readdir`, byte copies), which
     /// has no io_uring opcode. Per ring, and resident once first used, so it is a standing cost times the servers a
-    /// deployment runs. Default `uring_fs::core::OFFLOAD_FLOOR`.
+    /// deployment runs. Default `uring::offload_pool::OFFLOAD_FLOOR`.
     #[cfg(feature = "uring-fs")]
     pub fs_offload_floor: usize,
     /// Ceiling the offload pool grows to when its running jobs pass the stall threshold, so one stalled walk does not
     /// hold up the rest. Per ring. The threshold reads elapsed time, so CPU-bound jobs grow the pool as blocked ones
     /// do. Workers spawn on demand and retire when idle. Size it to how many such operations one ring should absorb
-    /// before they queue, not to request volume. Default `uring_fs::core::OFFLOAD_CEILING`.
+    /// before they queue, not to request volume. Default `uring::offload_pool::OFFLOAD_CEILING`.
     #[cfg(feature = "uring-fs")]
     pub fs_offload_ceiling: usize,
     /// Warm floor of the lookup lane, each ring's second offload pool, for jobs that wait on another machine
@@ -318,9 +318,9 @@ impl Default for ServerConfig {
             #[cfg(feature = "uring-fs")]
             fs_chain_slots: false,
             #[cfg(feature = "uring-fs")]
-            fs_offload_floor: crate::uring_fs::core::OFFLOAD_FLOOR,
+            fs_offload_floor: crate::uring::offload_pool::OFFLOAD_FLOOR,
             #[cfg(feature = "uring-fs")]
-            fs_offload_ceiling: crate::uring_fs::core::OFFLOAD_CEILING,
+            fs_offload_ceiling: crate::uring::offload_pool::OFFLOAD_CEILING,
             #[cfg(feature = "uring-fs")]
             lookup_offload_floor: crate::uring_fs::core::LOOKUP_FLOOR,
             #[cfg(feature = "uring-fs")]

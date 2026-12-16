@@ -143,8 +143,7 @@ mod broker;
 mod single_flight;
 // The elastic blocking-work pool behind `FsConn::offload` and the off-loop helpers - generic machinery, kept apart from
 // the fs-domain modules that submit to it.
-pub(crate) mod offload_pool;
-pub use offload_pool::OffloadBounds;
+pub use crate::uring::offload_pool::OffloadBounds;
 // The rooms an op table keeps its callbacks in, kept apart from `core` so Miri, which cannot run a ring, checks
 // their unsafe code.
 mod callbacks;
@@ -1100,7 +1099,7 @@ pub struct FsHandle {
     pub(crate) shared: Arc<LoopShared>,
     /// This reactor's shared blocking-work pool, for the off-loop [`QueryPool`](query_dir::QueryPool) and generic
     /// offloaded work.
-    pub(crate) pool: Arc<offload_pool::SharedPool>,
+    pub(crate) pool: Arc<crate::uring::offload_pool::SharedPool>,
 }
 
 #[cfg(loom)]

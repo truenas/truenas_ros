@@ -1,6 +1,7 @@
 //! TLS started on an open connection, as a protocol's StartTLS does once the server has agreed to it. The connection's
 //! idle read is cancelled, a real fd is furnished for its socket, and the consumer's worker runs `SSL_connect` on it
-//! with the [`ConnectDeferral`](super::ConnectDeferral) of a `tls` connect, while the connection keeps its state on the loop thread.
+//! with the [`ConnectDeferral`](super::ConnectDeferral) of a `tls` connect, while the connection keeps its state on
+//! the loop thread.
 //!
 //! The `net-client-starttls` feature builds this module, and with it the hooks it needs on the client's read, send,
 //! close and handshake paths, the core's `retire_recv`, and `CloseReason::TlsHandshake`.
@@ -13,6 +14,9 @@ use crate::net::core::protocol::{CloseReason, Framing};
 use crate::uring::sys::*;
 use std::io;
 use std::os::fd::{AsFd, FromRawFd, OwnedFd};
+
+#[cfg(all(test, not(loom)))]
+mod tests;
 
 /// How far TLS begun on an open connection has come.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -33,15 +37,19 @@ where
     ///
     /// Every reply must have arrived and nothing may be queued to send, since everything after this point is TLS. The
     /// connection's idle read is cancelled, and its socket goes to the [`set_tls_handshake`](Client::set_tls_handshake)
-    /// handler with a [`ConnectDeferral`](super::ConnectDeferral), as for a `tls` connect, while the connection keeps its state. Once the
-    /// worker reports, the connection serves over kernel TLS and [`Event::TlsStarted`] follows, or it closes with
-    /// [`CloseReason::TlsHandshake`]. Until then sends are refused with `WouldBlock`.
+    /// handler with a [`ConnectDeferral`](super::ConnectDeferral), as for a `tls` connect, while the connection keeps
+    /// its state. Once the worker reports, the connection serves over kernel TLS and [`Event::TlsStarted`] follows, or
+    /// it closes with [`CloseReason::TlsHandshake`]. Until then sends are refused with `WouldBlock`.
+    ///
+    /// Without [`match_replies`](super::ClientConfig::match_replies) no request awaits a reply, so the caller must see
+    /// for itself that every request has been answered. A reply that arrives after the start closes the connection.
     ///
     /// # Errors
     ///
     /// `NotConnected` for a stale or closing handle. `InvalidInput` without a handshake handler, or for a connection
-    /// under kernel TLS or starting it, or one with a reply under way, a request awaiting a reply, or bytes to send.
-    /// `Unsupported` where the kernel cannot install kernel TLS.
+    /// under kernel TLS or starting it, or one with a message under way, a request awaiting a reply, or bytes to send.
+    /// `Unsupported` where the kernel cannot install kernel TLS. The error of the ring, after which the connection is
+    /// not starting TLS and its sends are not refused.
     pub fn start_tls(&mut self, conn: ConnId) -> io::Result<()> {
         let (slot, generation) = conn.parts();
         if !self.core.table.slot_matches(slot, generation) {
@@ -72,6 +80,11 @@ where
         }
         if c.buffered() > 0 {
             return refuse("a reply is under way");
+        }
+        // An empty buffer does not say that nothing is under way, since a framer may hold a message's head in its own
+        // state and read the rest over an empty buffer (`Framing::MoreInMessage`).
+        if c.recving && !c.recv_idle {
+            return refuse("a message is under way");
         }
         if c.sending || c.has_pending_send() {
             return refuse("bytes are still to be sent");
@@ -121,8 +134,8 @@ where
     }
 
     /// The socket of a connection starting TLS was furnished, with `res` the real fd or `-errno`. The fd goes to the
-    /// handshake handler with a [`ConnectDeferral`](super::ConnectDeferral), and the connection waits for the worker. A failed install, or a
-    /// connection that closed meanwhile, ends the start.
+    /// handshake handler with a [`ConnectDeferral`](super::ConnectDeferral), and the connection waits for the worker.
+    /// A failed install, or a connection that closed meanwhile, ends the start.
     pub(super) fn on_tls_fd_install(&mut self, slot: u32, generation: u32, res: i32) -> errno::Result<()> {
         let live = self.core.table.generation_low(slot) == generation && self.core.op_done(slot)?;
         if !live || res < 0 {

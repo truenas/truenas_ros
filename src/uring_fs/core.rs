@@ -14,7 +14,6 @@
 //!   frees only at its own single terminal CQE, so a stale / duplicate / wrong-tag completion is rejected.
 
 use super::file_lease::{FileLeaseId, FileLeases};
-use super::offload_pool::{FILE_WORKER, Job, LOOKUP_WORKER, OffloadBounds, SharedPool, WRITE_WORKER};
 use super::{
     Anchor, CONFINED_RESOLVE, File, FsOutcome, Leaf, Personality, PrivilegedXattrs, ReopenAccess, ReplyTo, RwFlags,
     statx_at_flags,
@@ -26,6 +25,7 @@ use crate::sync_fs::{
 };
 use crate::uring::engine::Engine;
 use crate::uring::force_async::ForceAsync;
+use crate::uring::offload_pool::{FILE_WORKER, Job, LOOKUP_WORKER, OffloadBounds, SharedPool, WRITE_WORKER};
 use crate::uring::slots::SlotEntry;
 use crate::uring::sys::KernelTimespec;
 use crate::uring::sys::{
@@ -62,27 +62,13 @@ use done::deliver;
 pub(crate) use done::{deliver_embedded, deliver_pool_completions, drain_stop_window};
 use std::thread;
 
-/// Default warm floor of worker threads backing [`FsConn::offload`]. The pool is spawned on first use and grows to
-/// [`OFFLOAD_CEILING`] under saturation.
-///
-/// Four, so a small burst of concurrent listings does not wait on a thread spawn, as growth is limited to one worker
-/// per millisecond.
-pub(crate) const OFFLOAD_FLOOR: usize = 4;
-/// Default ceiling the offload pool grows to under sustained blocking work (opcode-less `readdir`/`fdopendir`/copy).
-///
-/// Generous on purpose, since it caps how many stalled operations one ring absorbs before they queue behind each other,
-/// and a stalled `readdir` against a cold NFS or FUSE backing can take seconds. Only the floor is resident, and a burst
-/// worker retires once it has sat idle for `OFFLOAD_IDLE_TIMEOUT`, so bursts that recur inside that window hold the
-/// recent peak of workers.
-///
-/// Every bound here is per ring, and a deployment running several sizes them through
-/// [`OffloadBounds`](crate::uring_fs::OffloadBounds).
-pub(crate) const OFFLOAD_CEILING: usize = 64;
+pub(crate) use crate::uring::offload_pool::{flush_pool, publish};
 /// Default warm floor of the lookup lane ([`FsConn::offload_lookup`]). One, since a lookup answered from a cache or a
 /// local file is quick, and the lane is there for the ones that wait.
 pub(crate) const LOOKUP_FLOOR: usize = 1;
-/// Default ceiling of the lookup lane, the same as [`OFFLOAD_CEILING`]. A job there may wait as long as a remote
-/// service's timeouts allow, holding a socket all the while, so this bounds the sockets as well as the threads.
+/// Default ceiling of the lookup lane, the same as [`OFFLOAD_CEILING`](crate::uring::offload_pool::OFFLOAD_CEILING).
+/// A job there may wait as long as a remote service's timeouts allow, holding a socket all the while, so this bounds
+/// the sockets as well as the threads.
 pub(crate) const LOOKUP_CEILING: usize = 64;
 /// Default warm floor of the write lane ([`FsConn::offload_write_owned`]). Four, so a burst of writes does not wait on
 /// a thread spawn, as growth is limited to one worker per millisecond.
@@ -782,25 +768,6 @@ pub(crate) fn finish_offload(
     outcome: Box<dyn Any + Send>,
 ) {
     publish(sink, wake, (token, outcome));
-}
-
-/// Hand `item` to the loop by pushing it under the queue's mutex and then poking. The one spelling of that order, for a
-/// finished job's result ([`finish_offload`]) and a dropped share's buffer id ([`LeaseHold`]). A poke made first could
-/// be drained ahead of the push and leave the item waiting for the next.
-pub(crate) fn publish<T>(sink: &Mutex<VecDeque<T>>, wake: &crate::uring::wake::WakeHandle, item: T) {
-    sink.lock().unwrap_or_else(|e| e.into_inner()).push_back(item);
-    wake.poke();
-}
-/// Wake `pool` for the `pending` jobs queued on it since its last flush, and return its next deadline
-/// ([`FsCore::flush_offloads`]).
-fn flush_pool(pool: &SharedPool, pending: usize) -> Option<std::time::Duration> {
-    if pending == 0 {
-        let owed = pool.recheck_owed()?;
-        if !owed.is_zero() {
-            return Some(owed);
-        }
-    }
-    pool.flush(pending)
 }
 
 /// A type-erased on-loop continuation: it downcasts the boxed job result back to the job's `R` and calls the caller's

@@ -66,20 +66,22 @@ impl<U> Reactor<U> {
     /// exact read and the time between bytes of a chunk read.
     #[inline(always)]
     pub(super) fn stamp_recv(&mut self, slot: u32, op: Op, idle: bool, at: &mut ArmedAt) -> errno::Result<()> {
-        // When neither receive clock is set, every deadline stays 0 and there is nothing to do. When either one is set,
-        // every recv must stamp, because a read without a clock still has to clear the deadline the previous read left.
+        // Every arm records its op, since a role may cancel the read in flight with no clock set (`Client::start_tls`).
+        self.table.conn_mut(slot).recv_op = op;
+        // When neither receive clock is set, every deadline stays 0 and there is nothing more to do. When either one is
+        // set, every recv must stamp, because a read without a clock still has to clear the deadline the previous read
+        // left.
         if !self.clocks.recv {
             return Ok(());
         }
-        self.stamp_recv_clocked(slot, op, idle, at)
+        self.stamp_recv_clocked(slot, idle, at)
     }
 
     /// The part of [`stamp_recv`](Self::stamp_recv) that runs when a receive clock is set.
-    fn stamp_recv_clocked(&mut self, slot: u32, op: Op, idle: bool, at: &mut ArmedAt) -> errno::Result<()> {
+    fn stamp_recv_clocked(&mut self, slot: u32, idle: bool, at: &mut ArmedAt) -> errno::Result<()> {
         let clock = if idle { self.clocks.idle } else { self.clocks.request };
         let due_at = clock.map_or(0, |ns| due(arm_now(at), ns));
         let conn = self.table.conn_mut(slot);
-        conn.recv_op = op;
         conn.recv_timed_out = false;
         conn.recv_due = due_at;
         if clock.is_some() { self.arm_sweep() } else { Ok(()) }

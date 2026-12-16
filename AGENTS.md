@@ -256,7 +256,8 @@ cargo "+$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)" \
 cargo clippy --no-default-features --all-targets -- -D warnings
 for f in sync-fs xattr mount acl fhandle fanotify fsiter idmap shutil \
          configfile audit log secrets signal uring net-core net-server \
-         net-client net-client-starttls uring-fs http ws __fuzz; do
+         net-client net-client-starttls net-client-udp net-client-async \
+         uring-fs http ws __fuzz; do
   cargo clippy --no-default-features --features "$f" \
     --all-targets -- -D warnings || exit 1
 done

@@ -18,8 +18,9 @@
 //! stack (`net-core`/`net-server`/`net-client`) with the [`http`] codec over it (`http`) and the client WebSocket codec
 //! [`ws`] (`ws`), the io_uring fs reactor [`uring_fs`] (`uring-fs`), and two pieces for a daemon's `main`, [`secrets`]
 //! (`memfd_secret`-backed memory, `secrets`) and [`signal`] (block the signals a daemon acts on and receive them as
-//! values, `signal`). `full` enables everything except `uring-fs` and `net-client-starttls` (StartTLS on an open
-//! client connection), which are each opted into on their own.
+//! values, `signal`). `full` enables everything except `uring-fs`, `net-client-starttls` (StartTLS on an open client
+//! connection), `net-client-udp` (datagram sockets on the client) and `net-client-async` (a loop that runs the
+//! client through callbacks), which are each opted into on their own.
 #![cfg(target_os = "linux")]
 #![allow(non_camel_case_types)]
 #![deny(unsafe_op_in_unsafe_fn)]

@@ -57,8 +57,9 @@ impl<U> Reactor<U> {
         }
         // Cancel the standalone retry timer. It is not counted in `ops`, so nothing else reaps it. If it stayed armed,
         // it would hold `inflight` up until it expired and delay the exit of an idle `serve_forever`. Any new timer of
-        // this kind must be cancelled here too. The clocks need no cancel, because the sweep skips a closing
-        // connection.
+        // this kind must be cancelled here too, unless the role that armed it cancels it. The client cancels the
+        // handshake timeout of a connection starting TLS in `Client::drop_upgrade`, since the core cannot see the
+        // start. The clocks need no cancel, because the sweep skips a closing connection.
         #[cfg(feature = "net-server")]
         self.cancel_recv_retry(slot, generation)?;
         // The peer already sent its FIN (clean EOF) or is gone (reset/error), so no SHUTDOWN is owed; every other

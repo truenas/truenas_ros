@@ -11,6 +11,9 @@ const MAX_POOL: u32 = 0x00ff_ffff;
 const MAX_IN_FLIGHT: usize = 4096;
 /// Upper bound on `max_send_coalesce` (the kernel's `UIO_MAXIOV`).
 const MAX_SEND_COALESCE: usize = 1024;
+/// Upper bound on `max_datagram`, the most a UDP length field holds.
+#[cfg(feature = "net-client-udp")]
+pub(super) const MAX_DATAGRAM: usize = 65535;
 
 /// Client tuning knobs (the outbound analogue of `ServerConfig`).
 #[derive(Clone, Copy, Debug)]
@@ -32,6 +35,11 @@ pub struct ClientConfig {
     pub body_placement_threshold: Option<usize>,
     /// Maximum bytes queued to send on one connection before [`send`] returns `WouldBlock` (a peer not draining its
     /// socket). Default 8 MiB.
+    #[cfg_attr(feature = "net-client-udp", doc = "")]
+    #[cfg_attr(
+        feature = "net-client-udp",
+        doc = "A datagram socket is bounded the same way, with an empty datagram counted as one byte."
+    )]
     ///
     /// [`send`]: super::Client::send
     pub max_send_backlog: usize,
@@ -89,7 +97,20 @@ pub struct ClientConfig {
     /// it goes. Under kTLS
     /// these buffers hold the plaintext. The header and body an [`Event::Reply`](super::Event::Reply) hands out are the
     /// caller's to scrub. `false` (the default) frees buffers as they are.
+    #[cfg_attr(feature = "net-client-udp", doc = "")]
+    #[cfg_attr(
+        feature = "net-client-udp",
+        doc = "A datagram socket's buffers are scrubbed the same way, and the data of an \
+               [`Event::Datagram`](super::Event::Datagram) is the caller's."
+    )]
     pub scrub_buffers: bool,
+    /// The most datagram sockets open at once, each from [`open_udp`](super::Client::open_udp). Default 64.
+    #[cfg(feature = "net-client-udp")]
+    pub udp_sockets: u32,
+    /// The longest datagram a socket receives, in bytes. Each open socket keeps a receive buffer of this size, and a
+    /// longer datagram is dropped and reported as `EMSGSIZE`. Default 65535, the most a UDP length field holds.
+    #[cfg(feature = "net-client-udp")]
+    pub max_datagram: usize,
 }
 
 impl Default for ClientConfig {
@@ -112,6 +133,10 @@ impl Default for ClientConfig {
             expect_server_push: false,
             match_replies: true,
             scrub_buffers: false,
+            #[cfg(feature = "net-client-udp")]
+            udp_sockets: 64,
+            #[cfg(feature = "net-client-udp")]
+            max_datagram: MAX_DATAGRAM,
         }
     }
 }
@@ -140,6 +165,14 @@ impl ClientConfig {
             return Err(Error::Validation(format!(
                 "max_send_coalesce must be in 1..={MAX_SEND_COALESCE}"
             )));
+        }
+        #[cfg(feature = "net-client-udp")]
+        if self.udp_sockets > MAX_POOL {
+            return Err(Error::Validation(format!("udp_sockets must be in 0..={MAX_POOL}")));
+        }
+        #[cfg(feature = "net-client-udp")]
+        if self.max_datagram == 0 || self.max_datagram > MAX_DATAGRAM {
+            return Err(Error::Validation(format!("max_datagram must be in 1..={MAX_DATAGRAM}")));
         }
         for (name, d) in [
             ("connect_timeout", self.connect_timeout),
@@ -210,6 +243,30 @@ mod tests {
             ..ClientConfig::default()
         };
         assert!(bad.validate().is_err());
+    }
+
+    /// This catches a socket table whose slots overflow the codec's 24 bits, and a receive buffer of no bytes or of
+    /// more than a UDP length field holds.
+    #[cfg(feature = "net-client-udp")]
+    #[test]
+    fn rejects_bad_datagram_knobs() {
+        let bad = ClientConfig {
+            udp_sockets: MAX_POOL + 1,
+            ..ClientConfig::default()
+        };
+        assert!(bad.validate().is_err());
+        for max_datagram in [0, MAX_DATAGRAM + 1] {
+            let bad = ClientConfig {
+                max_datagram,
+                ..ClientConfig::default()
+            };
+            assert!(bad.validate().is_err(), "{max_datagram}");
+        }
+        let none = ClientConfig {
+            udp_sockets: 0,
+            ..ClientConfig::default()
+        };
+        none.validate().expect("a client may have no datagram sockets");
     }
 
     #[test]
