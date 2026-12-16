@@ -84,8 +84,9 @@ pub struct ClientConfig {
     /// [`RequestId::UNSOLICITED`]: super::RequestId::UNSOLICITED
     pub match_replies: bool,
     /// Scrub each connection's buffers as their bytes leave them, for a protocol whose messages carry secrets such as
-    /// passwords or keys. That covers a sent PDU once it is sent, or dropped when the connection closes first, the
-    /// receive storage as each reply is consumed, and whatever storage a connection holds when it goes. Under kTLS
+    /// passwords or keys. That covers a sent PDU once it is sent, or dropped when the connection closes first, a PDU
+    /// that `send` refuses, the receive storage as each reply is consumed, and whatever storage a connection holds when
+    /// it goes. Under kTLS
     /// these buffers hold the plaintext. The header and body an [`Event::Reply`](super::Event::Reply) hands out are the
     /// caller's to scrub. `false` (the default) frees buffers as they are.
     pub scrub_buffers: bool,

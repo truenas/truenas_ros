@@ -29,7 +29,7 @@ use crate::net::core::reactor::{KernelPads, Reactor};
 use crate::uring::engine::Engine;
 use crate::uring::sys::*;
 use std::collections::{HashMap, VecDeque};
-use std::os::fd::RawFd;
+use std::os::fd::OwnedFd;
 use std::sync::mpsc;
 use tls::{HandshakeResult, TlsConnectFn};
 
@@ -179,14 +179,15 @@ where
 
     /// Install the kernel-TLS handshake handler, required for a [`tls`](ConnectOpts::tls) connect.
     ///
-    /// Called once per `tls` connect after its TCP connect completes, with a real socket fd, a [`TlsConnectContext`]
-    /// and a [`ConnectDeferral`]. Move the fd and the deferral to your own worker, never blocking the loop thread, and
-    /// run the TLS handshake there so it installs kTLS on the socket (OpenSSL with `SSL_OP_ENABLE_KTLS`, for example).
-    /// Then call [`ConnectDeferral::ready`] or [`ConnectDeferral::reject`], and close the furnished fd. The connection
-    /// is served over the pool descriptor, which shares the socket and its kTLS state.
+    /// Called once per `tls` connect after its TCP connect completes, with the socket as a process fd of the
+    /// handler's own, a [`TlsConnectContext`] and a [`ConnectDeferral`]. Move the fd and the deferral to your own
+    /// worker, never blocking the loop thread, and run the TLS handshake there so it installs kTLS on the socket
+    /// (OpenSSL with `SSL_OP_ENABLE_KTLS`, for example). Then call [`ConnectDeferral::ready`] or
+    /// [`ConnectDeferral::reject`], and drop the fd. The connection is served over the pool descriptor, which shares
+    /// the socket and its kTLS state.
     pub fn set_tls_handshake<H>(&mut self, handler: H)
     where
-        H: FnMut(RawFd, TlsConnectContext<'_>, ConnectDeferral) + 'static,
+        H: FnMut(OwnedFd, TlsConnectContext<'_>, ConnectDeferral) + 'static,
     {
         self.tls_connect = Some(Box::new(handler));
     }

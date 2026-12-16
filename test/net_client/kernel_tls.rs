@@ -1,4 +1,5 @@
 use super::*;
+use std::os::fd::{AsFd, OwnedFd};
 #[cfg(feature = "net-client-starttls")]
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -138,18 +139,11 @@ fn ktls_client_ctx() -> SslContext {
 }
 
 /// The client's handshake worker: run the blocking client TLS handshake (`SSL_connect`) on the furnished fd over a
-/// socket BIO (so OpenSSL installs kTLS on the socket), confirm kTLS engaged both directions, then close the furnished
+/// socket BIO (so OpenSSL installs kTLS on the socket), confirm kTLS engaged both directions, then drop the furnished
 /// fd. The mirror of `ktls_server_handshake`, `SSL_connect` for `SSL_accept` - exactly what a
 /// `Client::set_tls_handshake` worker does.
-fn ktls_client_handshake(fd: RawFd, ctx: &SslContext) -> Result<(), KtlsProbe> {
-    struct FdCloser(RawFd);
-    impl Drop for FdCloser {
-        fn drop(&mut self) {
-            // SAFETY: closing the furnished fd this guard owns.
-            unsafe { libc::close(self.0) };
-        }
-    }
-    let _fd_owner = FdCloser(fd);
+fn ktls_client_handshake(furnished: OwnedFd, ctx: &SslContext) -> Result<(), KtlsProbe> {
+    let fd = furnished.as_raw_fd();
     // SSL_connect wants a blocking socket; io_uring recv/send ignore O_NONBLOCK.
     // SAFETY: fcntl on a live fd.
     unsafe {
@@ -174,7 +168,8 @@ fn ktls_client_handshake(fd: RawFd, ctx: &SslContext) -> Result<(), KtlsProbe> {
     }
     confirm_ktls(fd).map_err(KtlsProbe::NotEngaged)?;
     drop(ssl); // BIO_NOCLOSE -> fd not closed; kTLS stays on the socket
-    Ok(()) // _fd_owner closes the furnished fd
+    drop(furnished);
+    Ok(())
 }
 
 /// Confirm kTLS engaged on `fd` for both directions (the `SOL_TLS` TX/RX getsockopts succeed only once the ULP is
@@ -217,9 +212,7 @@ fn ktls_engages() -> &'static Result<(), KtlsProbe> {
             ktls_server_handshake(fd, &acceptor)
         });
         let stream = TcpStream::connect(addr).expect("probe connect");
-        // SAFETY: dup of a live fd (see above).
-        let fd = unsafe { libc::dup(stream.as_raw_fd()) };
-        assert!(fd >= 0, "probe dup");
+        let fd = stream.as_fd().try_clone_to_owned().expect("probe dup");
         let client = ktls_client_handshake(fd, &ktls_client_ctx());
         if client.is_err() {
             drop(stream); // EOF unblocks a server still mid-handshake
@@ -365,8 +358,7 @@ fn ktls_rejected_handshake() {
     };
     client.set_tls_handshake(|fd, _c, deferral| {
         thread::spawn(move || {
-            // SAFETY: close the furnished fd we won't use, then reject.
-            unsafe { libc::close(fd) };
+            drop(fd);
             deferral.reject();
         });
     });
@@ -416,9 +408,8 @@ fn ktls_ready_without_kernel_keys_fails_the_connect() {
     };
     client.set_tls_handshake(|fd, _c, deferral| {
         thread::spawn(move || {
-            // SAFETY: close the furnished fd we won't use; the readback rides the deferral's own dup, not a number that
-            // may be reused.
-            unsafe { libc::close(fd) };
+            // The readback rides the deferral's own dup, not a number that may be reused.
+            drop(fd);
             deferral.ready();
         });
     });
@@ -473,8 +464,7 @@ fn ktls_handshake_timeout() {
     // only the timeout can reclaim the parked slot. Released when keep_rx drops.
     let (keep_tx, keep_rx) = std::sync::mpsc::channel();
     client.set_tls_handshake(move |fd, _c, deferral| {
-        // SAFETY: close the furnished fd this worker won't use.
-        unsafe { libc::close(fd) };
+        drop(fd);
         let _ = keep_tx.send(deferral);
     });
 
@@ -589,8 +579,7 @@ where
         let ctx = Arc::clone(&ctx);
         thread::spawn(move || {
             if !accept {
-                // SAFETY: close the furnished fd this hook will not use.
-                unsafe { libc::close(fd) };
+                drop(fd);
                 deferral.reject();
                 return;
             }

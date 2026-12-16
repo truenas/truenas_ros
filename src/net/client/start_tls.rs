@@ -12,7 +12,7 @@ use crate::net::core::conn::{Op, pack};
 use crate::net::core::protocol::{CloseReason, Framing};
 use crate::uring::sys::*;
 use std::io;
-use std::os::fd::BorrowedFd;
+use std::os::fd::{AsFd, FromRawFd, OwnedFd};
 
 /// How far TLS begun on an open connection has come.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -137,13 +137,12 @@ where
                 Ok(())
             };
         }
-        let fd = res;
-        // SAFETY: `fd` is the furnished fd, live for this call.
-        let sock = match crate::fd::dup_cloexec(unsafe { BorrowedFd::borrow_raw(fd) }) {
+        // SAFETY: `res` is the process fd that `FIXED_FD_INSTALL` just installed, which nothing else owns.
+        let fd = unsafe { OwnedFd::from_raw_fd(res) };
+        let sock = match crate::fd::dup_cloexec(fd.as_fd()) {
             Ok(sock) => sock,
             Err(_) => {
-                // SAFETY: the furnished fd, never delivered to a worker.
-                unsafe { libc::close(fd) };
+                drop(fd);
                 self.upgrades.remove(&slot);
                 return self.core.close_conn(slot, generation, CloseReason::TlsHandshake);
             }
@@ -152,8 +151,7 @@ where
             .arm_handshake_timeout(slot, generation)
             .and_then(|()| self.ensure_wake_armed())
         {
-            // SAFETY: the furnished fd, never delivered to a worker.
-            unsafe { libc::close(fd) };
+            drop(fd);
             self.upgrades.remove(&slot);
             let _ = self.core.close_conn(slot, generation, CloseReason::TlsHandshake);
             return Err(e);
@@ -172,8 +170,7 @@ where
             None => {
                 // Unreachable, since `start_tls` requires the hook.
                 drop(deferral);
-                // SAFETY: the furnished fd, never delivered to a worker.
-                unsafe { libc::close(fd) };
+                drop(fd);
             }
         }
         Ok(())

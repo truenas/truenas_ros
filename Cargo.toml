@@ -290,6 +290,13 @@ path = "test/net_server.rs"
 name = "net_client"
 path = "test/net_client.rs"
 
+# A PDU the client refuses is scrubbed when its buffers are, seen through a global
+# allocator that reads one marked size of block as it is freed. Its own binary, since
+# the allocator serves every test it holds.
+[[test]]
+name = "net_client_refused"
+path = "test/net_client_refused.rs"
+
 # HTTP codec through the real reactor. Live loopback tests (keep-alive, the
 # 100-continue interim flush ordering, chunked bodies + trailers, farewell-
 # then-FIN semantics, the owned-body handoff); skip automatically when
