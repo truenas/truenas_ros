@@ -32,8 +32,12 @@ impl<U> Reactor<U> {
         if conn.close_on_flush.is_some() || conn.peer_closed.is_some() {
             return Ok(RecvStep::Done);
         }
+        // A kTLS control record comes alone at the read's cursor and is dealt with before `recv_result` counts its
+        // bytes as a message's.
+        if res > 0 && conn.is_ktls() && conn.ktls_record_type() != Some(TLS_RECORD_TYPE_DATA) {
+            return self.ktls_control(slot, generation, op, res as usize, fired, was_idle);
+        }
         // `recv_result` changes nothing for a failed read, so it is safe to call it before the shortage check.
-        let ktls = conn.is_ktls();
         let outcome = conn.recv_result(res);
         // Not a transfer outcome: the read never started, because the pool had no buffer to select. Grow (or fall back
         // to owning one) and re-pump - the framer is pure over what is buffered, and nothing was received, so it
@@ -53,12 +57,7 @@ impl<U> Reactor<U> {
                 // and a re-pump would re-frame from before them and desync the stream. It closes, or resumes past them
                 // when the request clock fired on an active plain TCP transfer (`resubmit_exact_recv`).
                 //
-                // A kTLS control record can end an exact read short, and a clean close_notify is `TlsControl`.
-                if res > 0 && ktls && self.ktls_control_record(slot) {
-                    self.close_conn(slot, generation, CloseReason::TlsControl)?;
-                    return Ok(RecvStep::Done);
-                }
-                // Otherwise a short exact read is ambiguous. A cancelled `MSG_WAITALL` recv that had consumed bytes
+                // A short exact read is ambiguous. A cancelled `MSG_WAITALL` recv that had consumed bytes
                 // completes with `res = done_io > 0` (`io_sendrecv_fail`). A FIN in the middle of a frame looks the
                 // same. Only `fired`, the flag the sweep set, tells them apart.
                 if res > 0 {
@@ -84,10 +83,6 @@ impl<U> Reactor<U> {
                 Ok(RecvStep::Done)
             }
             RecvOutcome::Complete => {
-                if ktls && self.ktls_control_record(slot) {
-                    self.close_conn(slot, generation, CloseReason::TlsControl)?;
-                    return Ok(RecvStep::Done);
-                }
                 // A completed body read finishes the current message (split already set by `pump`): deliver it, then
                 // pump for the next pipelined request. A completed header read just re-enters the pump.
                 if op == Op::RecvBody {
@@ -97,6 +92,31 @@ impl<U> Reactor<U> {
                 }
             }
         }
+    }
+
+    /// A kTLS read of `len` bytes brought a control record. Session tickets, where the role skips them, are no part of
+    /// a message, so the read is armed again as it was. A clock that ran out or a reactor that is stopping ends the
+    /// read as it would a cancel that received nothing. Any other record closes the connection, a close_notify and a
+    /// KeyUpdate among them.
+    fn ktls_control(
+        &mut self,
+        slot: u32,
+        generation: u32,
+        op: Op,
+        len: usize,
+        fired: bool,
+        was_idle: bool,
+    ) -> errno::Result<RecvStep> {
+        if !self.cfg.ktls_skip_tickets || !self.table.conn_mut(slot).skip_ktls_tickets(len) {
+            self.close_conn(slot, generation, CloseReason::TlsControl)?;
+            return Ok(RecvStep::Done);
+        }
+        if fired || self.draining || self.stopping() {
+            let reason = self.recv_close_reason(-libc::ECANCELED, was_idle, fired);
+            return self.finish_failed_recv(slot, generation, reason);
+        }
+        self.rearm_ktls_recv(slot, generation, op)?;
+        Ok(RecvStep::Done)
     }
 
     /// Close out a `Failed` recv with `reason`, unless it is a parked read-ahead recv (nothing buffered) that was

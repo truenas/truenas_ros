@@ -576,6 +576,8 @@ impl ServerConfig {
             tls_handshake_timeout: self.tls_handshake_timeout,
             recv_shortage_retry: self.recv_shortage_retry,
             force_async: self.force_async,
+            // A server is never sent a session ticket.
+            ktls_skip_tickets: false,
         }
     }
 }

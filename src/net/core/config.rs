@@ -19,6 +19,8 @@ pub(crate) struct CoreConfig {
     pub(crate) tls_handshake_timeout: Option<Duration>,
     pub(crate) recv_shortage_retry: Option<Duration>,
     pub(crate) force_async: ForceAsync,
+    // Skip the session tickets a TLS 1.3 server sends after its handshake, which only a client is sent.
+    pub(crate) ktls_skip_tickets: bool,
 }
 
 /// The connection clocks in nanoseconds. They are converted once from [`CoreConfig`], so stamping a deadline is a

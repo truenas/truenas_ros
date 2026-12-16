@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(feature = "net-client-starttls")]
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 const SSL_OP_ENABLE_KTLS: u64 = 1 << 3; // SSL_OP_BIT(3); no named crate const
 const BIO_NOCLOSE: libc::c_int = 0;
@@ -6,8 +8,9 @@ const SOL_TLS: libc::c_int = 282;
 const TLS_TX: libc::c_int = 1;
 const TLS_RX: libc::c_int = 2;
 
-/// True when the `kTLS ... TLS ULP` server-bind validation fires - the kernel lacks `CONFIG_TLS`. Force the test on
-/// known-good hosts with `TRUENAS_ROS_REQUIRE_KTLS`.
+/// True when the `kTLS ... TLS ULP` server-bind validation fires. The kernel then lacks the `tls` ULP or has not loaded
+/// its module. It loads the module on demand only for a caller with `CAP_NET_ADMIN`. Force the test on known-good hosts
+/// with `TRUENAS_ROS_REQUIRE_KTLS`.
 fn ktls_unsupported(e: &Error) -> bool {
     let unsupported = matches!(e, Error::Validation(m) if m.contains("kernel TLS ULP"));
     if unsupported {
@@ -189,8 +192,8 @@ fn confirm_ktls(fd: RawFd) -> Result<(), String> {
     Ok(())
 }
 
-/// kTLS installation is best-effort in libssl. A build without `enable-ktls` (Debian and Ubuntu enable it only from
-/// 3.2), a TLS 1.3 RX gap (OpenSSL < 3.2), or a kernel missing the `tls` module all fall back to userspace records. The
+/// kTLS installation is best-effort in libssl. A build without `enable-ktls`, the TLS 1.3 receive gap of OpenSSL before
+/// 3.2, or a `tls` module that is not loaded all fall back to userspace records. The
 /// handshake then completes but the acceptor's readback (server side) and `confirm_ktls` (client side) refuse, so the
 /// data-path tests would fail rather than skip. Probe once with a loopback handshake, using the same acceptor, client
 /// context and confirmation the tests use, so those tests can skip when this host's OpenSSL cannot engage kTLS.
@@ -304,12 +307,20 @@ fn ktls_client<U, F>(framer: F) -> io::Result<Client<U, F>>
 where
     F: FnMut(&[u8], &mut U) -> Framing,
 {
-    let ctx = Arc::new(ktls_client_ctx());
     // A response clock against a server that stalls mid-reply. Generous - none of these tests stall.
     let cfg = ClientConfig {
         response_timeout: Some(Duration::from_secs(10)),
         ..ClientConfig::default()
     };
+    ktls_client_with(cfg, framer)
+}
+
+/// [`ktls_client`] under the configuration given.
+fn ktls_client_with<U, F>(cfg: ClientConfig, framer: F) -> io::Result<Client<U, F>>
+where
+    F: FnMut(&[u8], &mut U) -> Framing,
+{
+    let ctx = Arc::new(ktls_client_ctx());
     let mut client = Client::new(cfg, framer).map_err(to_io)?;
     client.set_tls_handshake(move |fd, _c, deferral| {
         let ctx = Arc::clone(&ctx);
@@ -511,4 +522,408 @@ fn ktls_handshake_timeout() {
     );
     drop(keep_rx); // release the held (now stale) deferral
     server.join().ok();
+}
+
+/// One frame of a 4-byte big-endian length prefix and its body, read from a blocking socket.
+#[cfg(feature = "net-client-starttls")]
+fn read_frame(stream: &mut TcpStream) -> io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut len = [0u8; 4];
+    stream.read_exact(&mut len)?;
+    let mut body = vec![0; u32::from_be_bytes(len) as usize];
+    stream.read_exact(&mut body)?;
+    Ok(body)
+}
+
+/// A plaintext server for TLS started on an open connection. It answers the framed request `starttls` with `ok` and
+/// `extra` straight behind it, then, given an acceptor, runs the server's TLS handshake on the same socket, sends the
+/// frame `greeting`, and echoes frames over kernel TLS until EOF. Without one it waits for EOF.
+#[cfg(feature = "net-client-starttls")]
+fn starttls_server(listener: TcpListener, acceptor: Option<Arc<Acceptor>>, extra: Vec<u8>) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        use std::io::Write;
+        let Ok((mut stream, _)) = listener.accept() else {
+            return;
+        };
+        let Ok(request) = read_frame(&mut stream) else {
+            return;
+        };
+        assert_eq!(request, b"starttls");
+        let mut reply = frame(b"ok");
+        reply.extend_from_slice(&extra);
+        stream.write_all(&reply).unwrap();
+        let Some(acceptor) = acceptor else {
+            let _ = read_frame(&mut stream);
+            return;
+        };
+        // SAFETY: a dup of a live socket, which the handshake closes.
+        let fd = unsafe { libc::dup(stream.as_raw_fd()) };
+        assert!(fd >= 0, "dup");
+        if ktls_server_handshake(fd, &acceptor).is_err() {
+            return;
+        }
+        stream.write_all(&frame(b"greeting")).unwrap();
+        while let Ok(body) = read_frame(&mut stream) {
+            stream.write_all(&frame(&body)).unwrap();
+        }
+    })
+}
+
+/// A client whose handshake hook runs `SSL_connect`, or `reject()`s when `accept` is false, with the count of the
+/// hook's calls, or `None` where io_uring is unavailable.
+#[cfg(feature = "net-client-starttls")]
+fn starttls_client<F>(cfg: ClientConfig, framer: F, accept: bool) -> Option<(Client<(), F>, Arc<AtomicUsize>)>
+where
+    F: FnMut(&[u8], &mut ()) -> Framing,
+{
+    let mut client = match Client::new(cfg, framer) {
+        Ok(c) => c,
+        Err(e) if should_skip(&e) => return None,
+        Err(e) => panic!("client new: {e}"),
+    };
+    let ctx = Arc::new(ktls_client_ctx());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&calls);
+    client.set_tls_handshake(move |fd, _c, deferral| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        let ctx = Arc::clone(&ctx);
+        thread::spawn(move || {
+            if !accept {
+                // SAFETY: close the furnished fd this hook will not use.
+                unsafe { libc::close(fd) };
+                deferral.reject();
+                return;
+            }
+            match ktls_client_handshake(fd, &ctx) {
+                Ok(()) => deferral.ready(),
+                Err(_) => deferral.reject(),
+            }
+        });
+    });
+    Some((client, calls))
+}
+
+/// A loopback listener and its address.
+fn loopback() -> (TcpListener, SocketAddrV4) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let SocketAddr::V4(v4) = listener.local_addr().unwrap() else {
+        unreachable!("bound v4");
+    };
+    (listener, v4)
+}
+
+/// TLS starts on an open connection with a plaintext exchange that asks for it and a handshake on the same socket, and
+/// messages then go over kernel TLS, which the server reads only if they come under TLS. Sends wait while the handshake
+/// runs, and the server's first message under TLS arrives before the client sends one. This catches a start that sends
+/// plaintext into the TLS stream, loses the connection, or reads only once it is sent to.
+#[cfg(feature = "net-client-starttls")]
+#[test]
+fn ktls_start_tls_on_an_open_connection() {
+    if ktls_openssl_unsupported() {
+        return;
+    }
+    let cfg = ClientConfig {
+        expect_server_push: true,
+        ..ClientConfig::default()
+    };
+    let Some((mut client, _)) = starttls_client(cfg, client_framer(), true) else {
+        return;
+    };
+    let (cert, key) = self_signed();
+    let (listener, v4) = loopback();
+    let server = starttls_server(listener, Some(Arc::new(ktls_acceptor(&cert, &key))), Vec::new());
+    let conn = client.connect(ServerAddr::Tcp(v4), ConnectOpts::default()).unwrap();
+    assert_eq!(&client.request(conn, frame(b"starttls")).unwrap()[..], b"ok");
+    match client.start_tls(conn) {
+        Err(e) if ktls_connect_unsupported(&e) => {
+            client.close_now(conn);
+            drop(client);
+            server.join().ok();
+            return;
+        }
+        started => started.unwrap(),
+    }
+    let early = client.send(conn, frame(b"early")).unwrap_err();
+    assert_eq!(early.kind(), io::ErrorKind::WouldBlock);
+    match client.next_event().unwrap() {
+        Some(Event::TlsStarted { conn: c }) => assert_eq!(c, conn),
+        other => panic!("expected TlsStarted, got {other:?}"),
+    }
+    // The server speaks first under TLS, so its greeting arrives only if the connection reads before it sends.
+    match client.next_event_timeout(Duration::from_secs(5)).unwrap() {
+        Some(Event::Reply { conn: c, id, body, .. }) => {
+            assert_eq!(c, conn);
+            assert_eq!(id, RequestId::UNSOLICITED);
+            assert_eq!(&body[..], b"greeting");
+        }
+        other => panic!("expected the greeting, got {other:?}"),
+    }
+    for msg in [b"under tls".as_slice(), &vec![0x5a; 40 * 1024]] {
+        assert_eq!(&client.request(conn, frame(msg)).unwrap()[..], msg);
+    }
+    client.close_now(conn);
+    // Dropping the client drains its ring, so the close reaches the socket and the server sees EOF.
+    drop(client);
+    server.join().unwrap();
+}
+
+/// Asserts that a start was refused for the state of its connection. Where the kernel cannot install kernel TLS
+/// `start_tls` refuses with `Unsupported` before it looks at that state. That refusal is taken as a skip.
+#[cfg(feature = "net-client-starttls")]
+#[track_caller]
+fn refused_for_its_state(started: io::Result<()>) {
+    match started {
+        Err(e) if ktls_connect_unsupported(&e) => {}
+        Err(e) => assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{e}"),
+        Ok(()) => panic!("TLS started"),
+    }
+}
+
+/// A start is refused before anything moves with a reply owed to a request that has gone out, with bytes still to send
+/// and no reply owed, from a client with no handshake handler, and on a stale handle. This catches a start that strands
+/// an awaited reply, sends plaintext behind the handshake, or runs with no worker.
+#[cfg(feature = "net-client-starttls")]
+#[test]
+fn ktls_start_tls_refusals() {
+    let Some((mut client, _)) = starttls_client(ClientConfig::default(), client_framer(), true) else {
+        return;
+    };
+    let (listener, v4) = loopback();
+    // The first connection's reply waits a second, and the second connection is the bare client's.
+    let server = thread::spawn(move || {
+        use std::io::Write;
+        for delay in [Duration::from_secs(1), Duration::ZERO] {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            if !delay.is_zero() {
+                let Ok(body) = read_frame(&mut stream) else {
+                    return;
+                };
+                thread::sleep(delay);
+                let _ = stream.write_all(&frame(&body));
+            }
+            while read_frame(&mut stream).is_ok() {}
+        }
+    });
+    let conn = client.connect(ServerAddr::Tcp(v4), ConnectOpts::default()).unwrap();
+    let id = client.send(conn, frame(b"owed")).unwrap();
+    // Long enough for the request to go out, and short of the reply.
+    assert!(client.next_event_timeout(Duration::from_millis(300)).unwrap().is_none());
+    refused_for_its_state(client.start_tls(conn));
+    assert_eq!(next_reply(&mut client, conn).unwrap(), (id, b"owed".to_vec()));
+    client.send_oneway(conn, frame(b"oneway")).unwrap();
+    refused_for_its_state(client.start_tls(conn));
+    client.close_now(conn);
+    while let Some(Event::Reply { .. }) = client.next_event().unwrap() {}
+    assert_eq!(client.start_tls(conn).unwrap_err().kind(), io::ErrorKind::NotConnected);
+
+    let mut bare = Client::new(ClientConfig::default(), client_framer()).unwrap();
+    let conn = bare.connect(ServerAddr::Tcp(v4), ConnectOpts::default()).unwrap();
+    assert_eq!(bare.start_tls(conn).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    bare.close_now(conn);
+    drop(bare);
+    drop(client);
+    server.join().unwrap();
+}
+
+/// A worker that rejects the handshake closes the connection with `TlsHandshake`. This catches a refused start left
+/// serving in the clear.
+#[cfg(feature = "net-client-starttls")]
+#[test]
+fn ktls_start_tls_rejected() {
+    let Some((mut client, _)) = starttls_client(ClientConfig::default(), client_framer(), false) else {
+        return;
+    };
+    let (listener, v4) = loopback();
+    let server = starttls_server(listener, None, Vec::new());
+    let conn = client.connect(ServerAddr::Tcp(v4), ConnectOpts::default()).unwrap();
+    assert_eq!(&client.request(conn, frame(b"starttls")).unwrap()[..], b"ok");
+    match client.start_tls(conn) {
+        Err(e) if ktls_connect_unsupported(&e) => {
+            client.close_now(conn);
+            drop(client);
+            server.join().ok();
+            return;
+        }
+        started => started.unwrap(),
+    }
+    match client.next_event().unwrap() {
+        Some(Event::Closed { conn: c, reason }) => {
+            assert_eq!(c, conn);
+            assert_eq!(reason, CloseReason::TlsHandshake);
+        }
+        other => panic!("expected Closed, got {other:?}"),
+    }
+    server.join().unwrap();
+}
+
+/// Bytes the server sends behind its agreement are never read as if they came under TLS. Here they are a frame's
+/// header, buffered by the time TLS is asked for, so the start is refused and the connection stays as it was. This
+/// catches a start that leaves plaintext in the buffer ahead of the TLS stream.
+#[cfg(feature = "net-client-starttls")]
+#[test]
+fn ktls_start_tls_after_a_frame_begun() {
+    let Some((mut client, calls)) = starttls_client(ClientConfig::default(), client_framer(), false) else {
+        return;
+    };
+    let (listener, v4) = loopback();
+    let server = starttls_server(listener, None, vec![0, 0, 0, 10]);
+    let conn = client.connect(ServerAddr::Tcp(v4), ConnectOpts::default()).unwrap();
+    assert_eq!(&client.request(conn, frame(b"starttls")).unwrap()[..], b"ok");
+    // Long enough for the header to be read, which completes no frame and so raises no event.
+    assert!(client.next_event_timeout(Duration::from_millis(200)).unwrap().is_none());
+    match client.start_tls(conn) {
+        Err(e) if ktls_connect_unsupported(&e) => {}
+        Err(e) => assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{e}"),
+        Ok(()) => panic!("TLS started with plaintext buffered"),
+    }
+    assert!(client.is_open(conn));
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "a handshake ran");
+    client.close_now(conn);
+    drop(client);
+    server.join().ok();
+}
+
+/// Bytes the server sends behind its agreement, taken by the read in flight when TLS is asked for. They are too few
+/// for a header, so nothing counts them until the read is stopped, and the connection then closes with `TlsHandshake`
+/// and no handshake runs. This catches a start that goes on past bytes it took off the socket.
+#[cfg(feature = "net-client-starttls")]
+#[test]
+fn ktls_start_tls_after_bytes_in_the_read() {
+    let Some((mut client, calls)) = starttls_client(ClientConfig::default(), client_framer(), false) else {
+        return;
+    };
+    let (listener, v4) = loopback();
+    let server = starttls_server(listener, None, vec![0, 0]);
+    let conn = client.connect(ServerAddr::Tcp(v4), ConnectOpts::default()).unwrap();
+    assert_eq!(&client.request(conn, frame(b"starttls")).unwrap()[..], b"ok");
+    // Long enough for the read in flight to take the two bytes, which completes nothing and so raises no event.
+    assert!(client.next_event_timeout(Duration::from_millis(200)).unwrap().is_none());
+    match client.start_tls(conn) {
+        Err(e) if ktls_connect_unsupported(&e) => {
+            client.close_now(conn);
+            drop(client);
+            server.join().ok();
+            return;
+        }
+        started => started.unwrap(),
+    }
+    match client.next_event().unwrap() {
+        Some(Event::Closed { conn: c, reason }) => {
+            assert_eq!(c, conn);
+            assert_eq!(reason, CloseReason::TlsHandshake);
+        }
+        other => panic!("expected Closed, got {other:?}"),
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "a handshake ran");
+    drop(client);
+    server.join().ok();
+}
+
+/// A server of userspace OpenSSL, as most TLS servers are, which sends TLS 1.3 session tickets after the handshake by
+/// default. It echoes frames until EOF.
+fn ticketing_server(listener: TcpListener, cert_pem: Vec<u8>, key_pem: Vec<u8>) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        use openssl::pkey::PKey;
+        use openssl::ssl::SslAcceptor;
+        use openssl::x509::X509;
+        use std::io::{Read, Write};
+        let mut builder = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap();
+        builder.set_certificate(&X509::from_pem(&cert_pem).unwrap()).unwrap();
+        builder
+            .set_private_key(&PKey::private_key_from_pem(&key_pem).unwrap())
+            .unwrap();
+        let acceptor = builder.build();
+        let Ok((stream, _)) = listener.accept() else {
+            return;
+        };
+        let Ok(mut tls) = acceptor.accept(stream) else {
+            return;
+        };
+        loop {
+            let mut len = [0u8; 4];
+            if tls.read_exact(&mut len).is_err() {
+                return;
+            }
+            let mut body = vec![0; u32::from_be_bytes(len) as usize];
+            if tls.read_exact(&mut body).is_err() {
+                return;
+            }
+            if tls.write_all(&frame(&body)).is_err() {
+                return;
+            }
+        }
+    })
+}
+
+/// A client under kernel TLS takes a TLS 1.3 server's session tickets, which arrive as handshake records after the
+/// handshake, and carries on. This catches a connection that closes on the tickets an ordinary server sends.
+#[test]
+fn ktls_session_tickets_are_skipped() {
+    if ktls_openssl_unsupported() {
+        return;
+    }
+    let mut client = match ktls_client(client_framer()) {
+        Ok(c) => c,
+        Err(e) if e.kind() == io::ErrorKind::Other && e.to_string().contains("io_uring") => return,
+        Err(e) => panic!("client: {e}"),
+    };
+    let (cert, key) = self_signed();
+    let (listener, v4) = loopback();
+    let server = ticketing_server(listener, cert, key);
+    let conn = match client.connect(ServerAddr::Tcp(v4), ConnectOpts::default().tls()) {
+        Ok(c) => c,
+        Err(e) if ktls_connect_unsupported(&e) => {
+            drop(client);
+            server.join().ok();
+            return;
+        }
+        Err(e) => panic!("connect: {e}"),
+    };
+    for msg in [b"after the tickets".as_slice(), &vec![0x5a; 40 * 1024]] {
+        assert_eq!(&client.request(conn, frame(msg)).unwrap()[..], msg);
+    }
+    client.close_now(conn);
+    drop(client);
+    server.join().unwrap();
+}
+
+/// Session tickets leave a parked connection parked, so it closes when its idle clock runs out. This catches tickets
+/// that turn the parked read into an active one, which only the response clock bounds, and that is unset here.
+#[test]
+fn ktls_session_tickets_leave_the_connection_idle() {
+    if ktls_openssl_unsupported() {
+        return;
+    }
+    let cfg = ClientConfig {
+        idle_timeout: Some(Duration::from_millis(250)),
+        ..ClientConfig::default()
+    };
+    let mut client = match ktls_client_with(cfg, client_framer()) {
+        Ok(c) => c,
+        Err(e) if e.kind() == io::ErrorKind::Other && e.to_string().contains("io_uring") => return,
+        Err(e) => panic!("client: {e}"),
+    };
+    let (cert, key) = self_signed();
+    let (listener, v4) = loopback();
+    let server = ticketing_server(listener, cert, key);
+    let conn = match client.connect(ServerAddr::Tcp(v4), ConnectOpts::default().tls()) {
+        Ok(c) => c,
+        Err(e) if ktls_connect_unsupported(&e) => {
+            drop(client);
+            server.join().ok();
+            return;
+        }
+        Err(e) => panic!("connect: {e}"),
+    };
+    match client.next_event_timeout(Duration::from_secs(5)).unwrap() {
+        Some(Event::Closed { conn: c, reason }) => {
+            assert_eq!(c, conn);
+            assert_eq!(reason, CloseReason::IdleTimeout);
+        }
+        other => panic!("expected Closed(IdleTimeout), got {other:?}"),
+    }
+    drop(client);
+    server.join().unwrap();
 }

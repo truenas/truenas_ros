@@ -233,6 +233,19 @@ impl<U> Reactor<U> {
         self.closing_op_done(slot)
     }
 
+    /// Account a recv completion the role took back for itself, as a client starting TLS takes back the idle read it
+    /// cancelled, with none of its bytes framed. The read is over and its clock stops. Returns `true` if the connection
+    /// is still active, and `false` if it is being torn down or the completion is stale.
+    #[cfg(feature = "net-client-starttls")]
+    pub(crate) fn retire_recv(&mut self, slot: u32, generation: u32) -> errno::Result<bool> {
+        let Some(conn) = self.table.conn_at_cqe_mut(slot, generation) else {
+            return Ok(false);
+        };
+        conn.recving = false;
+        conn.recv_timed_out = false;
+        self.op_done(slot)
+    }
+
     /// The rest of [`op_done`](Self::op_done) for a connection that is closing. Its op has already been counted off.
     #[cold]
     pub(crate) fn closing_op_done(&mut self, slot: u32) -> errno::Result<bool> {

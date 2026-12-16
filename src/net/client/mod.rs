@@ -9,6 +9,8 @@ mod config;
 mod connect;
 mod event;
 mod io;
+#[cfg(feature = "net-client-starttls")]
+mod start_tls;
 mod tls;
 
 pub use config::ClientConfig;
@@ -97,6 +99,12 @@ where
     // staging a fresh one. Two deadlines with one `user_data` must never coexist, since the stale one would end the new
     // call early with `None`.
     deadline_inflight: bool,
+    // TLS begun on an open connection (`start_tls`), by slot. A closed connection's entry is removed.
+    #[cfg(feature = "net-client-starttls")]
+    upgrades: HashMap<u32, start_tls::Upgrade>,
+    // The address each serving connection dialed, by slot, which the handshake handler is told when TLS starts on it.
+    #[cfg(feature = "net-client-starttls")]
+    dialed: HashMap<u32, crate::net::core::protocol::ServerAddr>,
 }
 
 impl<U, F> Client<U, F>
@@ -162,6 +170,10 @@ where
             cfg: config,
             deadline_pad: Box::new(KernelTimespec::default()),
             deadline_inflight: false,
+            #[cfg(feature = "net-client-starttls")]
+            upgrades: HashMap::new(),
+            #[cfg(feature = "net-client-starttls")]
+            dialed: HashMap::new(),
         })
     }
 
@@ -296,6 +308,8 @@ where
                 let conn = ConnId::new(slot, generation);
                 self.events.push_back(Event::Closed { conn, reason });
                 self.awaiting.remove(&slot);
+                #[cfg(feature = "net-client-starttls")]
+                self.drop_upgrade(slot, generation as u32)?;
             }
         }
         Ok(())

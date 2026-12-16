@@ -188,9 +188,51 @@ pub(crate) struct RecvBuf {
     /// loses what the claim and the storage's growth put on it.
     #[cfg(feature = "net-server")]
     owned_ticket: Ticket,
+    /// Scrub bytes as they leave, which covers the room a consume or a truncate vacates, the storage a growth moves out
+    /// of, and the storage itself when it goes away. Set for a connection whose messages carry secrets.
+    scrub: bool,
+}
+
+impl Drop for RecvBuf {
+    fn drop(&mut self) {
+        if self.scrub {
+            crate::scrub::scrub_vec(&mut self.owned);
+        }
+    }
 }
 
 impl RecvBuf {
+    /// Scrub bytes as they leave this buffer, for the rest of its life.
+    #[cfg(feature = "net-client")]
+    pub(crate) fn set_scrub(&mut self) {
+        self.scrub = true;
+    }
+
+    /// Scrub `start..end` of the storage in hand, where this buffer scrubs.
+    fn scrub_range(&mut self, start: usize, end: usize) {
+        if !self.scrub || start >= end {
+            return;
+        }
+        match &self.claim {
+            // SAFETY: callers pass a range within `filled`, which is at most the claim's `cap`.
+            Some(c) => unsafe { crate::scrub::scrub(c.ptr.add(start), end - start) },
+            None => {
+                let range = &mut self.owned[start..end];
+                // SAFETY: a range of the vector's initialized bytes.
+                unsafe { crate::scrub::scrub(range.as_mut_ptr(), range.len()) };
+            }
+        }
+    }
+
+    /// Move owned storage into an allocation that holds `need` bytes, scrubbing the one it leaves, since a `Vec`'s own
+    /// growth frees the old allocation with the bytes still in it. Amortized as that growth is.
+    fn grow_scrubbed(&mut self, need: usize) {
+        let mut grown = Vec::with_capacity(need.max(self.owned.capacity().saturating_mul(2)));
+        grown.extend_from_slice(&self.owned);
+        crate::scrub::scrub_vec(&mut self.owned);
+        self.owned = grown;
+    }
+
     /// Bytes filled.
     pub(crate) fn len(&self) -> usize {
         self.filled
@@ -413,6 +455,9 @@ impl RecvBuf {
         if need > self.owned.len() {
             #[cfg(feature = "net-server")]
             let before = self.owned.capacity();
+            if self.scrub && need > self.owned.capacity() {
+                self.grow_scrubbed(need);
+            }
             self.owned.resize(need, 0);
             #[cfg(feature = "net-server")]
             if self.owned_ticket.bytes > 0 {
@@ -444,6 +489,15 @@ impl RecvBuf {
     /// Record how far the kernel wrote, once a completion proves it.
     pub(crate) fn set_filled(&mut self, filled: usize) {
         self.filled = filled;
+    }
+
+    /// The `len` bytes a completed recv wrote at `at`, counted in `filled` or not.
+    pub(crate) fn written(&self, at: usize, len: usize) -> &[u8] {
+        match &self.claim {
+            // SAFETY: a recv writes within the range `reserve_at` granted, which the claim's `cap` bounds.
+            Some(c) => unsafe { std::slice::from_raw_parts(c.ptr.add(at), len) },
+            None => &self.owned[at..at + len],
+        }
     }
 
     /// Whether a recv armed to write `[at, at + want)` stays inside the storage behind it, the claim's `cap` for a pool
@@ -499,11 +553,14 @@ impl RecvBuf {
             Some(_) => {}
             None => self.owned.copy_within(n..self.filled, 0),
         }
+        // The remainder now starts at zero, so everything past it is consumed bytes or a stale copy of the remainder.
+        self.scrub_range(rest, self.filled);
         self.filled = rest;
     }
 
     /// Forget everything past `n`.
     pub(crate) fn truncate(&mut self, n: usize) {
+        self.scrub_range(n, self.filled);
         self.filled = self.filled.min(n);
     }
 
@@ -518,6 +575,9 @@ impl RecvBuf {
         if self.claim.is_some() || self.pooled {
             return None;
         }
+        // The storage leaves whole, so the room past the message is scrubbed before it goes.
+        let len = self.owned.len();
+        self.scrub_range(self.filled, len);
         let mut v = std::mem::take(&mut self.owned);
         v.truncate(self.filled);
         self.filled = 0;
@@ -596,11 +656,16 @@ struct SendItem {
     /// Where a segment marked recycled goes as this entry drops, whether it was sent or its connection went first.
     #[cfg(feature = "net-server")]
     home: Option<super::bodypool::Home>,
+    /// Scrub the bytes as this entry drops, whether it was sent or its connection went first.
+    scrub: bool,
 }
 
-#[cfg(feature = "net-server")]
 impl Drop for SendItem {
     fn drop(&mut self) {
+        if self.scrub {
+            self.bytes.scrub();
+        }
+        #[cfg(feature = "net-server")]
         if let Some(home) = self.home.take()
             && let Some(v) = self.bytes.recycled_mut()
         {
@@ -692,6 +757,50 @@ pub(crate) struct KtlsRecv {
     iov: libc::iovec,
     msg: libc::msghdr,
     control: Box<[u8; KTLS_CONTROL_LEN]>,
+    tickets: TicketSkip,
+}
+
+/// The handshake message type of a session ticket, `new_session_ticket` (RFC 8446 §4).
+const NEW_SESSION_TICKET: u8 = 4;
+
+/// Progress through handshake messages that a kTLS read hands over in pieces, for a client that skips the session
+/// tickets a TLS 1.3 server sends after its handshake (RFC 8446 §4.6.1). A message is its type, a 24-bit length and
+/// the body, and a piece may end anywhere in one. A count that a hostile server throws off can only close the
+/// connection, since the kernel decrypts each record with the keys it holds and reads nothing further once a record
+/// begins with a KeyUpdate (`tls_check_pending_rekey`, net/tls/tls_sw.c).
+#[derive(Default)]
+pub(crate) struct TicketSkip {
+    header: [u8; 4],
+    have: usize,
+    left: usize,
+}
+
+impl TicketSkip {
+    /// Take the next `bytes` of handshake records. `true` while every message they begin or continue is a session
+    /// ticket. Anything else, such as a KeyUpdate whose new keys the kernel would need, is `false`.
+    pub(crate) fn take(&mut self, mut bytes: &[u8]) -> bool {
+        while !bytes.is_empty() {
+            if self.left > 0 {
+                let n = self.left.min(bytes.len());
+                self.left -= n;
+                bytes = &bytes[n..];
+                continue;
+            }
+            let n = (self.header.len() - self.have).min(bytes.len());
+            self.header[self.have..self.have + n].copy_from_slice(&bytes[..n]);
+            self.have += n;
+            bytes = &bytes[n..];
+            // The type is the header's first byte, so a message of another type is refused as soon as it begins.
+            if self.header[0] != NEW_SESSION_TICKET {
+                return false;
+            }
+            if self.have == self.header.len() {
+                self.left = u32::from_be_bytes([0, self.header[1], self.header[2], self.header[3]]) as usize;
+                self.have = 0;
+            }
+        }
+        true
+    }
 }
 
 impl KtlsRecv {
@@ -702,6 +811,7 @@ impl KtlsRecv {
             iov: unsafe { std::mem::zeroed() },
             msg: unsafe { std::mem::zeroed() },
             control: Box::new([0u8; KTLS_CONTROL_LEN]),
+            tickets: TicketSkip::default(),
         })
     }
 
@@ -896,6 +1006,8 @@ pub(crate) struct Connection<U> {
     // not (or no longer) in this set is stale and its outcome is dropped - this is what makes a duplicate or outlived
     // `Deferred` inert rather than a double reply or bogus close.
     open_req_ids: Vec<u64>,
+    // Every buffer this connection releases is scrubbed first, because its messages carry secrets. See `set_scrub`.
+    scrub: bool,
 }
 
 /// Outcome of a recv completion, from [`Connection::recv_result`].

@@ -22,7 +22,8 @@ pub struct ClientConfig {
     pub max_reply_bytes: usize,
     /// Maximum requests in flight per connection before [`send`] returns `WouldBlock`. `1` (the default) is strict
     /// request/reply: one request is answered before the next is sent. `N > 1` pipelines - the connection's protocol
-    /// must then carry ids so replies (delivered in FIFO order) can be correlated.
+    /// must then carry ids so replies (delivered in FIFO order) can be correlated. Without
+    /// [`match_replies`](Self::match_replies) no request awaits a reply, so this bounds nothing.
     ///
     /// [`send`]: super::Client::send
     pub max_in_flight: usize,
@@ -71,6 +72,23 @@ pub struct ClientConfig {
     /// (the default) treats one as a protocol violation and closes the connection; `true` surfaces it as an
     /// [`Event::Reply`](super::Event::Reply) with [`RequestId::UNSOLICITED`](super::RequestId::UNSOLICITED).
     pub expect_server_push: bool,
+    /// Whether each reply answers the oldest request still awaiting one, which its [`RequestId`] then names. `true`
+    /// (the default) suits a protocol that answers every request once and in order.
+    ///
+    /// `false` is for a protocol that matches replies to requests by ids of its own, and may answer a request several
+    /// times, out of order or not at all. No request then waits for a reply, so every reply arrives with
+    /// [`RequestId::UNSOLICITED`] as a push would. `max_in_flight` then bounds nothing and
+    /// [`request`](super::Client::request) is refused.
+    ///
+    /// [`RequestId`]: super::RequestId
+    /// [`RequestId::UNSOLICITED`]: super::RequestId::UNSOLICITED
+    pub match_replies: bool,
+    /// Scrub each connection's buffers as their bytes leave them, for a protocol whose messages carry secrets such as
+    /// passwords or keys. That covers a sent PDU once it is sent, or dropped when the connection closes first, the
+    /// receive storage as each reply is consumed, and whatever storage a connection holds when it goes. Under kTLS
+    /// these buffers hold the plaintext. The header and body an [`Event::Reply`](super::Event::Reply) hands out are the
+    /// caller's to scrub. `false` (the default) frees buffers as they are.
+    pub scrub_buffers: bool,
 }
 
 impl Default for ClientConfig {
@@ -91,6 +109,8 @@ impl Default for ClientConfig {
             idle_timeout: None,
             tls_handshake_timeout: None,
             expect_server_push: false,
+            match_replies: true,
+            scrub_buffers: false,
         }
     }
 }
@@ -157,6 +177,8 @@ impl ClientConfig {
             recv_shortage_retry: None,
             // Server-only: the knob is on `ServerConfig`, and a client's ops are submitted unflagged.
             force_async: crate::uring::force_async::ForceAsync::empty(),
+            // Most TLS 1.3 servers send session tickets after the handshake, and a client resumes no session.
+            ktls_skip_tickets: true,
         }
     }
 }

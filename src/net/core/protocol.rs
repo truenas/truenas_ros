@@ -168,8 +168,13 @@ pub enum CloseReason {
     FileBodyTruncated,
     /// A kTLS connection delivered a non-`application_data` record (a post-handshake handshake message, TLS 1.3
     /// KeyUpdate, or alert). The server closes rather than handle it (renegotiation/rekey are out of scope); a
-    /// `close_notify` from the peer surfaces here too.
+    /// `close_notify` from the peer surfaces here too. A client skips the session tickets a TLS 1.3 server sends after
+    /// its handshake and closes on any other such record.
     TlsControl,
+    /// TLS started on an open client connection (`Client::start_tls`) did not complete. The handshake worker rejected
+    /// it or timed out, the kernel did not hold keys for both directions, or the server sent bytes before TLS began.
+    #[cfg(feature = "net-client-starttls")]
+    TlsHandshake,
 }
 
 /// The current message's body, as handed to the `body` handler.
@@ -433,6 +438,16 @@ impl SendBuf {
             Seg::Pooled { bid, .. } => Some(bid),
             Seg::Cow(_) | Seg::Recycled(_) => None,
         }
+    }
+
+    /// Scrub the storage this segment owns. A `'static` borrow is read-only and holds nothing a connection learned, so
+    /// it is left as it is, and a pooled chunk belongs to the ring.
+    pub(crate) fn scrub(&mut self) {
+        let bytes = match &mut self.0 {
+            Seg::Cow(Cow::Owned(bytes)) | Seg::Recycled(bytes) => bytes,
+            _ => return,
+        };
+        crate::scrub::scrub_vec(bytes);
     }
 }
 

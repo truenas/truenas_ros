@@ -6,7 +6,7 @@
 //!
 //! This is memory-access hardening, not at-rest encryption: a usable secret is plaintext in the region while the
 //! process runs; what it removes are the offline paths (dump, swap, cross-process kernel read). A value copied on into
-//! ordinary memory (a hasher's state) is the caller's to [`scrub`].
+//! ordinary memory (a hasher's state) is the caller's to [`scrub`], or to [`scrub_vec`] for a vector.
 //!
 //! A forked child gets no mapping: construction marks the VMA `VM_DONTCOPY`, so a region built before a fork stays the
 //! parent's alone.
@@ -281,7 +281,7 @@ impl std::fmt::Debug for Secret {
     }
 }
 
-pub use crate::scrub::scrub;
+pub use crate::scrub::{scrub, scrub_vec};
 
 /// The `/proc/self/smaps` entry for the mapping that contains `addr` -- how a test proves what backs a mapping.
 /// Crate-visible so the `configfile` staging test can hold a region and check the same entry.
@@ -343,6 +343,20 @@ mod tests {
         // SAFETY: a live local array of exactly this length.
         unsafe { scrub(buf.as_mut_ptr(), buf.len()) };
         assert_eq!(buf, [0u8; 12]);
+    }
+
+    /// A vector's burn reaches the bytes a truncation left past its length and keeps the length. This catches a burn
+    /// that stops at the length, which leaves the tail of a secret in the allocation.
+    #[test]
+    fn scrub_vec_zeroes_the_spare_capacity() {
+        let mut v = Vec::with_capacity(32);
+        v.extend_from_slice(&[0xa5; 32]);
+        v.truncate(8);
+        scrub_vec(&mut v);
+        assert_eq!(v.len(), 8);
+        // SAFETY: the extend above initialized all 32 bytes of the allocation.
+        unsafe { v.set_len(32) };
+        assert_eq!(v, [0u8; 32]);
     }
 
     #[test]
