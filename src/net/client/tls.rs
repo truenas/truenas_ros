@@ -14,14 +14,14 @@ use crate::net::core::protocol::{ClientAddr, Framing, ServerAddr};
 use crate::net::core::table::PendingConnect;
 use crate::uring::sys::*;
 use crate::uring::wake::LoopShared;
-use std::os::fd::{OwnedFd, RawFd};
+use std::os::fd::{AsFd, FromRawFd, OwnedFd};
 use std::sync::atomic::Ordering;
 // Matches `LoopShared`'s own `Arc`, since under `--cfg loom` the `std` one is a distinct type.
 use crate::sync::Arc;
 use std::sync::mpsc;
 
 /// The client kTLS handshake handler ([`Client::set_tls_handshake`]), called with `(furnished_fd, context, deferral)`.
-pub(super) type TlsConnectFn = Box<dyn FnMut(RawFd, TlsConnectContext<'_>, ConnectDeferral)>;
+pub(super) type TlsConnectFn = Box<dyn FnMut(OwnedFd, TlsConnectContext<'_>, ConnectDeferral)>;
 
 /// Context handed to the [`set_tls_handshake`](Client::set_tls_handshake) handler alongside the furnished fd, naming
 /// the connection and the endpoint it dialed for per-endpoint policy such as SNI or certificate pinning.
@@ -166,11 +166,11 @@ where
             });
             return self.core.submit_teardown(slot, generation, true);
         }
-        let fd = res; // a real O_CLOEXEC process fd aliasing the pool socket
+        // SAFETY: `res` is the O_CLOEXEC process fd that `FIXED_FD_INSTALL` just installed, which nothing else owns.
+        let fd = unsafe { OwnedFd::from_raw_fd(res) };
         let Some(pending) = self.core.table.take_connecting(slot) else {
             // Reaped at teardown, so nobody will consume the furnished fd.
-            // SAFETY: `fd` is the freshly installed fd we will not deliver.
-            unsafe { libc::close(fd) };
+            drop(fd);
             return Ok(());
         };
         self.core.table.park_tls_connecting(slot, pending);
@@ -181,8 +181,7 @@ where
             .arm_handshake_timeout(slot, generation)
             .and_then(|()| self.ensure_wake_armed())
         {
-            // SAFETY: `fd` is the furnished fd we never delivered to a worker.
-            unsafe { libc::close(fd) };
+            drop(fd);
             if let Some(p) = self.core.table.take_tls_connecting(slot) {
                 self.core.table.park_tls(slot, Box::new(p.peer));
                 let _ = self.core.submit_teardown(slot, generation, true);
@@ -193,12 +192,10 @@ where
         let gen64 = self.core.table.generation(slot);
         // Fail closed like the staging arm above, since a connection whose keys can never be confirmed must not be
         // servable.
-        // SAFETY: `fd` is the furnished fd, live for this call.
-        let sock = match crate::fd::dup_cloexec(unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) }) {
+        let sock = match crate::fd::dup_cloexec(fd.as_fd()) {
             Ok(s) => s,
             Err(err) => {
-                // SAFETY: `fd` is the furnished fd, never delivered to a worker.
-                unsafe { libc::close(fd) };
+                drop(fd);
                 self.parked_handshakes -= 1;
                 // Every connect must resolve to exactly one of `Connected` or `ConnectFailed`, since `await_connect`
                 // blocks on it. The errno is the dup's own, since running out of descriptors does not mean the peer
@@ -228,8 +225,7 @@ where
             None => {
                 // Unreachable, since a `tls` connect requires the hook.
                 drop(deferral); // -> reject via Drop, drained next wake
-                // SAFETY: close the furnished fd we won't use.
-                unsafe { libc::close(fd) };
+                drop(fd);
             }
         }
         Ok(())

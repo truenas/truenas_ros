@@ -136,13 +136,34 @@ where
         self.queue_pdu(conn, pdu, false).map(|_| ())
     }
 
-    /// Queue `pdu` on `conn` and start sending it, as a request that awaits a reply when `awaits` holds.
-    fn queue_pdu(&mut self, conn: ConnId, pdu: Vec<u8>, awaits: bool) -> io::Result<RequestId> {
+    /// Queue `pdu` on `conn` and start sending it, as a request that awaits a reply when `awaits` holds. A client
+    /// that scrubs its buffers scrubs a `pdu` that it refuses.
+    fn queue_pdu(&mut self, conn: ConnId, mut pdu: Vec<u8>, awaits: bool) -> io::Result<RequestId> {
+        if let Err(err) = self.admit(conn, pdu.len(), awaits) {
+            if self.cfg.scrub_buffers {
+                crate::scrub::scrub_vec(&mut pdu);
+            }
+            return Err(err);
+        }
+        let (slot, generation) = conn.parts();
+        let id = RequestId(self.next_req);
+        self.next_req = self.next_req.wrapping_add(1);
+        self.core.table.conn_mut(slot).enqueue_reply(pdu);
+        if awaits {
+            self.awaiting.entry(slot).or_default().push_back(id);
+        }
+        self.core.kick_send(slot, generation as u32)?;
+        Ok(id)
+    }
+
+    /// Whether a PDU of `len` bytes may be queued on `conn` now, as a request that awaits a reply when `awaits`
+    /// holds.
+    fn admit(&self, conn: ConnId, len: usize, awaits: bool) -> io::Result<()> {
         let (slot, generation) = conn.parts();
         if !self.core.table.slot_matches(slot, generation) {
             return Err(io::Error::new(io::ErrorKind::NotConnected, "not a live connection"));
         }
-        if pdu.is_empty() {
+        if len == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "an empty PDU sends nothing",
@@ -165,17 +186,10 @@ where
                 ));
             }
         }
-        if self.core.table.conn(slot).queued_bytes() + pdu.len() > self.cfg.max_send_backlog {
+        if self.core.table.conn(slot).queued_bytes() + len > self.cfg.max_send_backlog {
             return Err(io::Error::new(io::ErrorKind::WouldBlock, "send backlog is full"));
         }
-        let id = RequestId(self.next_req);
-        self.next_req = self.next_req.wrapping_add(1);
-        self.core.table.conn_mut(slot).enqueue_reply(pdu);
-        if awaits {
-            self.awaiting.entry(slot).or_default().push_back(id);
-        }
-        self.core.kick_send(slot, generation as u32)?;
-        Ok(id)
+        Ok(())
     }
 
     /// Send `pdu` on `conn` and pump until its matching reply arrives, returning the reply body. Events for other
