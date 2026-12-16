@@ -276,6 +276,9 @@ pub(crate) const TLS_GET_RECORD_TYPE: i32 = 2;
 /// TLS record content type for `application_data` (the only type a kTLS recv delivers as plain bytes; anything else is
 /// a control record we shed on).
 pub(crate) const TLS_RECORD_TYPE_DATA: u8 = 23;
+/// TLS record content type for `handshake` (RFC 8446 §5.1), the type of the session tickets a TLS 1.3 server sends
+/// after its handshake.
+pub(crate) const TLS_RECORD_TYPE_HANDSHAKE: u8 = 22;
 
 /// `SOCKET_URING_OP_SIOCOUTQ`, a `URING_CMD` sub-op with no operands answering the bytes queued to send or `-errno`.
 /// Used only to probe at construction whether this kernel routes socket `URING_CMD`s, which needs no bind or connect.

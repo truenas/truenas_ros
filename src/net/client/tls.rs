@@ -3,7 +3,8 @@
 //!
 //! The per-connection state `U` never crosses to the worker. It stays in the parked slot
 //! ([`SlotState::TlsConnecting`](crate::net::core::table)) on the loop thread, so the [`ConnectDeferral`] carries only
-//! success or failure and needs no `U: Send` bound.
+//! success or failure and needs no `U: Send` bound. TLS started on an open connection, which the `net-client-starttls`
+//! feature builds, hands its socket to the same handler with the same deferral.
 
 use super::Client;
 use super::event::{ConnId, Event};
@@ -13,7 +14,7 @@ use crate::net::core::protocol::{ClientAddr, Framing, ServerAddr};
 use crate::net::core::table::PendingConnect;
 use crate::uring::sys::*;
 use crate::uring::wake::LoopShared;
-use std::os::fd::RawFd;
+use std::os::fd::{OwnedFd, RawFd};
 use std::sync::atomic::Ordering;
 // Matches `LoopShared`'s own `Arc`, since under `--cfg loom` the `std` one is a distinct type.
 use crate::sync::Arc;
@@ -122,10 +123,27 @@ where
         })
     }
 
+    /// The deferral for the handshake of `slot` at `generation`, holding `sock`, its own dup of the socket.
+    pub(super) fn deferral(&self, slot: u32, generation: u64, sock: OwnedFd) -> ConnectDeferral {
+        ConnectDeferral {
+            slot,
+            generation,
+            tx: self.handshake_tx.clone(),
+            shared: Arc::clone(&self.core.engine.shared),
+            done: false,
+            sock,
+        }
+    }
+
     /// A furnished-fd install completed, with `res` the real fd or `-errno`. On success, park the slot, arm the
     /// handshake timeout and the wake, and hand the fd and a [`ConnectDeferral`] to the handshake handler. On failure,
     /// fail the connect and shed the pool descriptor.
     pub(super) fn on_fd_install(&mut self, slot: u32, generation: u32, res: i32) -> errno::Result<()> {
+        // An install for TLS started on an open connection goes to that start.
+        #[cfg(feature = "net-client-starttls")]
+        if self.upgrades.get(&slot) == Some(&super::start_tls::Upgrade::Installing) {
+            return self.on_tls_fd_install(slot, generation, res);
+        }
         // The slot is still `Connecting` and cannot recycle, so this guards only a stale out-of-order CQE.
         if self.core.table.generation_low(slot) != generation {
             return Ok(());
@@ -196,14 +214,7 @@ where
                 return Ok(());
             }
         };
-        let deferral = ConnectDeferral {
-            slot,
-            generation: gen64,
-            tx: self.handshake_tx.clone(),
-            shared: Arc::clone(&self.core.engine.shared),
-            done: false,
-            sock,
-        };
+        let deferral = self.deferral(slot, gen64, sock);
         let conn = ConnId::new(slot, gen64);
         match self.tls_connect.as_mut() {
             Some(hook) => {
@@ -226,7 +237,7 @@ where
 
     /// Ensure a wake READ is in flight (to hear a worker's handshake outcome), arming it if not already. `wake_armed`
     /// flips only on a successful arm, so a staging failure leaves no partial state.
-    fn ensure_wake_armed(&mut self) -> errno::Result<()> {
+    pub(super) fn ensure_wake_armed(&mut self) -> errno::Result<()> {
         if !self.wake_armed {
             self.core.arm_wake()?;
             self.wake_armed = true;
@@ -246,14 +257,30 @@ where
             if self.core.table.generation(slot) != generation {
                 continue; // slot recycled; outcome moot
             }
+            #[cfg(feature = "net-client-starttls")]
+            if self.upgrades.get(&slot) == Some(&super::start_tls::Upgrade::Handshaking) {
+                self.finish_tls(slot, generation, ready)?;
+                continue;
+            }
             let Some(pending) = self.core.table.take_tls_connecting(slot) else {
                 continue; // not parked (already resolved); outcome moot
             };
             self.parked_handshakes -= 1;
             self.cancel_handshake_timeout(slot, generation as u32)?;
             if ready {
-                let PendingConnect { peer, state, .. } = *pending;
+                #[cfg_attr(not(feature = "net-client-starttls"), allow(unused_variables))]
+                let PendingConnect {
+                    peer,
+                    state,
+                    server_addr,
+                    ..
+                } = *pending;
+                #[cfg(feature = "net-client-starttls")]
+                self.dialed.insert(slot, server_addr);
                 let mut conn = Connection::new(peer, state, self.core.cfg.max_send_coalesce);
+                if self.cfg.scrub_buffers {
+                    conn.set_scrub();
+                }
                 conn.install_ktls();
                 self.core.table.install(slot, conn);
                 self.core
@@ -280,6 +307,14 @@ where
         if self.core.table.generation_low(slot) != generation {
             return Ok(()); // slot recycled
         }
+        #[cfg(feature = "net-client-starttls")]
+        if self.upgrades.get(&slot) == Some(&super::start_tls::Upgrade::Handshaking) {
+            // The timeout already fired, so no cancel is owed, and a late outcome finds no upgrade to finish.
+            self.upgrades.remove(&slot);
+            self.parked_handshakes -= 1;
+            let reason = crate::net::core::protocol::CloseReason::TlsHandshake;
+            return self.core.close_conn(slot, generation, reason);
+        }
         let Some(pending) = self.core.table.take_tls_connecting(slot) else {
             return Ok(()); // resolved (no longer parked)
         };
@@ -305,7 +340,7 @@ where
 
     /// Arm the standalone `TIMEOUT` bounding a parked kTLS handshake, keyed to `(slot, generation)`. No-op unless
     /// `tls_handshake_timeout` is set.
-    fn arm_handshake_timeout(&mut self, slot: u32, generation: u32) -> errno::Result<()> {
+    pub(super) fn arm_handshake_timeout(&mut self, slot: u32, generation: u32) -> errno::Result<()> {
         if self.core.cfg.tls_handshake_timeout.is_none() {
             return Ok(());
         }
@@ -319,7 +354,7 @@ where
     }
 
     /// Cancel a parked slot's handshake timeout once its handshake resolves.
-    fn cancel_handshake_timeout(&mut self, slot: u32, generation: u32) -> errno::Result<()> {
+    pub(super) fn cancel_handshake_timeout(&mut self, slot: u32, generation: u32) -> errno::Result<()> {
         if self.core.cfg.tls_handshake_timeout.is_none() {
             return Ok(());
         }

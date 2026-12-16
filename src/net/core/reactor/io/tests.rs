@@ -82,6 +82,7 @@ fn reactor_with_cfg(
         tls_handshake_timeout: None,
         recv_shortage_retry: None,
         force_async: ForceAsync::empty(),
+        ktls_skip_tickets: false,
     };
     edit(&mut cfg);
     let pads = Box::new(KernelPads {

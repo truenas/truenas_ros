@@ -199,14 +199,6 @@ pub(crate) enum Enacted {
 }
 
 impl<U> Reactor<U> {
-    /// For a kTLS connection, whether the just-completed recv delivered a non-`application_data` record (post-handshake
-    /// handshake message, KeyUpdate, alert / close_notify) - which the server closes on rather than handle. Always
-    /// false for a plain connection.
-    pub(crate) fn ktls_control_record(&self, slot: u32) -> bool {
-        let conn = self.table.conn(slot);
-        conn.is_ktls() && conn.ktls_record_type() != Some(TLS_RECORD_TYPE_DATA)
-    }
-
     /// Queue `bytes` as the reply to a delivered request, and start sending if the send side is idle. The reply counts
     /// against the read-ahead cap until it is sent. This does what [`kick_send`](Self::kick_send) does, with a single
     /// lookup of the connection.
@@ -280,20 +272,42 @@ impl<U> Reactor<U> {
     /// ([`crate::net::core::conn::RecvOutcome::Again`]). It carries the request clock like the initial recv, so a kTLS
     /// body that stalls between record segments is still reclaimed.
     pub(crate) fn resubmit_ktls_recv(&mut self, slot: u32, generation: u32, op: Op) -> errno::Result<()> {
+        if !self.stage_ktls_recv(slot, generation, op)? {
+            return Ok(());
+        }
+        // A continuation is an active mid-message transfer regardless of how the original read was armed (close reasons
+        // depend on this).
+        self.table.conn_mut(slot).recv_idle = false;
+        // SECURITY: carry the request clock onto the continuation too (see `request_timeout`) - else a kTLS peer could
+        // send one record then stall and pin the slot past the initial recv's timeout.
+        //
+        // A continuation cancelled with partial progress re-arms with a fresh clock, so a trickling peer costs one
+        // extra period per fired clock before a zero-progress cancel closes it.
+        self.stamp_recv(slot, op, false, &mut None)
+    }
+
+    /// Arm again a kTLS recv whose completion brought a control record that was skipped. Nothing of a message arrived,
+    /// so the read covers the same range, stays as idle or as active as it was, and keeps the deadline it had.
+    pub(crate) fn rearm_ktls_recv(&mut self, slot: u32, generation: u32, op: Op) -> errno::Result<()> {
+        self.stage_ktls_recv(slot, generation, op).map(drop)
+    }
+
+    /// Stage a kTLS `RECVMSG` over the range the connection has armed. `false` where that range has left the buffer and
+    /// the connection is closed instead.
+    fn stage_ktls_recv(&mut self, slot: u32, generation: u32, op: Op) -> errno::Result<bool> {
         // The re-arm has no fresh reserve, so `recv_ptr`'s SAFETY contract rests on the initial arm refusing a pool
         // buffer an exact read would overrun (`submit_recv`). Checked in every build, not only by `debug_assert`, since
         // a miss is the kernel writing past the allocation.
         if !self.table.conn(slot).recv_armed_within() {
-            debug_assert!(false, "kTLS continuation would arm past the recv buffer");
-            return self.close_conn(slot, generation, CloseReason::RecvError(errno::Errno::EIO));
+            debug_assert!(false, "kTLS re-arm would arm past the recv buffer");
+            self.close_conn(slot, generation, CloseReason::RecvError(errno::Errno::EIO))?;
+            return Ok(false);
         }
         let conn = self.table.conn_mut(slot);
         conn.recving = true;
-        // A continuation is an active mid-message transfer regardless of how the original read was armed (close reasons
-        // depend on this).
-        conn.recv_idle = false;
         conn.ops += 1;
         let want = conn.recv_want();
+        let flags = if conn.recv_exact() { libc::MSG_WAITALL as u32 } else { 0 };
         let ptr = conn.recv_ptr();
         let addr = conn.arm_ktls_recv(ptr, want);
         let force = self.cfg.force_async.sqe_bit(ForceAsync::RECV);
@@ -302,14 +316,9 @@ impl<U> Reactor<U> {
             sqe.fd = slot as i32;
             sqe.flags = IOSQE_FIXED_FILE | force;
             sqe.addr = addr;
-            sqe.op_flags = libc::MSG_WAITALL as u32;
+            sqe.op_flags = flags;
         })?;
-        // SECURITY: carry the request clock onto the continuation too (see `request_timeout`) - else a kTLS peer could
-        // send one record then stall and pin the slot past the initial recv's timeout.
-        //
-        // A continuation cancelled with partial progress re-arms with a fresh clock, so a trickling peer costs one
-        // extra period per fired clock before a zero-progress cancel closes it.
-        self.stamp_recv(slot, op, false, &mut None)
+        Ok(true)
     }
 
     #[allow(clippy::too_many_arguments)] // one frame step unpacked, not an API

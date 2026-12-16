@@ -37,8 +37,9 @@ impl ConnId {
 pub struct RequestId(pub(super) u64);
 
 impl RequestId {
-    /// The id reported for a reply that arrived with no request awaiting it on its connection - an unsolicited server
-    /// push (only expected when [`ClientConfig::expect_server_push`](super::ClientConfig::expect_server_push) is set).
+    /// The id reported for a reply that arrived with no request awaiting it on its connection. That is an unsolicited
+    /// server push, expected only when [`ClientConfig::expect_server_push`](super::ClientConfig::expect_server_push) is
+    /// set, or any reply when [`ClientConfig::match_replies`](super::ClientConfig::match_replies) is off.
     pub const UNSOLICITED: RequestId = RequestId(u64::MAX);
 }
 
@@ -78,6 +79,13 @@ pub enum Event {
         conn: ConnId,
         /// Why it closed.
         reason: CloseReason,
+    },
+    /// TLS that [`start_tls`](super::Client::start_tls) began on an open connection is up, so the connection serves
+    /// over kernel TLS with the state it had and takes sends again.
+    #[cfg(feature = "net-client-starttls")]
+    TlsStarted {
+        /// The connection now under TLS.
+        conn: ConnId,
     },
 }
 

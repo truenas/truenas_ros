@@ -561,9 +561,8 @@ fn tcp_send_timeout() {
 //
 // A real end-to-end TLS handshake around the client's kernel-TLS transport. The server worker drives `truenas_ktls` and
 // the client runs `SSL_connect` in its own worker. The crate has no connect role, so the client side uses OpenSSL raw
-// as a dev-dependency. Skips when the kernel lacks the `tls` ULP or `FIXED_FD_INSTALL`, or when libssl cannot engage
-// kTLS at all (`ktls_engages`, since Ubuntu's OpenSSL 3.0 is built without `enable-ktls`). `TRUENAS_ROS_REQUIRE_KTLS`
-// forces it on a known-good host.
+// as a dev-dependency. Skips when the kernel has no `tls` ULP to attach or lacks `FIXED_FD_INSTALL`, or when libssl
+// cannot engage kTLS in both directions (`ktls_engages`). `TRUENAS_ROS_REQUIRE_KTLS` makes a skip a failure.
 
 use foreign_types::ForeignType; // Ssl::as_ptr for the raw BIO/SSL_connect path
 use openssl::ssl::{Ssl, SslContext, SslMethod, SslOptions, SslVerifyMode};
@@ -837,6 +836,107 @@ fn unix_personality_peercred() {
     });
     server.serve_forever().expect("serve_forever");
     handle.join().expect("client thread join").expect("client body");
+}
+
+/// A handler that answers the body `quiet` with nothing and any other body with two frames at once, `first` and then
+/// the body.
+fn twice_or_quiet(_h: &[u8], body: &[u8], _p: &ClientAddr) -> Option<Vec<u8>> {
+    if body == b"quiet" {
+        return Some(Vec::new());
+    }
+    let mut out = frame(b"first");
+    out.extend_from_slice(&frame(body));
+    Some(out)
+}
+
+/// A handler that answers the body `quiet` with nothing and echoes any other body.
+fn echo_or_quiet(h: &[u8], body: &[u8], p: &ClientAddr) -> Option<Vec<u8>> {
+    if body == b"quiet" {
+        return Some(Vec::new());
+    }
+    echo(h, body, p)
+}
+
+/// The next event, which must be a reply on `conn`, as its id and body.
+fn next_reply<F: FnMut(&[u8], &mut ()) -> Framing>(
+    client: &mut Client<(), F>,
+    conn: ConnId,
+) -> io::Result<(RequestId, Vec<u8>)> {
+    match client.next_event()? {
+        Some(Event::Reply { conn: c, id, body, .. }) if c == conn => Ok((id, body.to_vec())),
+        other => Err(io::Error::other(format!("expected a reply on {conn:?}, got {other:?}"))),
+    }
+}
+
+/// Without reply matching, both replies to one request arrive, each unsolicited, a second request is not held back by
+/// `max_in_flight`, and the blocking `request` is refused. This catches a reply paired with a request that the
+/// protocol, matching by ids of its own, answers more than once.
+#[test]
+fn tcp_unmatched_replies() {
+    with_server(twice_or_quiet, |v4| {
+        let cfg = ClientConfig {
+            match_replies: false,
+            ..ClientConfig::default()
+        };
+        let mut client = Client::new(cfg, client_framer()).map_err(to_io)?;
+        let conn = client.connect(ServerAddr::Tcp(v4), ConnectOpts::default())?;
+        client.send(conn, frame(b"one"))?;
+        client.send(conn, frame(b"two"))?;
+        let mut bodies = Vec::new();
+        for _ in 0..4 {
+            let (id, body) = next_reply(&mut client, conn)?;
+            assert_eq!(id, RequestId::UNSOLICITED);
+            bodies.push(body);
+        }
+        assert_eq!(bodies, [&b"first"[..], b"one", b"first", b"two"]);
+        let err = client.request(conn, frame(b"three")).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        client.close_now(conn);
+        Ok(())
+    });
+}
+
+/// A one-way send awaits no reply and is not counted by `max_in_flight`, so the request sent after it is sent and its
+/// reply pairs with it. This catches a one-way message taking the pairing that belongs to the next reply.
+#[test]
+fn tcp_oneway_keeps_pairing() {
+    with_server(echo_or_quiet, |v4| {
+        let mut client = Client::new(ClientConfig::default(), client_framer()).map_err(to_io)?;
+        let conn = client.connect(ServerAddr::Tcp(v4), ConnectOpts::default())?;
+        client.send_oneway(conn, frame(b"quiet"))?;
+        let id = client.send(conn, frame(b"asked"))?;
+        assert_eq!(next_reply(&mut client, conn)?, (id, b"asked".to_vec()));
+        client.close_now(conn);
+        Ok(())
+    });
+}
+
+/// A client that scrubs its buffers still carries messages whole, across a reply that outgrows the receive storage and
+/// pipelined replies that each consume moves forward. This catches a scrub that reaches bytes still to be read, or a
+/// growth that loses them.
+#[test]
+fn tcp_scrubbed_buffers_roundtrip() {
+    with_server(echo, |v4| {
+        let cfg = ClientConfig {
+            scrub_buffers: true,
+            max_in_flight: 3,
+            body_placement_threshold: None,
+            ..ClientConfig::default()
+        };
+        let mut client = Client::new(cfg, client_framer()).map_err(to_io)?;
+        let conn = client.connect(ServerAddr::Tcp(v4), ConnectOpts::default())?;
+        let big = vec![0x5a; 300_000];
+        let sent = [b"a".to_vec(), big, b"bc".to_vec()];
+        let mut ids = Vec::new();
+        for body in &sent {
+            ids.push(client.send(conn, frame(body))?);
+        }
+        for (id, body) in ids.into_iter().zip(sent) {
+            assert_eq!(next_reply(&mut client, conn)?, (id, body));
+        }
+        client.close_now(conn);
+        Ok(())
+    });
 }
 
 #[path = "net_client/kernel_tls.rs"]

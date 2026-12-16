@@ -252,9 +252,20 @@ where
             let Some(pending) = self.core.table.take_connecting(slot) else {
                 return Ok(()); // not connecting (already resolved)
             };
-            let PendingConnect { peer, state, .. } = *pending;
+            #[cfg_attr(not(feature = "net-client-starttls"), allow(unused_variables))]
+            let PendingConnect {
+                peer,
+                state,
+                server_addr,
+                ..
+            } = *pending;
+            #[cfg(feature = "net-client-starttls")]
+            self.dialed.insert(slot, server_addr);
             let max_send_coalesce = self.core.cfg.max_send_coalesce;
-            let conn = Connection::new(peer, state, max_send_coalesce);
+            let mut conn = Connection::new(peer, state, max_send_coalesce);
+            if self.cfg.scrub_buffers {
+                conn.set_scrub();
+            }
             self.core.table.install(slot, conn);
             self.core
                 .stats

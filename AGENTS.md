@@ -238,7 +238,7 @@ cargo clippy --release --all-features --all-targets -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --all-features --no-deps
 
 export TRUENAS_ROS_REQUIRE_IO_URING=1 TRUENAS_ROS_REQUIRE_PYTHON=1 \
-       TRUENAS_ROS_REQUIRE_BTIME=1
+       TRUENAS_ROS_REQUIRE_BTIME=1 TRUENAS_ROS_REQUIRE_KTLS=1
 cargo test --all-features --no-fail-fast
 cargo test --release --all-features --no-fail-fast
 
@@ -256,7 +256,7 @@ cargo "+$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)" \
 cargo clippy --no-default-features --all-targets -- -D warnings
 for f in sync-fs xattr mount acl fhandle fanotify fsiter idmap shutil \
          configfile audit log secrets signal uring net-core net-server \
-         net-client uring-fs http ws __fuzz; do
+         net-client net-client-starttls uring-fs http ws __fuzz; do
   cargo clippy --no-default-features --features "$f" \
     --all-targets -- -D warnings || exit 1
 done

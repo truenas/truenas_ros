@@ -983,3 +983,112 @@ fn a_mark_ends_with_its_message_and_not_at_a_redelivery() {
     c.consume();
     assert!(!c.let_in, "the mark outlived its message");
 }
+
+/// Fill `buf` with `bytes` behind what it holds, as a completed read does.
+#[cfg(feature = "net-client")]
+fn fill(buf: &mut RecvBuf, bytes: &[u8]) {
+    let at = buf.len();
+    assert_eq!(buf.reserve_at(at, bytes.len()), bytes.len());
+    let to = buf.write_ptr(at);
+    // SAFETY: `reserve_at` sized the owned storage to hold `bytes` from `at`.
+    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), to, bytes.len()) };
+    buf.set_filled(at + bytes.len());
+}
+
+/// A scrubbing buffer zeroes the room a consume vacates and the bytes a truncate forgets, where a plain one leaves
+/// them. This catches consumed bytes left behind in live storage.
+#[cfg(feature = "net-client")]
+#[test]
+fn recv_buf_scrubs_what_leaves_it() {
+    for scrub in [false, true] {
+        let mut buf = RecvBuf::default();
+        if scrub {
+            buf.set_scrub();
+        }
+        fill(&mut buf, b"abcdefgh");
+        buf.drain_front(3);
+        assert_eq!(&buf.owned[..5], b"defgh");
+        let vacated: &[u8] = if scrub { &[0; 3] } else { b"fgh" };
+        assert_eq!(&buf.owned[5..8], vacated, "scrub {scrub}");
+        buf.truncate(2);
+        assert_eq!(&buf.owned[..2], b"de");
+        let forgotten: &[u8] = if scrub { &[0; 3] } else { b"fgh" };
+        assert_eq!(&buf.owned[2..5], forgotten, "scrub {scrub}");
+    }
+}
+
+/// A scrubbing buffer that outgrows its storage moves its bytes into the new storage whole. This catches a growth by
+/// copy that loses or reorders what was buffered.
+#[cfg(feature = "net-client")]
+#[test]
+fn recv_buf_scrubbing_growth_keeps_the_bytes() {
+    let mut buf = RecvBuf::default();
+    buf.set_scrub();
+    fill(&mut buf, b"abc");
+    let before = buf.owned.capacity();
+    let more = vec![7; before * 4 + 1];
+    fill(&mut buf, &more);
+    assert!(buf.owned.capacity() > before);
+    assert_eq!(&buf.owned[..3], b"abc");
+    assert_eq!(&buf.owned[3..buf.len()], &more[..]);
+}
+
+/// Storage a scrubbing buffer hands over whole carries nothing past the message in it. This catches consumed bytes
+/// handed to the caller in the spare room of a body.
+#[cfg(feature = "net-client")]
+#[test]
+fn recv_buf_scrubs_past_a_message_it_hands_over() {
+    let mut buf = RecvBuf::default();
+    buf.set_scrub();
+    fill(&mut buf, b"abcdef");
+    buf.set_filled(4);
+    let (v, _) = buf.take_owned().expect("owned storage");
+    assert_eq!(v, b"abcd");
+    assert!(v.capacity() >= 6);
+    // SAFETY: the two bytes past `len` were written by `fill` and lie within the allocation.
+    let spare = unsafe { std::slice::from_raw_parts(v.as_ptr().add(4), 2) };
+    assert_eq!(spare, &[0, 0]);
+}
+
+/// A segment scrubs the storage it owns and leaves a `'static` borrow as it is. A queued entry that scrubs zeroes its
+/// segment as it drops. This catches a sent secret left in freed memory.
+#[test]
+fn send_buf_scrubs_owned_storage() {
+    let mut owned = SendBuf::from(b"secret".to_vec());
+    owned.scrub();
+    assert_eq!(&*owned, &[0; 6]);
+    let mut fixed = SendBuf::from(&b"static"[..]);
+    fixed.scrub();
+    assert_eq!(&*fixed, b"static");
+}
+
+/// A handshake message of `kind` with a body of `len` bytes, as RFC 8446 §4 lays it out.
+fn handshake(kind: u8, len: usize) -> Vec<u8> {
+    let mut out = vec![kind, (len >> 16) as u8, (len >> 8) as u8, len as u8];
+    out.resize(4 + len, 0x5a);
+    out
+}
+
+/// Session tickets pass whole, two to a piece, and cut anywhere, even inside a message's header, while a KeyUpdate
+/// does not, alone or behind a ticket. This catches a ticket refused when a read cuts it, and a KeyUpdate taken
+/// for a ticket.
+#[test]
+fn ticket_skip_takes_tickets_alone() {
+    let mut whole = TicketSkip::default();
+    assert!(whole.take(&handshake(4, 200)));
+    let mut two = TicketSkip::default();
+    assert!(two.take(&[handshake(4, 10), handshake(4, 300)].concat()));
+    let stream = [handshake(4, 9), handshake(4, 70000)].concat();
+    for cut in [1, 2, 3, 5, 13, 14, 15, 1000] {
+        let mut skip = TicketSkip::default();
+        let (front, back) = stream.split_at(cut);
+        assert!(skip.take(front), "cut at {cut}");
+        assert!(skip.take(back), "cut at {cut}");
+    }
+    let mut key_update = TicketSkip::default();
+    assert!(!key_update.take(&handshake(24, 1)));
+    let mut behind = TicketSkip::default();
+    let (ticket, update) = (handshake(4, 20), handshake(24, 1));
+    assert!(behind.take(&ticket));
+    assert!(!behind.take(&update[..2]));
+}

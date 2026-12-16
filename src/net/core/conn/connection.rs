@@ -85,7 +85,17 @@ impl<U> Connection<U> {
             ops: 0,
             next_req_id: 0,
             open_req_ids: Vec::new(),
+            scrub: false,
         })
+    }
+
+    /// Scrub every buffer this connection releases, because its messages carry secrets that kTLS leaves in the clear
+    /// in userspace. That covers each queued PDU once it is sent or dropped, and the receive storage as its bytes are
+    /// consumed and when it goes away. Called before any byte is queued or read.
+    #[cfg(feature = "net-client")]
+    pub(crate) fn set_scrub(&mut self) {
+        self.scrub = true;
+        self.recv_buf.set_scrub();
     }
 
     /// Switch this connection to the kernel-TLS receive transport (called once, when a handshake completes, before the
@@ -119,6 +129,34 @@ impl<U> Connection<U> {
             Transport::Ktls(k) => k.record_type(),
             Transport::Plain => None,
         }
+    }
+
+    /// Take the `len` bytes of a control record that the in-flight recv wrote at its cursor, where they begin or
+    /// continue session tickets and nothing else. Nothing counts them, so the recv can be armed again over the same
+    /// range. `false` for any other record, and off kTLS.
+    pub(crate) fn skip_ktls_tickets(&mut self, len: usize) -> bool {
+        let Transport::Ktls(ktls) = &mut self.transport else {
+            return false;
+        };
+        if ktls.record_type() != Some(crate::uring::sys::TLS_RECORD_TYPE_HANDSHAKE) {
+            return false;
+        }
+        // The kernel writes no more than the read asked for.
+        let len = len.min(self.recv_want);
+        let bytes = match &self.body_buf {
+            // SAFETY: the kernel wrote `len` bytes at the cursor, and the armed range ends within `body_len`
+            // (`recv_armed_within`), which the body's capacity covers.
+            Some(body) if self.recv_into_body => unsafe {
+                std::slice::from_raw_parts(body.as_ptr().add(self.recv_at), len)
+            },
+            _ => self.recv_buf.written(self.recv_at, len),
+        };
+        ktls.tickets.take(bytes)
+    }
+
+    /// Whether the armed recv is an exact read.
+    pub(crate) fn recv_exact(&self) -> bool {
+        self.recv_exact
     }
 
     /// Assign the next request id (delivery order). `u64` so a `Deferred` retained across 2^32 requests on one
@@ -567,6 +605,7 @@ impl<U> Connection<U> {
             reclaim: false,
             #[cfg(feature = "net-server")]
             home,
+            scrub: self.scrub,
         };
         // Mid-file-tail, any other PDU would land between two chunks of the streaming body on the wire; hold it (still
         // counted in `queued_bytes`, so the backlog bound sees it) until the tail's last chunk is queued.
@@ -665,6 +704,7 @@ impl<U> Connection<U> {
             kind: if last { SendKind::ReplyLast } else { SendKind::ReplyPart },
             reclaim: true,
             home: None,
+            scrub: false,
         });
     }
 

@@ -142,6 +142,11 @@ uring = []
 net-core = ["uring"]
 net-server = ["net-core"]
 net-client = ["net-core"]
+# StartTLS on an open client connection (`Client::start_tls`). Opt-in and kept
+# out of `full`, so the reactor of a build that does not ask for it carries none
+# of its paths: the hooks on the client's read, send, close and handshake
+# paths, the core's read retirement, and its close reason.
+net-client-starttls = ["net-client"]
 # HTTP/1.1 codec over the `net::server` protocol seam (`src/http`): a framer
 # + request/response vocabulary, not a server — the reactor stays in charge.
 # Head tokenizing is `httparse`; framing, 100-continue, keep-alive,

@@ -101,10 +101,9 @@ export CARGO_TERM_COLOR=never
 export RUST_BACKTRACE=1
 # The privileged + ZFS-backed tests (ACLs, mount/idmap, open_by_handle_at,
 # fsiter mountpoints) now execute instead of skipping.
-# This VM has a real kernel and runs as root, so an io_uring ring is always
-# creatable, the tls ULP is loaded (probe above), and Trixie's OpenSSL (3.2+,
-# built with enable-ktls) can engage kTLS — unlike the unprivileged Ubuntu
-# runner, whose OpenSSL 3.0 cannot and lets the kTLS data-path tests skip.
+# This VM has a real kernel and runs as root, so an io_uring ring can always
+# be created. The step above loads the tls module. Trixie's OpenSSL keys kTLS
+# in both directions.
 # Force the net tests — including kTLS — to RUN rather than skip to green. A
 # ring that fails to create, or kTLS that fails to engage end to end, is a
 # real failure that must turn CI red.

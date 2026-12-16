@@ -46,6 +46,13 @@ where
 
     /// A reply recv completed. The core does the bookkeeping, and the returned [`RecvStep`] says whether to deliver.
     pub(super) fn on_recv(&mut self, slot: u32, generation: u32, res: i32, op: Op) -> errno::Result<()> {
+        // The idle read that a TLS start cancelled goes to the start instead.
+        #[cfg(feature = "net-client-starttls")]
+        if self.upgrades.get(&slot) == Some(&super::start_tls::Upgrade::Quiescing)
+            && self.core.table.generation_low(slot) == generation
+        {
+            return self.on_quiesced(slot, generation, res);
+        }
         match self.core.on_recv_complete(slot, generation, res, op)? {
             RecvStep::Deliver => {
                 self.deliver_reply(slot, generation)?;
@@ -66,13 +73,14 @@ where
 
     /// Turn a fully buffered reply into an [`Event::Reply`] correlated to the oldest request awaiting a reply. With no
     /// request awaiting, it is an unsolicited push, surfaced with [`RequestId::UNSOLICITED`] when the caller opted in
-    /// and otherwise closing the connection.
+    /// and otherwise closing the connection. Without `match_replies` no request awaits one, and every reply is
+    /// surfaced so.
     fn deliver_reply(&mut self, slot: u32, generation: u32) -> errno::Result<()> {
         let gen64 = self.core.table.generation(slot);
         let conn = ConnId::new(slot, gen64);
         let id = match self.awaiting.get_mut(&slot).and_then(VecDeque::pop_front) {
             Some(id) => id,
-            None if self.cfg.expect_server_push => RequestId::UNSOLICITED,
+            None if self.cfg.expect_server_push || !self.cfg.match_replies => RequestId::UNSOLICITED,
             None => {
                 return self.core.close_conn(slot, generation, CloseReason::Malformed);
             }
@@ -94,13 +102,42 @@ where
     }
 
     /// Queue `pdu` as a request on `conn` and start sending, returning the [`RequestId`] its reply will carry. The
-    /// `pdu` is sent verbatim, so frame it yourself.
+    /// `pdu` is sent verbatim, so frame it yourself. Without
+    /// [`match_replies`](super::ClientConfig::match_replies) the id names the request alone, since no reply is matched
+    /// to it.
     ///
     /// # Errors
     ///
     /// `WouldBlock` at `max_in_flight` or `max_send_backlog`, `NotConnected` for a stale or unconnected handle, and
     /// `InvalidInput` for an empty `pdu`, since a request holds a correlation slot until its reply arrives.
+    #[cfg_attr(feature = "net-client-starttls", doc = "")]
+    #[cfg_attr(
+        feature = "net-client-starttls",
+        doc = "`WouldBlock` as well while the connection starts TLS ([`start_tls`](Client::start_tls))."
+    )]
     pub fn send(&mut self, conn: ConnId, pdu: Vec<u8>) -> io::Result<RequestId> {
+        self.queue_pdu(conn, pdu, self.cfg.match_replies)
+    }
+
+    /// Queue `pdu` on `conn` and start sending, as [`send`](Client::send) does, for a message the server answers with
+    /// nothing. No request awaits a reply for it, so the replies to other requests keep their pairing, and
+    /// `max_in_flight` does not count it.
+    ///
+    /// # Errors
+    ///
+    /// `WouldBlock` at `max_send_backlog`, `NotConnected` for a stale or unconnected handle, and `InvalidInput` for an
+    /// empty `pdu`.
+    #[cfg_attr(feature = "net-client-starttls", doc = "")]
+    #[cfg_attr(
+        feature = "net-client-starttls",
+        doc = "`WouldBlock` as well while the connection starts TLS ([`start_tls`](Client::start_tls))."
+    )]
+    pub fn send_oneway(&mut self, conn: ConnId, pdu: Vec<u8>) -> io::Result<()> {
+        self.queue_pdu(conn, pdu, false).map(|_| ())
+    }
+
+    /// Queue `pdu` on `conn` and start sending it, as a request that awaits a reply when `awaits` holds.
+    fn queue_pdu(&mut self, conn: ConnId, pdu: Vec<u8>, awaits: bool) -> io::Result<RequestId> {
         let (slot, generation) = conn.parts();
         if !self.core.table.slot_matches(slot, generation) {
             return Err(io::Error::new(io::ErrorKind::NotConnected, "not a live connection"));
@@ -108,15 +145,25 @@ where
         if pdu.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "an empty request PDU has no reply to correlate",
+                "an empty PDU sends nothing",
             ));
         }
-        let in_flight = self.awaiting.get(&slot).map_or(0, VecDeque::len);
-        if in_flight >= self.cfg.max_in_flight {
+        // What is sent once TLS starts must go under it, so nothing is queued until it is up.
+        #[cfg(feature = "net-client-starttls")]
+        if self.upgrades.contains_key(&slot) {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
-                "max_in_flight requests already outstanding",
+                "the connection is starting TLS",
             ));
+        }
+        if awaits {
+            let in_flight = self.awaiting.get(&slot).map_or(0, VecDeque::len);
+            if in_flight >= self.cfg.max_in_flight {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "max_in_flight requests already outstanding",
+                ));
+            }
         }
         if self.core.table.conn(slot).queued_bytes() + pdu.len() > self.cfg.max_send_backlog {
             return Err(io::Error::new(io::ErrorKind::WouldBlock, "send backlog is full"));
@@ -124,7 +171,9 @@ where
         let id = RequestId(self.next_req);
         self.next_req = self.next_req.wrapping_add(1);
         self.core.table.conn_mut(slot).enqueue_reply(pdu);
-        self.awaiting.entry(slot).or_default().push_back(id);
+        if awaits {
+            self.awaiting.entry(slot).or_default().push_back(id);
+        }
         self.core.kick_send(slot, generation as u32)?;
         Ok(id)
     }
@@ -136,7 +185,16 @@ where
     /// Other connections' events accumulate in memory meanwhile, so with untrusted peers, `expect_server_push` ones
     /// above all, that buffer has no bound. Drive such workloads with [`next_event`](Client::next_event) or
     /// [`next_event_timeout`](Client::next_event_timeout) and your own backpressure.
+    ///
+    /// Without [`match_replies`](super::ClientConfig::match_replies) no reply is matched to a request, so this is
+    /// refused with `InvalidInput`.
     pub fn request(&mut self, conn: ConnId, pdu: Vec<u8>) -> io::Result<Body<'static>> {
+        if !self.cfg.match_replies {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "request needs match_replies to pair a reply with its request",
+            ));
+        }
         let id = self.send(conn, pdu)?;
         let mut stash: VecDeque<Event> = VecDeque::new();
         let out = loop {

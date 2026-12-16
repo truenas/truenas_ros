@@ -43,7 +43,8 @@ truenas_ros = { version = "0.1", default-features = false, features = ["sync-fs"
 
 Three more are opt-in. An io_uring stack lives alongside the blocking
 bindings: `net-server` / `net-client` (stream roles over a shared reactor
-core, with kernel-TLS and peer-credential support), `http` (an
+core, with kernel-TLS and peer-credential support, and StartTLS on an open
+client connection under `net-client-starttls`), `http` (an
 HTTP/1.1 codec over the server's protocol seam - a framer and a vocabulary,
 not a server; combined with `uring-fs`, its handler may also be handed the
 reactor's per-request fs facade via `protocol_fs`, so an HTTP service serves
@@ -59,6 +60,8 @@ poll loop), so no handler is ever installed and the reactors never see one.
 `full` is the default set plus the net roles, `http`, `secrets`, and
 `signal`. It never includes `uring-fs`, which needs a credential broker
 forked before the daemon starts threads and so has to be chosen deliberately.
+Nor does it include `net-client-starttls`, so a reactor carries the StartTLS
+paths only where a consumer asks for them.
 
 `uring-fs` covers opens, vectored positional I/O (`preadv2` / `pwritev2`),
 a positional read into the spare room of one buffer (`pread_spare`), sync,
@@ -212,7 +215,7 @@ variable that CI arms, turning the skip back into a hard failure:
 |---|---|
 | `TRUENAS_ROS_REQUIRE_PYTHON` | the `configparser` differential tests (`test/configparser_compat.rs`), which spawn the real Python `configparser` and assert byte-for-byte and behavioural parity |
 | `TRUENAS_ROS_REQUIRE_IO_URING` | the io_uring suites (`test/net_*.rs`, `test/uring_fs.rs`, `test/http_live.rs`), which otherwise skip when a ring cannot be created |
-| `TRUENAS_ROS_REQUIRE_KTLS` | the kernel-TLS data path, which needs the `tls` ULP *and* an OpenSSL built with `enable-ktls` |
+| `TRUENAS_ROS_REQUIRE_KTLS` | the kernel-TLS tests, which need the `tls` module loaded *and* OpenSSL 3.2 or later, the first to key TLS 1.3 in the kernel both ways |
 | `TRUENAS_ROS_REQUIRE_PEERCRED` | `unix_peercred`, which needs Linux >= 6.18.16 |
 | `TRUENAS_ROS_REQUIRE_ZFS` | the ACL suites needing a provisioned ACL-typed ZFS dataset (`test/zfs.rs`) |
 | `TRUENAS_ROS_REQUIRE_SECRETMEM` | the `secrets` tests (`test/secrets.rs`), which need `CONFIG_SECRETMEM` |

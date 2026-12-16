@@ -2,9 +2,9 @@
 //! end-to-end TLS handshake around the server's kernel-TLS transport. The library brings no TLS crate; the handshake
 //! worker drives `truenas_ktls` - the packaged accept side: a blocking handshake that installs kernel TLS and refuses
 //! the connection unless the readback shows it engaged both directions - and the client is OpenSSL, exactly the split a
-//! real consumer implements. Tests skip when the kernel lacks the `tls` ULP ([`ktls_unsupported`]) or when libssl
-//! cannot engage kTLS at all ([`ktls_openssl_unsupported`] -- Ubuntu ships OpenSSL 3.0 without `enable-ktls`); either
-//! skip turns into a hard failure under `TRUENAS_ROS_REQUIRE_KTLS`.
+//! real consumer implements. Tests skip when the kernel has no `tls` ULP to attach ([`ktls_unsupported`]) or when
+//! libssl cannot engage kTLS in both directions ([`ktls_openssl_unsupported`]). Either skip turns into a hard failure
+//! under `TRUENAS_ROS_REQUIRE_KTLS`.
 
 use std::io;
 use std::net::{SocketAddrV4, TcpListener, TcpStream};
@@ -16,8 +16,9 @@ use openssl::ssl::{SslConnector, SslMethod, SslVerifyMode};
 use truenas_ktls::Acceptor;
 use truenas_ros::Error;
 
-/// True when the `kTLS listener requires ... TLS ULP` validation fires - the dev kernel lacks `CONFIG_TLS`. Force the
-/// test on known-good hosts with `TRUENAS_ROS_REQUIRE_KTLS`.
+/// True when the `kTLS listener requires ... TLS ULP` validation fires. The kernel then lacks the `tls` ULP or has not
+/// loaded its module. It loads the module on demand only for a caller with `CAP_NET_ADMIN`. Force the test on
+/// known-good hosts with `TRUENAS_ROS_REQUIRE_KTLS`.
 pub fn ktls_unsupported(e: &Error) -> bool {
     let unsupported = matches!(e, Error::Validation(m) if m.contains("kernel TLS ULP"));
     if unsupported {

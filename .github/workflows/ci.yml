@@ -21,7 +21,9 @@ env:
 jobs:
   check:
     name: fmt + clippy + test (unprivileged)
-    runs-on: ubuntu-latest
+    # The kTLS tests need OpenSSL 3.2 or later, the first to key TLS 1.3 in the
+    # kernel in both directions. Ubuntu 26.04 ships 3.5.
+    runs-on: ubuntu-26.04
     steps:
     - uses: actions/checkout@v4
 
@@ -204,18 +206,27 @@ jobs:
         echo "io_uring available (io_uring_disabled=$disabled)"
         echo "kernel=$(uname -r) uid=$(id -u) RLIMIT_MEMLOCK=$(ulimit -l) KiB"
 
-    # The ZFS-backed and privileged tests skip automatically here (no datasets,
-    # unprivileged); the QEMU VM job exercises them for real. Two otherwise-
-    # silent skips are turned into hard failures: the configparser differential
-    # tests (REQUIRE_PYTHON) and the net server/client tests (REQUIRE_IO_URING,
-    # backed by the ring probe above that guarantees they can actually run).
+    # The kTLS tests need the tls ULP, whose module the kernel loads on demand
+    # only for a caller with CAP_NET_ADMIN (net/ipv4/tcp_ulp.c). The tests run
+    # without that capability.
+    - name: Load the kernel TLS module
+      run: |
+        sudo modprobe tls
+        ulp=$(cat /proc/sys/net/ipv4/tcp_available_ulp)
+        if ! grep -qw tls /proc/sys/net/ipv4/tcp_available_ulp; then
+          echo "::error::the tls ULP is not registered after modprobe (tcp_available_ulp='$ulp')"
+          exit 1
+        fi
+        echo "tcp_available_ulp='$ulp' $(openssl version)"
+
+    # The ZFS-backed and privileged tests skip here because the runner has no
+    # datasets and runs the tests unprivileged. The QEMU VM job runs them for
+    # real. The REQUIRE variables below turn the skips of the configparser
+    # differential tests, the net tests, the birth-time tests and the kTLS
+    # tests into failures.
     #
-    # Two families are deliberately NOT forced here, both because this runner
-    # cannot serve them and the QEMU job can:
-    #
-    # kTLS - this runner's kernel has the tls ULP, but Ubuntu builds OpenSSL
-    # 3.0 without enable-ktls, so libssl can never install kTLS on a socket and
-    # the suites' loopback engagement probe skips those tests.
+    # One family is not forced here because this runner cannot serve it and
+    # the QEMU job can.
     #
     # xattrs - the runner's scratch filesystem is ext4, which holds an xattr
     # value in the inode's spare room or one filesystem block and answers
@@ -223,9 +234,8 @@ jobs:
     # run here whatever the crate does. The appliance runs on ZFS, which takes
     # them without complaint, and that is where the gate belongs.
     #
-    # The QEMU job (Trixie userspace, OpenSSL 3.2+ with ktls, real datasets)
-    # arms TRUENAS_ROS_REQUIRE_KTLS and TRUENAS_ROS_REQUIRE_XATTRS and runs
-    # both families for real.
+    # The QEMU job sets TRUENAS_ROS_REQUIRE_XATTRS and runs that family on its
+    # real datasets.
     # `--no-fail-fast`, so one target's failure does not hide every later
     # target's. Without it cargo stops at the first failing binary and the
     # log names one failure where there may be several - which is exactly
@@ -236,6 +246,7 @@ jobs:
         TRUENAS_ROS_REQUIRE_PYTHON: "1"
         TRUENAS_ROS_REQUIRE_IO_URING: "1"
         TRUENAS_ROS_REQUIRE_BTIME: "1"
+        TRUENAS_ROS_REQUIRE_KTLS: "1"
 
     # The build that ships: `debug_assert` guards vanish here, so the release
     # lane is what covers each guard's graceful `if` half (the `should_panic`
@@ -246,6 +257,7 @@ jobs:
         TRUENAS_ROS_REQUIRE_PYTHON: "1"
         TRUENAS_ROS_REQUIRE_IO_URING: "1"
         TRUENAS_ROS_REQUIRE_BTIME: "1"
+        TRUENAS_ROS_REQUIRE_KTLS: "1"
 
     # The concurrency models are gated on `#[cfg(loom)]`: loom substitutes std's
     # atomics/locks/UnsafeCell with its own permutation-checking versions, so they
@@ -382,7 +394,7 @@ jobs:
         cargo clippy --no-default-features --all-targets -- -D warnings
         for f in sync-fs xattr mount acl fhandle fanotify fsiter idmap shutil \
                  configfile audit log secrets signal uring net-core net-server \
-                 net-client uring-fs http ws __fuzz; do
+                 net-client net-client-starttls uring-fs http ws __fuzz; do
           echo "::group::clippy --features $f"
           cargo clippy --no-default-features --features "$f" \
             --all-targets -- -D warnings

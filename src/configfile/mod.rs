@@ -198,11 +198,8 @@ impl Drop for ConfigFile {
 ///
 /// Zero bytes are valid UTF-8, so the string stays sound until it drops.
 fn scrub_string(s: &mut String) {
-    // SAFETY: the vec's buffer is `capacity` writable bytes, and an all-zero prefix keeps the content valid UTF-8.
-    unsafe {
-        let v = s.as_mut_vec();
-        crate::scrub::scrub(v.as_mut_ptr(), v.capacity());
-    }
+    // SAFETY: zeroes keep the content valid UTF-8.
+    crate::scrub::scrub_vec(unsafe { s.as_mut_vec() });
 }
 
 /// Burn one section's storage: every key (the index's copies included) and every value.
@@ -741,10 +738,7 @@ struct ScrubVec(Vec<u8>);
 
 impl Drop for ScrubVec {
     fn drop(&mut self) {
-        // SAFETY: the allocation is live and `capacity` bytes of it are writable.
-        unsafe {
-            crate::scrub::scrub(self.0.as_mut_ptr(), self.0.capacity());
-        }
+        crate::scrub::scrub_vec(&mut self.0);
     }
 }
 
