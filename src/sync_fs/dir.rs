@@ -73,7 +73,8 @@ pub struct DirEntryName {
 ///
 /// One full drain per call. It rewinds `fd` and reads it. **The read spends the caller's position.** A caller that is
 /// itself reading `fd`, or has handed it to a traversal, reopens for a position of its own
-/// (`openat(fd, ".", O_RDONLY | O_DIRECTORY)`) first.
+/// (`openat(fd, ".", O_RDONLY | O_DIRECTORY)`) first. Even a descriptor that is no directory is rewound before the read
+/// refuses it with `ENOTDIR`.
 ///
 /// Reading `fd` itself keeps the read on the descriptor's own authority. A fresh open would be checked against the
 /// caller instead. The kernel refuses an `O_PATH` handle, such as an [`Anchor`](crate::uring_fs::Anchor), with `EBADF`.
@@ -177,7 +178,7 @@ impl fmt::Debug for Listing {
 /// holds the longest name any file system gives.
 const LEAST_ROOM: usize = 4096;
 
-/// The most a [`Listing`] reads at a time, where glibc stops too.
+/// The most [`read_names_with`] or a [`Listing`] reads at a time, where glibc stops too.
 const MOST_ROOM: usize = 1 << 20;
 
 /// Where the fields of a record of `getdents64` lie.
@@ -690,8 +691,8 @@ mod tests {
                 .map(|e| e.name)
                 .collect();
             std::fs::remove_dir_all(path).expect("clean up");
+            assert_eq!(names.len(), 1000, "a name came twice or not at all in {path:?}");
             names.sort_unstable();
-            names.dedup();
             let want: Vec<Vec<u8>> = (0..1000).map(|n| format!("{n:040}").into_bytes()).collect();
             assert_eq!(names, want, "{path:?}");
         }
