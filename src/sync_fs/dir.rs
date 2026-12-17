@@ -6,19 +6,24 @@
 //! opened. Names out, nothing followed, nothing opened. The traversal is [`iter`](crate::sync_fs::iter) (feature
 //! `fsiter`).
 //!
-//! **A shared description is single-reader.** Both read on a `dup`, which shares the open file description, and a
-//! directory's read position lives there, so two readers over dups of one description consume each other's entries, and
-//! the loss is a short listing, not an error. Reopening would buy a private position, but a fresh open is checked
-//! against the process that opens it, which as root is no check at all. So this module dups, and the position is the
-//! caller's to protect.
+//! **A shared description is single-reader.** [`read_names`] reads the descriptor it is given. [`Listing`] reads on a
+//! `dup` of it. In both cases the read position lives in the open file description. Two readers of one description
+//! consume each other's entries and get a short listing without an error. Reopening would give a private position. But
+//! a fresh open is checked against the process that opens it, and root passes every such check. So this module never
+//! reopens. The caller protects the position.
 
+#[cfg(feature = "fsiter")]
 use std::ffi::CStr;
 use std::fmt;
 use std::fs::File;
 use std::io::{Seek, SeekFrom};
 use std::mem::offset_of;
-use std::os::fd::{AsFd, AsRawFd, IntoRawFd, OwnedFd};
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
+#[cfg(feature = "fsiter")]
+use std::os::fd::{IntoRawFd, OwnedFd};
+#[cfg(feature = "fsiter")]
+use std::os::unix::ffi::OsStrExt;
+#[cfg(feature = "fsiter")]
 use std::ptr::NonNull;
 
 use crate::errno::{self, Errno};
@@ -66,41 +71,83 @@ pub struct DirEntryName {
 
 /// Read every name in the directory open at `fd`, in filesystem order.
 ///
-/// One full drain per call. The stream is rewound first and runs on a `dup`, which shares `fd`'s open file description,
-/// so **the caller's position is spent by the read**. A caller that is itself reading `fd`, or has handed it to a
-/// traversal, reopens for a position of its own (`openat(fd, ".", O_RDONLY | O_DIRECTORY)`) first.
+/// One full drain per call. It rewinds `fd` and reads it. **The read spends the caller's position.** A caller that is
+/// itself reading `fd`, or has handed it to a traversal, reopens for a position of its own
+/// (`openat(fd, ".", O_RDONLY | O_DIRECTORY)`) first. Even a descriptor that is no directory is rewound before the read
+/// refuses it with `ENOTDIR`.
 ///
-/// The dup keeps the read on the descriptor's own authority, where a fresh open would be checked against whoever calls.
-/// An `O_PATH` handle, such as an [`Anchor`](crate::uring_fs::Anchor), is refused by `fdopendir` with `EBADF`, where an
-/// `openat2` through it would succeed and manufacture the read it was opened without.
+/// Reading `fd` itself keeps the read on the descriptor's own authority. A fresh open would be checked against the
+/// caller instead. The kernel refuses an `O_PATH` handle, such as an [`Anchor`](crate::uring_fs::Anchor), with `EBADF`.
+/// An `openat2` through that handle would succeed and grant a read the handle was opened without.
 ///
 /// **Unbounded.** Every name is held at once, so a listing a peer can grow belongs on
 /// [`uring_fs::query_dir`](crate::uring_fs::query_dir), which pages. Order is the filesystem's own (ZAP hash order on
 /// ZFS), and an entry renamed during the drain can be missed or reported twice, which is `readdir`'s contract.
 pub fn read_names(fd: impl AsFd) -> errno::Result<Vec<DirEntryName>> {
-    let dup = fd
-        .as_fd()
-        .try_clone_to_owned()
-        .map_err(|e| Errno::from_raw(e.raw_os_error().unwrap_or(libc::EIO)))?;
-    let mut dir = Dir::from_fd(dup)?;
-    dir.rewind();
     let mut names = Vec::new();
-    while let Some(ent) = dir.next_entry()? {
-        let bytes = ent.name.as_bytes();
-        if bytes == b"." || bytes == b".." {
-            continue;
-        }
+    read_names_with(fd, |kind, name| {
         names.push(DirEntryName {
-            kind: NameKind::from_d_type(ent.d_type),
-            name: ent.name.into_vec(),
-        });
-    }
+            name: name.to_vec(),
+            kind,
+        })
+    })?;
     Ok(names)
+}
+
+/// Hand every name in the directory open at `fd` to `each`, in filesystem order.
+///
+/// It reads `fd` as [`read_names`] does. The notes there on the position, on authority and on order apply here too.
+/// Each name is lent for the one call. A caller that keeps names in a form of its own makes one copy of each this way.
+/// After an error `each` may have seen some of the names.
+pub fn read_names_with(fd: impl AsFd, mut each: impl FnMut(NameKind, &[u8])) -> errno::Result<()> {
+    let fd = fd.as_fd();
+    // SAFETY: `lseek` touches no memory.
+    if unsafe { libc::lseek(fd.as_raw_fd(), 0, libc::SEEK_SET) } < 0 {
+        return Err(Errno::last());
+    }
+    let (mut buffer, mut room) = (Vec::new(), FIRST_ROOM);
+    while fill(fd, &mut buffer, room)? {
+        let mut at = 0;
+        while at < buffer.len() {
+            let record = Record::read(&buffer[at..]).ok_or(Errno::EIO)?;
+            at += record.len;
+            if !record.is_dot() {
+                each(NameKind::from_d_type(record.d_type), record.name);
+            }
+        }
+        // A read that fills more than half the room comes from a large directory. More room reads it in fewer calls.
+        if buffer.len() > room / 2 {
+            room = (room * 4).min(MOST_ROOM);
+        }
+    }
+    Ok(())
+}
+
+/// How much [`read_names_with`] reads at first. A small directory fits in one read of this size.
+const FIRST_ROOM: usize = 32 << 10;
+
+/// Read at most `room` bytes of the next records of `fd` into `buffer` and say whether there were any.
+///
+/// A directory removed since it was opened answers `ENOENT` (`iterate_dir`). This reads that as the end, as glibc does.
+fn fill(fd: BorrowedFd<'_>, buffer: &mut Vec<u8>, room: usize) -> errno::Result<bool> {
+    buffer.clear();
+    buffer.reserve(room);
+    // SAFETY: the kernel writes at most `room` bytes into the `room` bytes of spare capacity.
+    let got = unsafe { libc::syscall(libc::SYS_getdents64, fd.as_raw_fd(), buffer.as_mut_ptr(), room) };
+    if got < 0 {
+        return match Errno::last() {
+            Errno::ENOENT => Ok(false),
+            error => Err(error),
+        };
+    }
+    // SAFETY: the kernel initialized the first `got` bytes of the spare capacity.
+    unsafe { buffer.set_len(got as usize) };
+    Ok(got > 0)
 }
 
 /// A directory read one entry at a time from a cookie, for a listing that a peer resumes, as NFS READDIR does.
 ///
-/// It reads on a dup, as [`read_names`] does and under the same contract, so the caller's position is spent. A cookie
+/// It reads on a dup. Like [`read_names`], it spends the caller's position. A cookie
 /// is the kernel's `d_off`, the position after the entry it came with, and [`seek`](Listing::seek) goes on from there.
 /// The cookie 0 is the beginning. On ZFS a cookie is a serialized ZAP cursor, which holds while the folder changes. `.`
 /// and `..` are left out.
@@ -110,10 +157,10 @@ pub fn read_names(fd: impl AsFd) -> errno::Result<Vec<DirEntryName>> {
 /// thousands each time.
 pub struct Listing {
     file: File,
-    /// Where `getdents64` writes, which is the room asked for.
+    /// The records from the last read.
     buffer: Vec<u8>,
-    /// How much of `buffer` the last read filled.
-    filled: usize,
+    /// How much `getdents64` may write at a time.
+    room: usize,
     /// Where in `buffer` the next record starts.
     at: usize,
 }
@@ -122,7 +169,7 @@ impl fmt::Debug for Listing {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Listing")
             .field("file", &self.file)
-            .field("room", &self.buffer.len())
+            .field("room", &self.room)
             .finish_non_exhaustive()
     }
 }
@@ -131,7 +178,7 @@ impl fmt::Debug for Listing {
 /// holds the longest name any file system gives.
 const LEAST_ROOM: usize = 4096;
 
-/// The most a [`Listing`] reads at a time, where glibc stops too.
+/// The most [`read_names_with`] or a [`Listing`] reads at a time, where glibc stops too.
 const MOST_ROOM: usize = 1 << 20;
 
 /// Where the fields of a record of `getdents64` lie.
@@ -201,8 +248,8 @@ impl Listing {
         }
         let mut listing = Listing {
             file,
-            buffer: vec![0; room.clamp(LEAST_ROOM, MOST_ROOM)],
-            filled: 0,
+            buffer: Vec::new(),
+            room: room.clamp(LEAST_ROOM, MOST_ROOM),
             at: 0,
         };
         listing.seek(0)?;
@@ -213,7 +260,7 @@ impl Listing {
     /// position is an error here, where `seekdir` could not say so and would have gone on from wherever the stream
     /// stood.
     pub fn seek(&mut self, cookie: u64) -> errno::Result<()> {
-        self.filled = 0;
+        self.buffer.clear();
         self.at = 0;
         // The cookie goes through as the kernel gave it.
         self.file.seek(SeekFrom::Start(cookie)).map_err(errno_of).map(|_| ())
@@ -222,8 +269,11 @@ impl Listing {
     /// The next entry, or `None` at the end.
     pub fn read(&mut self) -> errno::Result<Option<Entry<'_>>> {
         let at = loop {
-            if self.at >= self.filled && !self.fill()? {
-                return Ok(None);
+            if self.at >= self.buffer.len() {
+                self.at = 0;
+                if !fill(self.file.as_fd(), &mut self.buffer, self.room)? {
+                    return Ok(None);
+                }
             }
             let at = self.at;
             let record = self.record(at)?;
@@ -244,30 +294,7 @@ impl Listing {
 
     /// The record at `at`. The kernel lays them out, so `EIO` is for one that lies outside what it filled.
     fn record(&self, at: usize) -> errno::Result<Record<'_>> {
-        Record::read(&self.buffer[at..self.filled]).ok_or(Errno::EIO)
-    }
-
-    /// Read the next records, and say whether there were any. A directory removed since it opened answers `ENOENT`
-    /// (`iterate_dir`), which is the end, as glibc takes it and POSIX has it.
-    fn fill(&mut self) -> errno::Result<bool> {
-        // SAFETY: a live descriptor, and a buffer of the length given, which the kernel writes no more than.
-        let got = unsafe {
-            libc::syscall(
-                libc::SYS_getdents64,
-                self.file.as_raw_fd(),
-                self.buffer.as_mut_ptr(),
-                self.buffer.len(),
-            )
-        };
-        if got < 0 {
-            return match Errno::last() {
-                Errno::ENOENT => Ok(false),
-                error => Err(error),
-            };
-        }
-        self.at = 0;
-        self.filled = got as usize;
-        Ok(got > 0)
+        Record::read(&self.buffer[at..]).ok_or(Errno::EIO)
     }
 }
 
@@ -286,6 +313,7 @@ fn errno_of(error: std::io::Error) -> Errno {
 /// A `&libc::dirent` must NOT be formed here. It would claim all 280 bytes of the struct over a record only `d_reclen`
 /// bytes long, and the last record in a filled buffer ends where the valid data does. `d_ino`, `d_off` and `d_type` are
 /// inside every record's fixed head, before the name.
+#[cfg(feature = "fsiter")]
 unsafe fn fields_of<'a>(ent: *mut libc::dirent) -> (u8, u64, u64, &'a [u8]) {
     // SAFETY: the caller's, and every field is read through `addr_of!`.
     unsafe {
@@ -299,22 +327,25 @@ unsafe fn fields_of<'a>(ent: *mut libc::dirent) -> (u8, u64, u64, &'a [u8]) {
 }
 
 /// One directory entry read from a [`Dir`].
+#[cfg(feature = "fsiter")]
 pub(crate) struct DirEntry {
     pub(crate) d_type: u8,
     /// Consulted only by the traversal's resume seek.
-    #[cfg(feature = "fsiter")]
     pub(crate) d_ino: u64,
     pub(crate) name: std::ffi::OsString,
 }
 
 /// A minimal RAII wrapper over a `DIR *` from `fdopendir`.
+#[cfg(feature = "fsiter")]
 #[derive(Debug)]
 pub(crate) struct Dir(NonNull<libc::DIR>);
 
 // SAFETY: a `Dir` owns its `DIR` exclusively and is never shared, so it may be moved between threads. It is
 // deliberately not `Sync`: concurrent `readdir` on one stream is unsafe.
+#[cfg(feature = "fsiter")]
 unsafe impl Send for Dir {}
 
+#[cfg(feature = "fsiter")]
 impl Dir {
     /// Take ownership of `fd` and open a directory stream on it.
     pub(crate) fn from_fd(fd: OwnedFd) -> errno::Result<Dir> {
@@ -333,19 +364,9 @@ impl Dir {
     }
 
     /// The stream's descriptor, which the traversal opens entries relative to.
-    #[cfg(feature = "fsiter")]
     pub(crate) fn fd(&self) -> std::os::fd::RawFd {
         // SAFETY: `self.0` is a live DIR stream.
         unsafe { libc::dirfd(self.0.as_ptr()) }
-    }
-
-    /// Reset the stream to the directory's start.
-    ///
-    /// Shared with whatever else holds this open file description, which is the consuming half of [`read_names`]'
-    /// contract.
-    fn rewind(&mut self) {
-        // SAFETY: `self.0` is a live DIR stream we own exclusively.
-        unsafe { libc::rewinddir(self.0.as_ptr()) };
     }
 
     pub(crate) fn next_entry(&mut self) -> errno::Result<Option<DirEntry>> {
@@ -356,11 +377,8 @@ impl Dir {
         // SAFETY: `ent` is the record `readdir` just gave, valid until the next read, and every field is copied out
         // before that.
         let (d_type, d_ino, _, name) = unsafe { fields_of(ent) };
-        #[cfg(not(feature = "fsiter"))]
-        let _ = d_ino;
         Ok(Some(DirEntry {
             d_type,
-            #[cfg(feature = "fsiter")]
             d_ino,
             name: std::ffi::OsStr::from_bytes(name).to_os_string(),
         }))
@@ -382,6 +400,7 @@ impl Dir {
     }
 }
 
+#[cfg(feature = "fsiter")]
 impl Drop for Dir {
     fn drop(&mut self) {
         // SAFETY: `self.0` is a live DIR stream; closedir closes its fd.
@@ -392,6 +411,7 @@ impl Drop for Dir {
 #[cfg(test)]
 mod tests {
     use std::os::fd::AsFd;
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
 
     use super::*;
 
@@ -489,8 +509,8 @@ mod tests {
         let dirf = std::fs::File::open(tmp.path()).expect("open dir");
         let mut listing = Listing::open(dirf.as_fd(), 8192).expect("listing");
         assert!(listing.read().expect("read").is_some());
-        assert!(listing.filled > 0, "it read something");
-        assert!(listing.filled <= 8192, "it read {}", listing.filled);
+        assert!(!listing.buffer.is_empty(), "it read something");
+        assert!(listing.buffer.len() <= 8192, "it read {}", listing.buffer.len());
     }
 
     /// A seek drops what the last read left unread, so what comes next is what the cookie names and not the next record
@@ -653,6 +673,31 @@ mod tests {
         assert_eq!(second.len(), 2);
     }
 
+    /// A folder that takes more than one read, with a larger room after the first, gives every name once. It runs on
+    /// the temporary folder and on the dataset the gate names.
+    #[test]
+    fn a_folder_larger_than_one_read_comes_back_whole() {
+        let tmp = crate::tempdir().expect("tempdir");
+        let dataset = std::env::var_os("TRUENAS_ROS_POSIX_DATASET");
+        let dataset = dataset.map(std::path::PathBuf::from);
+        let inside = dataset.map(|base| base.join(format!("names-{}", std::process::id())));
+        for path in [Some(tmp.path().join("many")), inside].iter().flatten() {
+            std::fs::create_dir(path).expect("folder");
+            names_in(path);
+            let dirf = std::fs::File::open(path).expect("open dir");
+            let mut names: Vec<Vec<u8>> = read_names(dirf.as_fd())
+                .expect("read_names")
+                .into_iter()
+                .map(|e| e.name)
+                .collect();
+            std::fs::remove_dir_all(path).expect("clean up");
+            assert_eq!(names.len(), 1000, "a name came twice or not at all in {path:?}");
+            names.sort_unstable();
+            let want: Vec<Vec<u8>> = (0..1000).map(|n| format!("{n:040}").into_bytes()).collect();
+            assert_eq!(names, want, "{path:?}");
+        }
+    }
+
     /// The record `readdir` hands back is `d_reclen` bytes, far less than `size_of::<libc::dirent>()`, which is why
     /// `next_entry` reads through `addr_of!`. Driven over raw `getdents64` so the valid region is known precisely.
     #[test]
@@ -694,8 +739,7 @@ mod tests {
         );
     }
 
-    /// An `O_PATH` handle is refused, and the refusal is the kernel's `EBADF` from `fdopendir`, which reading through a
-    /// dup keeps, where an `openat2` through the handle would succeed.
+    /// The kernel refuses an `O_PATH` handle with `EBADF`. An `openat2` through the handle would succeed.
     #[test]
     fn an_o_path_descriptor_is_refused() {
         use std::os::fd::{FromRawFd, OwnedFd};
@@ -722,6 +766,7 @@ mod tests {
     ///
     /// The frame is deliberately unread before the drain, since glibc buffers a whole `getdents64` at the first
     /// `readdir`, which would hide the moved offset on a small directory.
+    #[cfg(feature = "fsiter")]
     #[test]
     fn a_drain_spends_the_position_and_a_reopen_protects_it() {
         let tmp = crate::tempdir().expect("tempdir");
