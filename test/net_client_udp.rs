@@ -1,0 +1,348 @@
+//! The client's datagram sockets against a std UDP socket on loopback, which stands in for the peer and runs on a
+//! thread of its own.
+//!
+//! The cases need io_uring and skip without it, unless `TRUENAS_ROS_REQUIRE_IO_URING=1`.
+#![cfg(all(target_os = "linux", feature = "net-client-udp"))]
+
+use std::io::ErrorKind;
+use std::net::{SocketAddr, UdpSocket};
+use std::thread;
+use std::time::{Duration, Instant};
+use truenas_ros::net::Framing;
+use truenas_ros::net::client::{Client, ClientConfig, Event, SockId};
+use truenas_ros::{Errno, Error};
+
+type Udp = Client<(), fn(&[u8], &mut ()) -> Framing>;
+
+/// How long a case waits for an event before it fails.
+const PATIENCE: Duration = Duration::from_secs(10);
+
+fn no_streams(_: &[u8], _: &mut ()) -> Framing {
+    Framing::Invalid
+}
+
+/// A client under `config`, or `None` where io_uring is unavailable.
+fn client(config: ClientConfig) -> Option<Udp> {
+    match Client::new(config, no_streams as fn(&[u8], &mut ()) -> Framing) {
+        Ok(client) => Some(client),
+        Err(Error::Errno(Errno::EPERM | Errno::ENOSYS | Errno::EACCES | Errno::ENOMEM)) => {
+            assert!(
+                std::env::var_os("TRUENAS_ROS_REQUIRE_IO_URING").is_none(),
+                "TRUENAS_ROS_REQUIRE_IO_URING set but io_uring unavailable"
+            );
+            None
+        }
+        Err(err) => panic!("client: {err}"),
+    }
+}
+
+/// A peer on loopback that sends back each datagram it receives, `replies` times over, until it receives `stop`.
+fn echo(replies: usize) -> (SocketAddr, thread::JoinHandle<Vec<Vec<u8>>>) {
+    let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+    peer.set_read_timeout(Some(PATIENCE)).unwrap();
+    let addr = peer.local_addr().unwrap();
+    let worker = thread::spawn(move || {
+        let mut seen = Vec::new();
+        let mut buf = vec![0; 70000];
+        while let Ok((n, from)) = peer.recv_from(&mut buf) {
+            if &buf[..n] == b"stop" {
+                break;
+            }
+            for _ in 0..replies {
+                peer.send_to(&buf[..n], from).unwrap();
+            }
+            seen.push(buf[..n].to_vec());
+        }
+        seen
+    });
+    (addr, worker)
+}
+
+/// Stop a peer from [`echo`] and return the datagrams it received.
+fn stop(client: &mut Udp, sock: SockId, worker: thread::JoinHandle<Vec<Vec<u8>>>) -> Vec<Vec<u8>> {
+    client.send_datagram(sock, b"stop".to_vec()).unwrap();
+    // Queued datagrams go out as the ring turns, so it turns until the peer has had the stop.
+    let deadline = Instant::now() + PATIENCE;
+    while !worker.is_finished() && Instant::now() < deadline {
+        let _ = client.next_event_timeout(Duration::from_millis(10)).unwrap();
+    }
+    worker.join().unwrap()
+}
+
+/// The next event, which must come within [`PATIENCE`].
+fn next(client: &mut Udp) -> Event {
+    client.next_event_timeout(PATIENCE).unwrap().expect("no event came")
+}
+
+/// A datagram goes to the peer and the peer's answer comes back as one event. This catches a send or a receive that
+/// is not armed, and a datagram delivered with the wrong bytes or on the wrong socket.
+#[test]
+fn a_datagram_goes_and_comes_back() {
+    let Some(mut client) = client(ClientConfig::default()) else {
+        return;
+    };
+    let (addr, worker) = echo(1);
+    let sock = client.open_udp(addr).unwrap();
+    client.send_datagram(sock, b"hello".to_vec()).unwrap();
+    match next(&mut client) {
+        Event::Datagram { sock: from, data } => {
+            assert_eq!(from, sock);
+            assert_eq!(data, b"hello");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(stop(&mut client, sock, worker), [b"hello".to_vec()]);
+}
+
+/// An empty datagram is a datagram, which a stream would read as the peer closing. This catches a receive of zero
+/// bytes taken for an end.
+#[test]
+fn an_empty_datagram_is_delivered() {
+    let Some(mut client) = client(ClientConfig::default()) else {
+        return;
+    };
+    let (addr, worker) = echo(1);
+    let sock = client.open_udp(addr).unwrap();
+    client.send_datagram(sock, Vec::new()).unwrap();
+    match next(&mut client) {
+        Event::Datagram { data, .. } => assert!(data.is_empty(), "{data:?}"),
+        other => panic!("{other:?}"),
+    }
+    client.send_datagram(sock, b"after".to_vec()).unwrap();
+    match next(&mut client) {
+        Event::Datagram { data, .. } => assert_eq!(data, b"after"),
+        other => panic!("{other:?}"),
+    }
+    stop(&mut client, sock, worker);
+}
+
+/// A datagram longer than `max_datagram` is reported as `EMSGSIZE` rather than delivered cut short, and the socket
+/// keeps receiving. This catches a receive that cannot see a datagram's whole length, and one that stops after a
+/// failure.
+#[test]
+fn a_long_datagram_is_refused() {
+    let Some(mut client) = client(ClientConfig {
+        max_datagram: 8,
+        ..ClientConfig::default()
+    }) else {
+        return;
+    };
+    let (addr, worker) = echo(1);
+    let sock = client.open_udp(addr).unwrap();
+    client.send_datagram(sock, b"sixteen bytes!!!".to_vec()).unwrap();
+    match next(&mut client) {
+        Event::DatagramFailed { sock: from, err } => {
+            assert_eq!(from, sock);
+            assert_eq!(err, Errno::EMSGSIZE);
+        }
+        other => panic!("{other:?}"),
+    }
+    client.send_datagram(sock, b"eight!!!".to_vec()).unwrap();
+    match next(&mut client) {
+        Event::Datagram { data, .. } => assert_eq!(data, b"eight!!!"),
+        other => panic!("{other:?}"),
+    }
+    stop(&mut client, sock, worker);
+}
+
+/// A port with nothing bound answers with an ICMP port unreachable, which the socket reports as `ECONNREFUSED` and
+/// stays open after. This catches an error that is dropped, and a socket that stops receiving after one.
+#[test]
+fn a_closed_port_refuses() {
+    let Some(mut client) = client(ClientConfig::default()) else {
+        return;
+    };
+    let closed = UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    let sock = client.open_udp(closed).unwrap();
+    client.send_datagram(sock, b"anyone?".to_vec()).unwrap();
+    match next(&mut client) {
+        Event::DatagramFailed { sock: from, err } => {
+            assert_eq!(from, sock);
+            assert_eq!(err, Errno::ECONNREFUSED);
+        }
+        other => panic!("{other:?}"),
+    }
+    client.send_datagram(sock, b"again?".to_vec()).unwrap();
+    match next(&mut client) {
+        Event::DatagramFailed { err, .. } => assert_eq!(err, Errno::ECONNREFUSED),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Datagrams queued before any is sent all go, in the order queued. This catches a queue that sends only its first
+/// datagram, or loses one when the next is chained.
+#[test]
+fn queued_datagrams_all_go_in_order() {
+    let Some(mut client) = client(ClientConfig::default()) else {
+        return;
+    };
+    let (addr, worker) = echo(0);
+    let sock = client.open_udp(addr).unwrap();
+    for word in [b"one".to_vec(), b"two".to_vec(), b"three".to_vec()] {
+        client.send_datagram(sock, word).unwrap();
+    }
+    assert_eq!(
+        stop(&mut client, sock, worker),
+        [b"one".to_vec(), b"two".to_vec(), b"three".to_vec()]
+    );
+}
+
+/// A closed socket's handle names nothing, and its slot serves the next socket once its receive is cancelled. This
+/// catches a close that never frees the slot, and a stale handle that reaches the slot's next socket.
+#[test]
+fn a_closed_socket_frees_its_slot() {
+    let Some(mut client) = client(ClientConfig {
+        udp_sockets: 1,
+        ..ClientConfig::default()
+    }) else {
+        return;
+    };
+    let (addr, worker) = echo(1);
+    let first = client.open_udp(addr).unwrap();
+    client.close_udp(first);
+    let err = client.send_datagram(first, b"late".to_vec()).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::NotConnected);
+    let deadline = Instant::now() + PATIENCE;
+    let second = loop {
+        match client.open_udp(addr) {
+            Ok(sock) => break sock,
+            Err(err) if err.kind() == ErrorKind::WouldBlock && Instant::now() < deadline => {
+                let _ = client.next_event_timeout(Duration::from_millis(10)).unwrap();
+            }
+            Err(err) => panic!("the slot was not freed: {err}"),
+        }
+    };
+    assert_ne!(first, second);
+    let err = client.send_datagram(first, b"late".to_vec()).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::NotConnected);
+    client.send_datagram(second, b"fresh".to_vec()).unwrap();
+    match next(&mut client) {
+        Event::Datagram { sock, data } => {
+            assert_eq!(sock, second);
+            assert_eq!(data, b"fresh");
+        }
+        other => panic!("{other:?}"),
+    }
+    stop(&mut client, second, worker);
+}
+
+/// No more sockets open than `udp_sockets` allows. This catches a table without a bound.
+#[test]
+fn the_table_bounds_open_sockets() {
+    let Some(mut client) = client(ClientConfig {
+        udp_sockets: 2,
+        ..ClientConfig::default()
+    }) else {
+        return;
+    };
+    let addr: SocketAddr = "127.0.0.1:9".parse().unwrap();
+    client.open_udp(addr).unwrap();
+    client.open_udp(addr).unwrap();
+    let err = client.open_udp(addr).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::WouldBlock);
+}
+
+/// The send backlog bounds the queue for empty datagrams too, which cost no bytes. This catches a bound that counts
+/// only bytes, under which a socket takes empty datagrams without end and the caller never sees the one signal that
+/// tells it to wait.
+#[test]
+fn empty_datagrams_are_bounded() {
+    let Some(mut client) = client(ClientConfig {
+        max_send_backlog: 16,
+        ..ClientConfig::default()
+    }) else {
+        return;
+    };
+    // A peer that answers nothing, so nothing turns the ring and the queue only grows.
+    let sock = client.open_udp("127.0.0.1:9".parse().unwrap()).unwrap();
+    let mut accepted = 0usize;
+    for _ in 0..200_000 {
+        match client.send_datagram(sock, Vec::new()) {
+            Ok(()) => accepted += 1,
+            Err(err) => {
+                assert_eq!(err.kind(), ErrorKind::WouldBlock, "{err}");
+                break;
+            }
+        }
+    }
+    assert!(
+        accepted < 200_000,
+        "the queue took {accepted} empty datagrams against a 16-byte backlog"
+    );
+}
+
+/// What an empty datagram costs the backlog is given back when it is sent, so a socket that queued and drained them
+/// takes sends again. This catches a charge on admission that no completion returns, which wedges the socket at
+/// `WouldBlock` for good.
+#[test]
+fn an_empty_datagram_gives_its_backlog_back() {
+    let Some(mut client) = client(ClientConfig {
+        max_send_backlog: 4,
+        ..ClientConfig::default()
+    }) else {
+        return;
+    };
+    let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let sock = client.open_udp(peer.local_addr().unwrap()).unwrap();
+    for round in 0..8 {
+        let mut queued = 0;
+        while client.send_datagram(sock, Vec::new()).is_ok() {
+            queued += 1;
+            assert!(queued <= 4, "round {round} queued {queued} empty datagrams");
+        }
+        assert_eq!(queued, 4, "round {round} queued only {queued}");
+        let deadline = Instant::now() + PATIENCE;
+        let mut got = 0;
+        while got < 4 && Instant::now() < deadline {
+            let _ = client.next_event_timeout(Duration::from_millis(5)).unwrap();
+            let mut buf = [0u8; 8];
+            peer.set_read_timeout(Some(Duration::from_millis(5))).unwrap();
+            while let Ok((n, _)) = peer.recv_from(&mut buf) {
+                assert_eq!(n, 0);
+                got += 1;
+            }
+        }
+        assert_eq!(got, 4, "round {round} lost empty datagrams");
+    }
+}
+
+/// A datagram that reached the event queue before the socket was closed does not arrive afterwards. Two sockets
+/// receive in one pump, so the second one's datagram is queued before the caller closes it. This catches a close that
+/// leaves the socket's events where the caller will still take them, after it has torn down what it needs to read
+/// them.
+#[test]
+fn a_closed_socket_hands_out_no_queued_datagram() {
+    let Some(mut client) = client(ClientConfig::default()) else {
+        return;
+    };
+    let one = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let two = UdpSocket::bind("127.0.0.1:0").unwrap();
+    one.set_read_timeout(Some(PATIENCE)).unwrap();
+    two.set_read_timeout(Some(PATIENCE)).unwrap();
+    let s1 = client.open_udp(one.local_addr().unwrap()).unwrap();
+    let s2 = client.open_udp(two.local_addr().unwrap()).unwrap();
+    // Both receives are armed, and each peer learns where to aim.
+    client.send_datagram(s1, b"hi1".to_vec()).unwrap();
+    client.send_datagram(s2, b"hi2".to_vec()).unwrap();
+    let _ = client.next_event_timeout(Duration::from_millis(50)).unwrap();
+    let mut buf = [0u8; 64];
+    let (_, from1) = one.recv_from(&mut buf).unwrap();
+    let (_, from2) = two.recv_from(&mut buf).unwrap();
+    one.send_to(b"a1", from1).unwrap();
+    two.send_to(b"a2", from2).unwrap();
+    thread::sleep(Duration::from_millis(100));
+    // One pump reaps both receives, so both events are queued.
+    let closed = match next(&mut client) {
+        Event::Datagram { sock, .. } if sock == s1 => s2,
+        Event::Datagram { sock, .. } if sock == s2 => s1,
+        other => panic!("{other:?}"),
+    };
+    client.close_udp(closed);
+    match client.next_event_timeout(Duration::from_millis(200)).unwrap() {
+        Some(Event::Datagram { sock, data }) if sock == closed => {
+            panic!("a datagram arrived from a closed socket: {data:?}")
+        }
+        Some(other) => panic!("{other:?}"),
+        None => {}
+    }
+}

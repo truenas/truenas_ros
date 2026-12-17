@@ -242,6 +242,11 @@ where
 
     /// Pump the ring and return the next [`Event`]: drain a ready event, else block for completions and dispatch them
     /// until one is produced. `None` exactly when no connections remain (nothing in flight and no ready events).
+    #[cfg_attr(feature = "net-client-udp", doc = "")]
+    #[cfg_attr(
+        feature = "net-client-udp",
+        doc = "An open datagram socket keeps a receive in flight, so it counts as a connection here."
+    )]
     pub fn next_event(&mut self) -> io::Result<Option<Event>> {
         loop {
             if let Some(ev) = self.events.pop_front() {

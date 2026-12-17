@@ -43,8 +43,11 @@ truenas_ros = { version = "0.1", default-features = false, features = ["sync-fs"
 
 Three more are opt-in. An io_uring stack lives alongside the blocking
 bindings: `net-server` / `net-client` (stream roles over a shared reactor
-core, with kernel-TLS and peer-credential support, and StartTLS on an open
-client connection under `net-client-starttls`), `http` (an
+core, with kernel-TLS and peer-credential support, StartTLS on an open
+client connection under `net-client-starttls`, client UDP sockets, each
+connected to one peer, under `net-client-udp`, and under `net-client-async` a
+loop that runs a client through callbacks, with timers, jobs on an elastic
+pool and a handle that other threads call it through), `http` (an
 HTTP/1.1 codec over the server's protocol seam - a framer and a vocabulary,
 not a server; combined with `uring-fs`, its handler may also be handed the
 reactor's per-request fs facade via `protocol_fs`, so an HTTP service serves
@@ -60,8 +63,9 @@ poll loop), so no handler is ever installed and the reactors never see one.
 `full` is the default set plus the net roles, `http`, `secrets`, and
 `signal`. It never includes `uring-fs`, which needs a credential broker
 forked before the daemon starts threads and so has to be chosen deliberately.
-Nor does it include `net-client-starttls`, so a reactor carries the StartTLS
-paths only where a consumer asks for them.
+Nor does it include `net-client-starttls`, `net-client-udp` or
+`net-client-async`, so a reactor carries their paths only where a consumer
+asks for them.
 
 `uring-fs` covers opens, vectored positional I/O (`preadv2` / `pwritev2`),
 a positional read into the spare room of one buffer (`pread_spare`), sync,

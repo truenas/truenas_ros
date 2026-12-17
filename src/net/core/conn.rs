@@ -46,6 +46,13 @@ pub(crate) enum Op {
     /// A standalone `TIMEOUT` bounding a `TlsParked` slot's handshake; on expiry, if the slot is still parked, it is
     /// shed (`tls_handshake_timeout`).
     HandshakeTimeout = 14,
+    /// A `RECV` of one datagram on a client's datagram socket. The slot field names the socket in the client's socket
+    /// table, not the pool.
+    #[cfg(feature = "net-client-udp")]
+    DgramRecv = 15,
+    /// A `SEND` of one datagram on a client's datagram socket, named as for `DgramRecv`.
+    #[cfg(feature = "net-client-udp")]
+    DgramSend = 16,
     /// The ring's clock sweep. It is a standalone `TIMEOUT` that stays armed while any connection has a deadline. Its
     /// completion cancels each recv and send whose clock ran out, and closes each connection whose receipt budget is
     /// spent (`Reactor::on_sweep`). It is not counted in any `conn.ops`.
@@ -90,6 +97,10 @@ impl Op {
             12 => Op::FdInstall,
             13 => Op::AcceptRetry,
             14 => Op::HandshakeTimeout,
+            #[cfg(feature = "net-client-udp")]
+            15 => Op::DgramRecv,
+            #[cfg(feature = "net-client-udp")]
+            16 => Op::DgramSend,
             18 => Op::Sweep,
             20 => Op::Connect,
             21 => Op::RecvRetry,

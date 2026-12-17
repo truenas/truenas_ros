@@ -1,0 +1,641 @@
+//! A loop that runs a [`Client`] through callbacks, and the handle through which other threads share it.
+
+mod reply;
+
+pub use reply::{Dropped, Pending, Reply};
+
+#[cfg(feature = "net-client-udp")]
+use super::SockId;
+use super::{Client, ConnId, ConnectOpts, Event, RequestId};
+use crate::errno::Errno;
+use crate::net::core::protocol::{Body, CloseReason, Framing, ServerAddr};
+use crate::sync::{Arc, Mutex};
+use crate::uring::offload_pool::{Job, OffloadBounds, SharedPool, flush_pool, publish};
+use crate::uring::wake::{LoopShared, Park};
+use std::any::Any;
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::io;
+use std::os::fd::OwnedFd;
+use std::time::{Duration, Instant};
+
+/// The name of a loop's job threads, short enough that `ps` shows it whole.
+const JOB_WORKER: &str = "truenas-net-job";
+
+/// The period that a timer too long for the clock is cut to. `CLOCK_MONOTONIC` counts from boot, so adding this to it
+/// cannot overflow.
+const FAR_OFF: Duration = Duration::from_secs(u32::MAX as u64);
+
+/// A reply or an unsolicited message, as the framer delimited it.
+#[derive(Debug)]
+pub struct Message {
+    /// The frame's header bytes.
+    pub header: Vec<u8>,
+    /// The frame's body.
+    pub body: Body<'static>,
+}
+
+/// A timer of a [`ClientLoop`], for [`cancel_timer`](ClientLoop::cancel_timer).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TimerId {
+    at: Instant,
+    seq: u64,
+}
+
+/// The loop has stopped, or is gone, so it takes no more work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stopped;
+
+impl std::fmt::Display for Stopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the loop has stopped")
+    }
+}
+
+impl std::error::Error for Stopped {}
+
+type OnConnect<U, F> = Box<dyn FnOnce(&mut ClientLoop<U, F>, Result<ConnId, Errno>)>;
+type OnReply<U, F> = Box<dyn FnOnce(&mut ClientLoop<U, F>, Result<Message, CloseReason>)>;
+type OnMessage<U, F> = Box<dyn FnMut(&mut ClientLoop<U, F>, Message)>;
+type OnClose<U, F> = Box<dyn FnOnce(&mut ClientLoop<U, F>, CloseReason)>;
+#[cfg(feature = "net-client-starttls")]
+type OnTls<U, F> = Box<dyn FnOnce(&mut ClientLoop<U, F>, Result<(), CloseReason>)>;
+#[cfg(feature = "net-client-udp")]
+type OnDatagram<U, F> = Box<dyn FnMut(&mut ClientLoop<U, F>, Result<Vec<u8>, Errno>)>;
+type OnTimer<U, F> = Box<dyn FnOnce(&mut ClientLoop<U, F>)>;
+type OnJob<U, F> = Box<dyn FnOnce(&mut ClientLoop<U, F>, Box<dyn Any + Send>)>;
+type Work<U, F> = Box<dyn FnOnce(&mut ClientLoop<U, F>) + Send>;
+/// The work handles queue for the loop. `None` once the loop is gone, so a late submit is refused rather than queued
+/// where nothing will run it.
+type Inbox<U, F> = Mutex<Option<VecDeque<Work<U, F>>>>;
+/// A finished job's token and its boxed result.
+type Finished = (u64, Box<dyn Any + Send>);
+
+/// A single-threaded loop that runs a [`Client`] through callbacks.
+///
+/// It owns a client and its ring and runs on one thread. Each operation takes a callback, which the loop runs on that
+/// thread with the loop itself when the operation ends, so a callback can start the next operation. A timer and a
+/// blocking job, which runs on the loop's elastic pool, answer the same way. A [`LoopHandle`] is `Send` and `Sync`. It
+/// runs work on the loop thread from any other, and [`LoopHandle::call`] answers through a [`Pending`] that the caller
+/// awaits or blocks for. The loop sleeps in its ring until a completion, a timer, a finished job or a handle's work
+/// wakes it.
+///
+/// A callback that the loop drops unrun, because its connection or the loop went first, is dropped with what it
+/// captured, so a [`Reply`] inside it answers [`Dropped`].
+pub struct ClientLoop<U, F>
+where
+    F: FnMut(&[u8], &mut U) -> Framing,
+{
+    // First, so the client drains its ring before the callbacks drop.
+    client: Client<U, F>,
+    connects: HashMap<ConnId, OnConnect<U, F>>,
+    /// The callbacks of requests awaiting a reply, with their connections.
+    replies: HashMap<RequestId, (ConnId, OnReply<U, F>)>,
+    messages: HashMap<ConnId, OnMessage<U, F>>,
+    closes: HashMap<ConnId, OnClose<U, F>>,
+    #[cfg(feature = "net-client-starttls")]
+    tls: HashMap<ConnId, OnTls<U, F>>,
+    #[cfg(feature = "net-client-udp")]
+    datagrams: HashMap<SockId, OnDatagram<U, F>>,
+    /// Timers by deadline, then by the order they were set.
+    timers: BTreeMap<(Instant, u64), OnTimer<U, F>>,
+    next_timer: u64,
+    pool: Arc<SharedPool>,
+    /// The continuations of jobs on the pool, by token.
+    jobs: HashMap<u64, OnJob<U, F>>,
+    next_job: u64,
+    /// Jobs queued since the pool was last flushed.
+    unflushed: usize,
+    finished: Arc<Mutex<VecDeque<Finished>>>,
+    inbox: Arc<Inbox<U, F>>,
+    shared: Arc<LoopShared>,
+}
+
+/// A `Send` and `Sync` handle to a [`ClientLoop`], which runs work on the loop thread. Cloning it is cheap.
+pub struct LoopHandle<U, F>
+where
+    F: FnMut(&[u8], &mut U) -> Framing,
+{
+    inbox: Arc<Inbox<U, F>>,
+    shared: Arc<LoopShared>,
+    pool: Arc<SharedPool>,
+}
+
+impl<U, F> Clone for LoopHandle<U, F>
+where
+    F: FnMut(&[u8], &mut U) -> Framing,
+{
+    fn clone(&self) -> Self {
+        LoopHandle {
+            inbox: Arc::clone(&self.inbox),
+            shared: Arc::clone(&self.shared),
+            pool: Arc::clone(&self.pool),
+        }
+    }
+}
+
+impl<U, F> std::fmt::Debug for LoopHandle<U, F>
+where
+    F: FnMut(&[u8], &mut U) -> Framing,
+{
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoopHandle").finish_non_exhaustive()
+    }
+}
+
+impl<U, F> LoopHandle<U, F>
+where
+    F: FnMut(&[u8], &mut U) -> Framing,
+{
+    /// Run `work` on the loop thread at the loop's next turn.
+    ///
+    /// # Errors
+    ///
+    /// [`Stopped`] once the loop is stopped or gone, and `work` is dropped.
+    pub fn submit(&self, work: impl FnOnce(&mut ClientLoop<U, F>) + Send + 'static) -> Result<(), Stopped> {
+        if self.shared.stop_requested() {
+            return Err(Stopped);
+        }
+        // Queue under the lock, then poke, or the loop can drain before the work is there and park again.
+        {
+            let mut inbox = self.inbox.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(queue) = inbox.as_mut() else {
+                return Err(Stopped);
+            };
+            queue.push_back(Box::new(work));
+        }
+        self.shared.wake.poke();
+        Ok(())
+    }
+
+    /// Run `work` on the loop thread with the [`Reply`] that answers the returned [`Pending`]. The work may answer at
+    /// once or keep the reply in a callback that answers later. A call that the loop refuses or drops answers
+    /// [`Dropped`].
+    pub fn call<R: Send + 'static>(
+        &self,
+        work: impl FnOnce(&mut ClientLoop<U, F>, Reply<R>) + Send + 'static,
+    ) -> Pending<R> {
+        let (reply, pending) = reply::pair();
+        let _ = self.submit(move |event_loop| work(event_loop, reply));
+        pending
+    }
+
+    /// Run `job` on the loop's pool, off the loop thread, for blocking work whose result reaches the loop by other
+    /// means. A TLS handshake of [`set_tls_handshake`](ClientLoop::set_tls_handshake) is one. Where no worker can
+    /// spawn, the job runs inline on the calling thread, which is the loop thread for a handler that the loop called.
+    pub fn run_blocking(&self, job: impl FnOnce() + Send + 'static) {
+        self.pool.submit(Box::new(job), &self.shared.wake);
+    }
+
+    /// Stop the loop. [`ClientLoop::run`] returns at its next turn, and the loop takes no more work.
+    pub fn stop(&self) {
+        self.shared.request_stop();
+        self.shared.wake.poke();
+    }
+}
+
+impl<U, F> ClientLoop<U, F>
+where
+    F: FnMut(&[u8], &mut U) -> Framing,
+{
+    /// A loop over a client with the given config and reply `framer`. Where io_uring is unavailable it fails as
+    /// [`Client::new`] does.
+    pub fn new(config: super::ClientConfig, framer: F) -> crate::Result<Self> {
+        let mut client = Client::new(config, framer)?;
+        client.pin_wake()?;
+        let shared = Arc::clone(&client.core.engine.shared);
+        // After the wake READ is armed, as `activate` requires.
+        shared.wake.activate();
+        Ok(ClientLoop {
+            client,
+            connects: HashMap::new(),
+            replies: HashMap::new(),
+            messages: HashMap::new(),
+            closes: HashMap::new(),
+            #[cfg(feature = "net-client-starttls")]
+            tls: HashMap::new(),
+            #[cfg(feature = "net-client-udp")]
+            datagrams: HashMap::new(),
+            timers: BTreeMap::new(),
+            next_timer: 0,
+            pool: SharedPool::new(JOB_WORKER, OffloadBounds::default()),
+            jobs: HashMap::new(),
+            next_job: 0,
+            unflushed: 0,
+            finished: Arc::new(Mutex::new(VecDeque::new())),
+            inbox: Arc::new(Mutex::new(Some(VecDeque::new()))),
+            shared,
+        })
+    }
+
+    /// A handle for other threads.
+    pub fn handle(&self) -> LoopHandle<U, F> {
+        LoopHandle {
+            inbox: Arc::clone(&self.inbox),
+            shared: Arc::clone(&self.shared),
+            pool: Arc::clone(&self.pool),
+        }
+    }
+
+    /// Install the kernel-TLS handshake handler, as [`Client::set_tls_handshake`] does. The handler runs on the loop
+    /// thread, so it hands the handshake to [`LoopHandle::run_blocking`] or another thread of its own.
+    pub fn set_tls_handshake<H>(&mut self, handler: H)
+    where
+        H: FnMut(OwnedFd, super::TlsConnectContext<'_>, super::ConnectDeferral) + 'static,
+    {
+        self.client.set_tls_handshake(handler);
+    }
+
+    /// Dial `addr` with the per-connection state `state`, and run `done` with the connection once it is up or with
+    /// the errno of its failure.
+    ///
+    /// # Errors
+    ///
+    /// The synchronous failures of [`Client::connect_start_with_state`], after which `done` is dropped unrun.
+    pub fn connect(
+        &mut self,
+        addr: ServerAddr,
+        opts: ConnectOpts,
+        state: U,
+        done: impl FnOnce(&mut Self, Result<ConnId, Errno>) + 'static,
+    ) -> io::Result<ConnId> {
+        let conn = self.client.connect_start_with_state(addr, opts, state)?;
+        self.connects.insert(conn, Box::new(done));
+        Ok(conn)
+    }
+
+    /// Send `pdu` on `conn` as a request, and run `done` with its reply, or with the reason the connection closed
+    /// first. It needs [`match_replies`](super::ClientConfig::match_replies), without which no reply is matched to a
+    /// request and `done` runs only at the close.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Client::send`], after which `done` is dropped unrun.
+    pub fn request(
+        &mut self,
+        conn: ConnId,
+        pdu: Vec<u8>,
+        done: impl FnOnce(&mut Self, Result<Message, CloseReason>) + 'static,
+    ) -> io::Result<RequestId> {
+        let id = self.client.send(conn, pdu)?;
+        self.replies.insert(id, (conn, Box::new(done)));
+        Ok(id)
+    }
+
+    /// Send `pdu` on `conn` with nothing awaiting a reply, as [`Client::send_oneway`] does.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Client::send_oneway`].
+    pub fn send(&mut self, conn: ConnId, pdu: Vec<u8>) -> io::Result<()> {
+        self.client.send_oneway(conn, pdu)
+    }
+
+    /// Run `handler` with each message on `conn` that answers no request, which is a push, or any reply when
+    /// [`match_replies`](super::ClientConfig::match_replies) is off. It replaces the connection's earlier handler and
+    /// lasts until the connection closes. A message that arrives with no handler is dropped, and a client that scrubs
+    /// its buffers scrubs it.
+    pub fn on_message(&mut self, conn: ConnId, handler: impl FnMut(&mut Self, Message) + 'static) {
+        if self.knows(conn) {
+            self.messages.insert(conn, Box::new(handler));
+        }
+    }
+
+    /// Run `done` with the reason once `conn` closes. It replaces the connection's earlier close callback. A connect
+    /// that fails drops it unrun, since the connect's own callback has the failure.
+    pub fn on_close(&mut self, conn: ConnId, done: impl FnOnce(&mut Self, CloseReason) + 'static) {
+        if self.knows(conn) {
+            self.closes.insert(conn, Box::new(done));
+        }
+    }
+
+    /// Whether the loop will still report on `conn`, which is serving or still connecting.
+    fn knows(&self, conn: ConnId) -> bool {
+        self.client.is_open(conn) || self.connects.contains_key(&conn)
+    }
+
+    /// Close `conn` once what is queued is sent, as [`Client::close`] does. Its callbacks run as it closes.
+    pub fn close(&mut self, conn: ConnId) {
+        self.client.close(conn);
+    }
+
+    /// The per-connection state of `conn`, as [`Client::conn_state`] gives it.
+    pub fn conn_state(&mut self, conn: ConnId) -> Option<&mut U> {
+        self.client.conn_state(conn)
+    }
+
+    /// Start TLS on `conn`, as [`Client::start_tls`] does, and run `done` once it is up or with the reason the
+    /// connection closed first.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Client::start_tls`], after which `done` is dropped unrun.
+    #[cfg(feature = "net-client-starttls")]
+    pub fn start_tls(
+        &mut self,
+        conn: ConnId,
+        done: impl FnOnce(&mut Self, Result<(), CloseReason>) + 'static,
+    ) -> io::Result<()> {
+        self.client.start_tls(conn)?;
+        self.tls.insert(conn, Box::new(done));
+        Ok(())
+    }
+
+    /// Open a UDP socket connected to `peer`, as [`Client::open_udp`] does, and run `handler` with each datagram that
+    /// arrives on it or each failure the socket reports, until the socket closes.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Client::open_udp`].
+    #[cfg(feature = "net-client-udp")]
+    pub fn open_udp(
+        &mut self,
+        peer: std::net::SocketAddr,
+        handler: impl FnMut(&mut Self, Result<Vec<u8>, Errno>) + 'static,
+    ) -> io::Result<SockId> {
+        let sock = self.client.open_udp(peer)?;
+        self.datagrams.insert(sock, Box::new(handler));
+        Ok(sock)
+    }
+
+    /// Send a datagram on `sock`, as [`Client::send_datagram`] does.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Client::send_datagram`].
+    #[cfg(feature = "net-client-udp")]
+    pub fn send_datagram(&mut self, sock: SockId, datagram: Vec<u8>) -> io::Result<()> {
+        self.client.send_datagram(sock, datagram)
+    }
+
+    /// Close `sock`, as [`Client::close_udp`] does. Its handler runs no more.
+    #[cfg(feature = "net-client-udp")]
+    pub fn close_udp(&mut self, sock: SockId) {
+        self.client.close_udp(sock);
+        self.datagrams.remove(&sock);
+    }
+
+    /// Run `fire` on the loop thread once `after` has passed. A period too long for the clock to hold is cut to
+    /// `u32::MAX` seconds.
+    pub fn timer(&mut self, after: Duration, fire: impl FnOnce(&mut Self) + 'static) -> TimerId {
+        let now = Instant::now();
+        let id = TimerId {
+            at: now.checked_add(after).unwrap_or_else(|| now + FAR_OFF),
+            seq: self.next_timer,
+        };
+        self.next_timer += 1;
+        self.timers.insert((id.at, id.seq), Box::new(fire));
+        id
+    }
+
+    /// Cancel a timer that has not fired, and answer whether it was still set.
+    pub fn cancel_timer(&mut self, id: TimerId) -> bool {
+        self.timers.remove(&(id.at, id.seq)).is_some()
+    }
+
+    /// Run `job` on the loop's pool, off the loop thread, and run `done` on the loop thread with its result, or with
+    /// the payload of its panic. It is for work that blocks and that the ring cannot do, such as a call into a library
+    /// that talks to a server over sockets of its own. Where no worker can spawn, the job runs inline on the loop
+    /// thread, which waits for it.
+    pub fn offload<T: Send + 'static>(
+        &mut self,
+        job: impl FnOnce() -> T + Send + 'static,
+        done: impl FnOnce(&mut Self, std::thread::Result<T>) + 'static,
+    ) {
+        let token = self.next_job;
+        self.next_job += 1;
+        self.jobs.insert(
+            token,
+            Box::new(move |event_loop: &mut Self, outcome: Box<dyn Any + Send>| {
+                let outcome = outcome
+                    .downcast::<std::thread::Result<T>>()
+                    .unwrap_or_else(|_| unreachable!("a job's outcome is its own type"));
+                done(event_loop, *outcome);
+            }),
+        );
+        let finished = Arc::clone(&self.finished);
+        let shared = Arc::clone(&self.shared);
+        let run: Job = Box::new(move || {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+            publish(&finished, &shared.wake, (token, Box::new(outcome)));
+        });
+        self.pool.enqueue(run);
+        self.unflushed += 1;
+    }
+
+    /// Stop the loop from its own thread, as [`LoopHandle::stop`] does.
+    pub fn stop(&mut self) {
+        self.shared.request_stop();
+        // The park reads the wake and never the stop flag, so a stop that does not poke leaves the next turn waiting
+        // in the ring for a completion that nothing owes it.
+        self.shared.wake.poke();
+    }
+
+    /// Run the loop until it is stopped. Work that a handle queued and the loop did not run is dropped as `run`
+    /// returns, so a call that it held answers [`Dropped`].
+    ///
+    /// # Errors
+    ///
+    /// A failure of the ring.
+    pub fn run(&mut self) -> crate::Result<()> {
+        while !self.shared.stop_requested() {
+            self.turn(None)?;
+        }
+        self.close_inbox();
+        Ok(())
+    }
+
+    /// Take the inbox and drop the work still in it, so a reply that the work holds answers and a later submit is
+    /// refused.
+    fn close_inbox(&mut self) {
+        let queued = self.inbox.lock().unwrap_or_else(|e| e.into_inner()).take();
+        drop(queued);
+    }
+
+    /// Run what is ready, then wait in the ring for at most `wait`, or until the next timer when that is sooner, and
+    /// run what the wait brought. `None` waits until something happens.
+    ///
+    /// # Errors
+    ///
+    /// A failure of the ring.
+    pub fn turn(&mut self, wait: Option<Duration>) -> crate::Result<()> {
+        self.run_ready()?;
+        let now = Instant::now();
+        let timer = self
+            .timers
+            .keys()
+            .next()
+            .map(|(at, _)| at.saturating_duration_since(now));
+        let pool = flush_pool(&self.pool, std::mem::take(&mut self.unflushed));
+        let timeout = [wait, timer, pool].into_iter().flatten().min();
+        match self.shared.wake.park() {
+            Park::Block => {
+                let waited = self.client.core.engine.ring.submit_and_wait_for(1, timeout);
+                self.shared.wake.unpark();
+                waited?;
+            }
+            Park::Drain => self.client.core.engine.submit_and_flush_overflow()?,
+        }
+        self.client.core.tick_clock();
+        while let Some(cqe) = self.client.core.engine.ring.reap() {
+            self.client.dispatch(cqe)?;
+        }
+        let _ = self.client.core.take_pool_freed();
+        self.run_ready()
+    }
+
+    /// Run everything that is ready without waiting: the outcomes of TLS handshakes, the work handles queued, finished
+    /// jobs, due timers and the client's events.
+    fn run_ready(&mut self) -> crate::Result<()> {
+        // A handshake's outcome arrives with a poke, which writes no completion while the loop is awake.
+        self.client.drain_handshake_outcomes()?;
+        let queued: Vec<Work<U, F>> = self
+            .inbox
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+            .map(|queue| queue.drain(..).collect())
+            .unwrap_or_default();
+        for work in queued {
+            work(self);
+        }
+        let finished: Vec<Finished> = self
+            .finished
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+            .collect();
+        for (token, outcome) in finished {
+            if let Some(done) = self.jobs.remove(&token) {
+                done(self, outcome);
+            }
+        }
+        let now = Instant::now();
+        let due: Vec<(Instant, u64)> = self.timers.range(..=(now, u64::MAX)).map(|(key, _)| *key).collect();
+        for key in due {
+            if let Some(fire) = self.timers.remove(&key) {
+                fire(self);
+            }
+        }
+        while let Some(event) = self.client.events.pop_front() {
+            self.route(event);
+        }
+        Ok(())
+    }
+
+    /// Run the callback that `event` answers.
+    fn route(&mut self, event: Event) {
+        match event {
+            Event::Connected { conn } => {
+                if let Some(done) = self.connects.remove(&conn) {
+                    done(self, Ok(conn));
+                }
+            }
+            Event::ConnectFailed { conn, err } => {
+                // A connection that never came up reports nothing more, so what was set on its id goes.
+                self.messages.remove(&conn);
+                self.closes.remove(&conn);
+                #[cfg(feature = "net-client-starttls")]
+                self.tls.remove(&conn);
+                if let Some(done) = self.connects.remove(&conn) {
+                    done(self, Err(err));
+                }
+            }
+            Event::Reply { conn, id, header, body } => {
+                let message = Message { header, body };
+                if id == RequestId::UNSOLICITED {
+                    self.deliver_message(conn, message);
+                } else if let Some((_, done)) = self.replies.remove(&id) {
+                    done(self, Ok(message));
+                }
+            }
+            Event::Closed { conn, reason } => {
+                let mut owed: Vec<RequestId> = self
+                    .replies
+                    .iter()
+                    .filter(|(_, (owner, _))| *owner == conn)
+                    .map(|(id, _)| *id)
+                    .collect();
+                owed.sort();
+                for id in owed {
+                    if let Some((_, done)) = self.replies.remove(&id) {
+                        done(self, Err(reason));
+                    }
+                }
+                self.messages.remove(&conn);
+                #[cfg(feature = "net-client-starttls")]
+                if let Some(done) = self.tls.remove(&conn) {
+                    done(self, Err(reason));
+                }
+                if let Some(done) = self.closes.remove(&conn) {
+                    done(self, reason);
+                }
+            }
+            #[cfg(feature = "net-client-starttls")]
+            Event::TlsStarted { conn } => {
+                if let Some(done) = self.tls.remove(&conn) {
+                    done(self, Ok(()));
+                }
+            }
+            #[cfg(feature = "net-client-udp")]
+            Event::Datagram { sock, data } => self.deliver_datagram(sock, Ok(data)),
+            #[cfg(feature = "net-client-udp")]
+            Event::DatagramFailed { sock, err } => self.deliver_datagram(sock, Err(err)),
+        }
+    }
+
+    /// Run the message handler of `conn`, which goes back unless the call replaced it or the connection went. A message
+    /// with no handler reaches nobody who could scrub it, so it is scrubbed here where the client scrubs.
+    fn deliver_message(&mut self, conn: ConnId, mut message: Message) {
+        let Some(mut handler) = self.messages.remove(&conn) else {
+            if self.client.cfg.scrub_buffers {
+                crate::scrub::scrub_vec(&mut message.header);
+                message.body.scrub_owned();
+            }
+            return;
+        };
+        handler(self, message);
+        if self.client.is_open(conn) {
+            self.messages.entry(conn).or_insert(handler);
+        }
+    }
+
+    /// Run the handler of `sock`, which goes back unless the call replaced it or closed the socket.
+    #[cfg(feature = "net-client-udp")]
+    fn deliver_datagram(&mut self, sock: SockId, outcome: Result<Vec<u8>, Errno>) {
+        let Some(mut handler) = self.datagrams.remove(&sock) else {
+            return;
+        };
+        handler(self, outcome);
+        if self.client.udp.is_live(sock) {
+            self.datagrams.entry(sock).or_insert(handler);
+        }
+    }
+}
+
+impl<U, F> Drop for ClientLoop<U, F>
+where
+    F: FnMut(&[u8], &mut U) -> Framing,
+{
+    /// Close the inbox, so a handle's later submit is refused, and drop the work still queued in it, so a call it held
+    /// answers at once rather than when the last handle goes.
+    fn drop(&mut self) {
+        self.close_inbox();
+    }
+}
+
+impl<U, F> std::fmt::Debug for ClientLoop<U, F>
+where
+    F: FnMut(&[u8], &mut U) -> Framing,
+{
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClientLoop")
+            .field("client", &self.client)
+            .field("timers", &self.timers.len())
+            .field("jobs", &self.jobs.len())
+            .finish_non_exhaustive()
+    }
+}
+
+// loom models of the handle's hand-off, driving the shipping `submit` and the reply pair.
+#[cfg(all(test, loom))]
+mod loom_tests;

@@ -248,6 +248,14 @@ impl<'a> Body<'a> {
         Body::owned_range(bytes, 0, len)
     }
 
+    /// Burn the whole allocation that this body owns, for a body that nobody will take. A borrowed body is left alone.
+    #[cfg(feature = "net-client")]
+    pub(crate) fn scrub_owned(&mut self) {
+        if let BodyInner::Owned { buf: Some(v), .. } = &mut self.inner {
+            crate::scrub::scrub_vec(v);
+        }
+    }
+
     /// A body owning `bytes` whose payload is the `start..start + len` window. [`Body::take`] truncates to the window
     /// in place - ownership moves, the allocation doesn't.
     pub(crate) fn owned_range(bytes: Vec<u8>, start: usize, len: usize) -> Body<'a> {

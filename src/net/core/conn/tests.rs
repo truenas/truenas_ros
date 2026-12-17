@@ -387,8 +387,10 @@ fn user_data_round_trip() {
             | Op::Handoff
             | Op::SendProbe
             | Op::Handed => {}
+            #[cfg(feature = "net-client-udp")]
+            Op::DgramRecv | Op::DgramSend => {}
         }
-        22
+        if cfg!(feature = "net-client-udp") { 24 } else { 22 }
     };
     // Every decodable op value: `from_u8` must invert the discriminant (a renumbered enum with a stale table shows
     // up here), and the decoded set must cover every variant.

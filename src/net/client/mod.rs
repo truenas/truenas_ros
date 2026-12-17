@@ -4,17 +4,37 @@
 //! connection establishment, a framed request/reply data plane, and a caller-driven event pump. Like the server it is
 //! `!Send` (one ring, one thread) and caller-driven: [`Client::next_event`] pumps the ring and *returns* completions
 //! rather than invoking callbacks. The framing, zero-copy, timeout and teardown machinery all live in the reactor core.
+#![cfg_attr(feature = "net-client-udp", doc = "")]
+#![cfg_attr(
+    feature = "net-client-udp",
+    doc = "Under `net-client-udp` it also opens UDP sockets ([`Client::open_udp`]), each connected to one peer, \
+           whose datagrams arrive as [`Event::Datagram`]."
+)]
+#![cfg_attr(feature = "net-client-async", doc = "")]
+#![cfg_attr(
+    feature = "net-client-async",
+    doc = "Under `net-client-async`, [`ClientLoop`] runs a client through callbacks instead, with timers, blocking \
+           jobs on an elastic pool, and a [`LoopHandle`] through which other threads run work on the loop."
+)]
 
 mod config;
 mod connect;
 mod event;
+#[cfg(feature = "net-client-async")]
+mod event_loop;
 mod io;
 #[cfg(feature = "net-client-starttls")]
 mod start_tls;
 mod tls;
+#[cfg(feature = "net-client-udp")]
+mod udp;
 
 pub use config::ClientConfig;
+#[cfg(feature = "net-client-udp")]
+pub use event::SockId;
 pub use event::{ConnId, ConnectOpts, Event, RequestId};
+#[cfg(feature = "net-client-async")]
+pub use event_loop::{ClientLoop, Dropped, LoopHandle, Message, Pending, Reply, Stopped, TimerId};
 pub use tls::{ConnectDeferral, TlsConnectContext};
 
 // Named by the `setup_ring` -> `CredBroker::spawn` -> `with_ring` recipe.
@@ -44,12 +64,11 @@ fn ring_entries(config: &ClientConfig) -> u32 {
     let per_conn = (if config.max_in_flight > 1 { 2 } else { 1 })
         + u32::from(config.connect_timeout.is_some())
         + u32::from(config.tls_handshake_timeout.is_some());
-    config
-        .pool_size
-        .saturating_mul(per_conn)
-        .saturating_add(2)
-        .next_power_of_two()
-        .min(MAX_RING_ENTRIES)
+    let peak = config.pool_size.saturating_mul(per_conn);
+    // A datagram socket can re-arm its receive, send its next datagram and cancel both for a close in one batch.
+    #[cfg(feature = "net-client-udp")]
+    let peak = peak.saturating_add(config.udp_sockets.saturating_mul(3));
+    peak.saturating_add(2).next_power_of_two().min(MAX_RING_ENTRIES)
 }
 
 /// Create the ring a client under `config` will run on, without building the client.
@@ -88,6 +107,9 @@ where
     parked_handshakes: u32,
     // Armed lazily on the first parked handshake, so a plain-TCP client keeps its `inflight == 0` test exact.
     wake_armed: bool,
+    // A loop that other threads wake keeps the wake READ armed whatever else is in flight.
+    #[cfg(feature = "net-client-async")]
+    wake_pinned: bool,
     ktls_supported: bool,
     // The engine-read subset is projected into `core.cfg`.
     cfg: ClientConfig,
@@ -105,6 +127,8 @@ where
     // The address each serving connection dialed, by slot, which the handshake handler is told when TLS starts on it.
     #[cfg(feature = "net-client-starttls")]
     dialed: HashMap<u32, crate::net::core::protocol::ServerAddr>,
+    #[cfg(feature = "net-client-udp")]
+    udp: udp::Sockets,
 }
 
 impl<U, F> Client<U, F>
@@ -166,6 +190,8 @@ where
             handshake_rx,
             parked_handshakes: 0,
             wake_armed: false,
+            #[cfg(feature = "net-client-async")]
+            wake_pinned: false,
             ktls_supported,
             cfg: config,
             deadline_pad: Box::new(KernelTimespec::default()),
@@ -174,6 +200,8 @@ where
             upgrades: HashMap::new(),
             #[cfg(feature = "net-client-starttls")]
             dialed: HashMap::new(),
+            #[cfg(feature = "net-client-udp")]
+            udp: udp::Sockets::new(config.udp_sockets),
         })
     }
 
@@ -185,6 +213,11 @@ where
     /// (OpenSSL with `SSL_OP_ENABLE_KTLS`, for example). Then call [`ConnectDeferral::ready`] or
     /// [`ConnectDeferral::reject`], and drop the fd. The connection is served over the pool descriptor, which shares
     /// the socket and its kTLS state.
+    #[cfg_attr(feature = "net-client-starttls", doc = "")]
+    #[cfg_attr(
+        feature = "net-client-starttls",
+        doc = "Called once for each [`start_tls`](Client::start_tls) as well, in the same way."
+    )]
     pub fn set_tls_handshake<H>(&mut self, handler: H)
     where
         H: FnMut(OwnedFd, TlsConnectContext<'_>, ConnectDeferral) + 'static,
@@ -205,11 +238,21 @@ where
     pub(super) fn on_wake(&mut self) -> crate::errno::Result<()> {
         self.wake_armed = false;
         self.drain_handshake_outcomes()?;
-        if self.parked_handshakes > 0 {
+        let keep = self.parked_handshakes > 0;
+        #[cfg(feature = "net-client-async")]
+        let keep = keep || self.wake_pinned;
+        if keep {
             self.core.arm_wake()?;
             self.wake_armed = true;
         }
         Ok(())
+    }
+
+    /// Keep the wake READ armed from now on, for a loop that other threads wake.
+    #[cfg(feature = "net-client-async")]
+    pub(super) fn pin_wake(&mut self) -> crate::errno::Result<()> {
+        self.wake_pinned = true;
+        self.ensure_wake_armed()
     }
 
     /// Whether `conn` is still an open, serving connection (not closed, stale, or still connecting).
@@ -279,6 +322,10 @@ where
             Some(Op::FdInstall) => self.on_fd_install(slot, generation, cqe.res)?,
             Some(Op::HandshakeTimeout) => self.on_handshake_timeout(slot, generation)?,
             Some(Op::Wake) => self.on_wake()?,
+            #[cfg(feature = "net-client-udp")]
+            Some(Op::DgramRecv) => self.on_dgram_recv(slot, generation, cqe.res)?,
+            #[cfg(feature = "net-client-udp")]
+            Some(Op::DgramSend) => self.on_dgram_send(slot, generation, cqe.res)?,
             Some(Op::Sweep) => self.core.on_sweep()?,
             // Its cancel of the linked op does the work.
             Some(Op::LinkTimeout) => {}
@@ -323,7 +370,22 @@ where
 {
     fn drop(&mut self) {
         // A failed drain leaks the buffers rather than free them under a still-live op.
-        self.core.drain_or_leak(&mut |_| {});
+        let leaked = self.core.drain_or_leak(&mut |_| {});
+        #[cfg(feature = "net-client-udp")]
+        if leaked {
+            self.udp.leak();
+        } else if self.cfg.scrub_buffers {
+            self.udp.scrub();
+        }
+        #[cfg(not(feature = "net-client-udp"))]
+        let _ = leaked;
+        // A queued event holds the last copy of bytes that the caller never took. No op can name its allocation, so it
+        // is burned even where the drain failed.
+        if self.cfg.scrub_buffers {
+            for event in &mut self.events {
+                event.scrub();
+            }
+        }
     }
 }
 

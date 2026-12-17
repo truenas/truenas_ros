@@ -30,6 +30,25 @@ impl ConnId {
     }
 }
 
+/// A stale-safe handle to one datagram socket of a client, from [`open_udp`](super::Client::open_udp). It packs the
+/// socket's slot and the slot's generation as a [`ConnId`] does, so a handle kept past the socket's close names
+/// nothing.
+#[cfg(feature = "net-client-udp")]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct SockId(u64);
+
+#[cfg(feature = "net-client-udp")]
+impl SockId {
+    pub(super) fn new(slot: u32, generation: u64) -> SockId {
+        SockId((u64::from(slot) & SLOT_MASK) | (generation << SLOT_BITS))
+    }
+
+    /// `(slot, generation)` for the liveness check and kernel routing.
+    pub(super) fn parts(self) -> (u32, u64) {
+        ((self.0 & SLOT_MASK) as u32, self.0 >> SLOT_BITS)
+    }
+}
+
 /// A client-global monotonic request identifier, assigned by [`send`](super::Client::send) and echoed back in the
 /// matching [`Event::Reply`] so a caller can correlate replies (the client itself correlates a connection's replies to
 /// its sent requests in FIFO order).
@@ -87,6 +106,40 @@ pub enum Event {
         /// The connection now under TLS.
         conn: ConnId,
     },
+    /// A datagram arrived on a socket from [`open_udp`](super::Client::open_udp).
+    #[cfg(feature = "net-client-udp")]
+    Datagram {
+        /// The socket it arrived on.
+        sock: SockId,
+        /// The datagram, which may be empty.
+        data: Vec<u8>,
+    },
+    /// A receive or a send on a datagram socket failed. The socket stays open, and a datagram that failed to send is
+    /// dropped.
+    #[cfg(feature = "net-client-udp")]
+    DatagramFailed {
+        /// The socket.
+        sock: SockId,
+        /// Why it failed. `EMSGSIZE` is a received datagram longer than
+        /// [`max_datagram`](super::ClientConfig::max_datagram), which is dropped, and `ECONNREFUSED` is a peer that
+        /// answered with an ICMP port unreachable.
+        err: Errno,
+    },
+}
+
+impl Event {
+    /// Burn the bytes this event carries, for an event that nobody will take.
+    pub(super) fn scrub(&mut self) {
+        match self {
+            Event::Reply { header, body, .. } => {
+                crate::scrub::scrub_vec(header);
+                body.scrub_owned();
+            }
+            #[cfg(feature = "net-client-udp")]
+            Event::Datagram { data, .. } => crate::scrub::scrub_vec(data),
+            _ => {}
+        }
+    }
 }
 
 /// Per-connect options. `Default` connects immediately with no timeout, no local bind, and no TLS.

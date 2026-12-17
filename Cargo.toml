@@ -46,9 +46,11 @@ openssl = { version = "0.10", optional = true }
 
 # loom (a concurrency permutation checker) backs the `loom_tests` modules: the
 # SQ/CQ ordering model in src/uring/ring.rs, the graceful-drain publication in
-# src/uring/wake.rs, and the offload pool / completion sink / inject / identity
-# models in src/uring_fs. Pulled ONLY under `--cfg loom`, so normal builds keep
-# the libc+bitflags charter untouched — see src/sync.rs for the std/loom shim.
+# src/uring/wake.rs, the offload pool models in src/uring/offload_pool, the
+# client loop's hand-off and reply models in src/net/client/event_loop, and the
+# completion sink / inject / identity models in src/uring_fs. Pulled ONLY under
+# `--cfg loom`, so normal builds keep the libc+bitflags charter untouched — see
+# src/sync.rs for the std/loom shim.
 #   Run: MODELS=$(sed -n 's/^ *MODELS: "\([0-9]*\)"$/\1/p' \
 #                    .github/workflows/ci.yml)
 #        .github/workflows/scripts/counted-cargo-test.sh "$MODELS" loom -- \
@@ -147,6 +149,18 @@ net-client = ["net-core"]
 # of its paths: the hooks on the client's read, send, close and handshake
 # paths, the core's read retirement, and its close reason.
 net-client-starttls = ["net-client"]
+# UDP sockets on the client (`Client::open_udp`), each connected to one peer,
+# where every datagram is one message. Opt-in and kept out of `full` like
+# StartTLS, so a build that does not ask for it carries none of its paths: its
+# ops, its socket table and its share of the ring.
+net-client-udp = ["net-client"]
+# The client's callback loop (`net::client::ClientLoop`): one thread runs a
+# client and its ring, each operation answers through a callback that may
+# start the next, timers and blocking jobs on an elastic pool answer the same
+# way, and a `Send + Sync` handle lets other threads run work on the loop and
+# await or block for its answer. Opt-in and kept out of `full` like the other
+# client extensions.
+net-client-async = ["net-client"]
 # HTTP/1.1 codec over the `net::server` protocol seam (`src/http`): a framer
 # + request/response vocabulary, not a server — the reactor stays in charge.
 # Head tokenizing is `httparse`; framing, 100-continue, keep-alive,
@@ -290,12 +304,38 @@ path = "test/net_server.rs"
 name = "net_client"
 path = "test/net_client.rs"
 
+# The client's datagram sockets against a std UDP socket on loopback; skips
+# automatically when io_uring is unavailable. Set
+# TRUENAS_ROS_REQUIRE_IO_URING=1 to make that a hard failure instead.
+[[test]]
+name = "net_client_udp"
+path = "test/net_client_udp.rs"
+
+# A datagram socket's buffers are scrubbed when the client's are, seen through
+# a global allocator, which is why the cases have a binary of their own.
+[[test]]
+name = "net_client_udp_scrub"
+path = "test/net_client_udp_scrub.rs"
+
+# The client's callback loop against an in-process net::server and a std UDP
+# socket; skips automatically when io_uring is unavailable. Set
+# TRUENAS_ROS_REQUIRE_IO_URING=1 to make that a hard failure instead.
+[[test]]
+name = "net_client_loop"
+path = "test/net_client_loop.rs"
+
 # A PDU the client refuses is scrubbed when its buffers are, seen through a global
 # allocator that reads one marked size of block as it is freed. Its own binary, since
 # the allocator serves every test it holds.
 [[test]]
 name = "net_client_refused"
 path = "test/net_client_refused.rs"
+
+# What a scrubbing client holds on a stream connection, and what its loop drops,
+# is scrubbed when it goes, seen through a global allocator in the same way.
+[[test]]
+name = "net_client_scrub"
+path = "test/net_client_scrub.rs"
 
 # HTTP codec through the real reactor. Live loopback tests (keep-alive, the
 # 100-continue interim flush ordering, chunked bodies + trailers, farewell-

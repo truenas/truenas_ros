@@ -1,5 +1,16 @@
 use super::*;
 
+impl<U> Drop for Connection<U> {
+    fn drop(&mut self) {
+        // A placed body that is still here was never handed over, so what arrived of it is burned.
+        if self.scrub
+            && let Some(body) = &mut self.body_buf
+        {
+            crate::scrub::scrub_vec(body);
+        }
+    }
+}
+
 impl<U> Connection<U> {
     /// Whether a teardown already owns this connection's remaining completions, either the flushing kind
     /// (`close_on_flush`, the farewell is final) or the immediate kind (`closing`, a SHUTDOWN or CLOSE is staged).

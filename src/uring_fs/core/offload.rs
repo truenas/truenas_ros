@@ -102,7 +102,7 @@ impl FsCore {
     /// the deadline moves earlier only when the last claimed worker starts its job, so the check can run up to
     /// `OFFLOAD_WAKE_ALLOWANCE` late.
     ///
-    /// [`WorkerPool::flush`]: super::offload_pool::WorkerPool::flush
+    /// [`WorkerPool::flush`]: crate::uring::offload_pool::WorkerPool::flush
     pub(crate) fn flush_offloads(&mut self) -> Option<std::time::Duration> {
         let file = std::mem::take(&mut self.pending_offloads);
         let lookups = std::mem::take(&mut self.pending_lookups);

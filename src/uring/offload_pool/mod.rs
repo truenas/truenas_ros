@@ -1,6 +1,6 @@
 //! The reactor's elastic blocking-work pool - [`WorkerPool`] and its lazily-spawned per-reactor handle [`SharedPool`] -
-//! with its unit tests and loom models in place. The job contract consumers program against lives at `FsConn::offload`;
-//! the type docs below cover the mechanics.
+//! with its unit tests and loom models in place. The job contracts consumers program against live at `FsConn::offload`
+//! and `ClientLoop::offload`; the type docs below cover the mechanics.
 
 #[cfg(loom)]
 use crate::sync::atomic::AtomicUsize;
@@ -34,8 +34,8 @@ pub struct OffloadBounds {
 impl Default for OffloadBounds {
     fn default() -> OffloadBounds {
         OffloadBounds {
-            floor: crate::uring_fs::core::OFFLOAD_FLOOR,
-            ceiling: crate::uring_fs::core::OFFLOAD_CEILING,
+            floor: OFFLOAD_FLOOR,
+            ceiling: OFFLOAD_CEILING,
         }
     }
 }
@@ -74,18 +74,60 @@ const OFFLOAD_WAKE_ALLOWANCE: Duration = Duration::from_micros(150);
 
 /// Ceiling on the pool's own thread count, a sanity bound since each is a real OS thread. It lives here so **both**
 /// hosts screen against the same number (`net`'s `ServerConfig::validate` and `UringFs::check`).
+#[cfg(feature = "uring-fs")]
 pub(crate) const MAX_OFFLOAD_THREADS: usize = 1024;
+
+/// Default warm floor of a pool's workers. The pool is spawned on first use and grows to [`OFFLOAD_CEILING`] under
+/// saturation.
+///
+/// Four, so a small burst of concurrent jobs does not wait on a thread spawn, as growth is limited to one worker per
+/// millisecond.
+pub(crate) const OFFLOAD_FLOOR: usize = 4;
+
+/// Default ceiling a pool grows to under sustained blocking work, such as an opcode-less `readdir` or a call into a
+/// library that does its own blocking I/O.
+///
+/// Generous on purpose, since it caps how many stalled jobs one ring absorbs before they queue behind each other, and
+/// a stalled job against a cold NFS backing or a remote server can take seconds. Only the floor is resident, and a
+/// burst worker retires once it has sat idle for `OFFLOAD_IDLE_TIMEOUT`, so bursts that recur inside that window hold
+/// the recent peak of workers.
+///
+/// Every bound here is per ring, and a deployment running several sizes them through [`OffloadBounds`].
+pub(crate) const OFFLOAD_CEILING: usize = 64;
 
 /// The name of the file pool's threads, the pool behind `FsConn::offload`, the listers and the copies. Linux keeps 15
 /// bytes of a thread's name (`TASK_COMM_LEN` in `include/linux/sched.h`), so `ps` shows `truenas-fs-work`.
+#[cfg_attr(not(feature = "uring-fs"), allow(dead_code))]
 pub(crate) const FILE_WORKER: &str = "truenas-fs-worker";
 
 /// The name of the lookup lane's threads (`FsConn::offload_lookup`), short enough that `ps` shows it whole.
+#[cfg_attr(not(feature = "uring-fs"), allow(dead_code))]
 pub(crate) const LOOKUP_WORKER: &str = "truenas-lookup";
 
 /// The name of the write lane's threads (`FsConn::offload_write_window` and `offload_write_owned`), short enough that
 /// `ps` shows it whole.
+#[cfg_attr(not(feature = "uring-fs"), allow(dead_code))]
 pub(crate) const WRITE_WORKER: &str = "truenas-write";
+
+/// Hand `item` to the loop by pushing it under the queue's mutex and then poking. The one spelling of that order, for
+/// every result a worker hands back and for a dropped share's buffer id (`LeaseHold`). A poke made first could be
+/// drained ahead of the push and leave the item waiting for the next.
+pub(crate) fn publish<T>(sink: &Mutex<VecDeque<T>>, wake: &WakeHandle, item: T) {
+    sink.lock().unwrap_or_else(|e| e.into_inner()).push_back(item);
+    wake.poke();
+}
+
+/// Wake `pool` for the `pending` jobs queued on it since its last flush, and return when the loop must come back for
+/// the pool's stall rule.
+pub(crate) fn flush_pool(pool: &SharedPool, pending: usize) -> Option<Duration> {
+    if pending == 0 {
+        let owed = pool.recheck_owed()?;
+        if !owed.is_zero() {
+            return Some(owed);
+        }
+    }
+    pool.flush(pending)
+}
 
 /// Growth is rate-limited to at most one new worker per this interval, so a burst of microsecond-fast jobs that
 /// momentarily saturates the pool does not spawn a thread per job; sustained blocking work still grows to the ceiling.
