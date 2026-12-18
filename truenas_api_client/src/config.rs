@@ -23,6 +23,11 @@ pub const MIDDLEWARE_MSG_CAP: usize = 65_536;
 /// Applied per method, because that is how the server applies it - see [`SessionOpts::max_outbound_bytes`].
 pub const MIDDLEWARE_MSG_CAP_EXTENDED: usize = 2_097_152;
 
+/// The send backlog of one session's connection: a frame of [`MIDDLEWARE_MSG_CAP_EXTENDED`] for each call of its
+/// budget ([`CALL_BUDGET`](crate::CALL_BUDGET)), with a 14-byte frame header each, and room for control frames. A
+/// smaller backlog refuses a burst of uploads, and a refused send ends the session.
+const MAX_SEND_BACKLOG: usize = crate::CALL_BUDGET * (MIDDLEWARE_MSG_CAP_EXTENDED + 14) + 64 * 1024;
+
 /// The methods middlewared exempts from [`MIDDLEWARE_MSG_CAP`], allowing them [`MIDDLEWARE_MSG_CAP_EXTENDED`] instead
 /// (`MSG_SIZE_EXTENDED_METHODS` in `middlewared/utils/limits.py`).
 pub const MSG_SIZE_EXTENDED_METHODS: [&str; 2] = ["filesystem.file_receive", "failover.datastore.sql"];
@@ -47,8 +52,8 @@ pub struct ApiConfig {
     /// The middlewared unix socket.
     pub socket_path: PathBuf,
     /// The WebSocket endpoint. `/api/current` (the default) tracks the newest API like the reference client; pin
-    /// `/api/v26.0.0`-style to freeze schemas across a middleware upgrade (`GET /api/versions` enumerates what a server
-    /// offers).
+    /// `/api/v27.0.0`-style to freeze schemas across a middleware upgrade (`GET /api/versions` enumerates what a server
+    /// offers). [`ApiConfig::pinned_connect_timeout`] bounds an open on a pinned endpoint.
     ///
     /// Screened by [`validate_endpoint`] before the dial: it goes into the request line verbatim, and an API version
     /// below [`MIN_API_VERSION`] cannot honour this client's job model.
@@ -59,8 +64,16 @@ pub struct ApiConfig {
     /// `query` result arrives as one WebSocket text frame - so this is the client's own memory guard; a message above
     /// it closes that session.
     pub max_message_bytes: usize,
-    /// Bound on dial + upgrade for one session.
+    /// Bound on opening one session: the dial, the upgrade and the setup call. On an endpoint that pins an API version,
+    /// [`ApiConfig::pinned_connect_timeout`] bounds the open instead, and this bounds the dial alone.
     pub connect_timeout: Option<Duration>,
+    /// Bound on opening one session on an endpoint that pins an API version, in place of
+    /// [`ApiConfig::connect_timeout`]. `None` never times such an open out.
+    ///
+    /// middlewared loads every API version but the newest on first use (`LazyModuleModelProvider`,
+    /// `middlewared/main.py`), and the setup call is a session's first call, so the first open on a pinned version can
+    /// take far longer than a dial. The default is the 60 s that the reference client allows a URI naming a version.
+    pub pinned_connect_timeout: Option<Duration>,
     /// Default bound on one call, measured from submission to its completion event. `None` never times a call out - job
     /// methods legitimately run for hours with `legacy_jobs` off.
     pub call_timeout: Option<Duration>,
@@ -105,6 +118,7 @@ impl Default for ApiConfig {
             max_sessions: 32,
             max_message_bytes: 64 * 1024 * 1024,
             connect_timeout: Some(Duration::from_secs(10)),
+            pinned_connect_timeout: Some(Duration::from_secs(60)),
             call_timeout: None,
             bulk_tick: Duration::from_secs(10),
             max_queued_bulk_items: 10_000,
@@ -122,7 +136,7 @@ impl Default for ApiConfig {
 /// Below this, `core.set_options` drops `legacy_jobs` and leaves `App.legacy_jobs` at `true` (`api/v25_04_1/core.py`,
 /// and `CoreSetOptionsResult.to_previous` in `api/v25_10_0/core.py`), so every job call would answer with its job id
 /// rather than its result.
-pub const MIN_API_VERSION: (u32, u32, u32) = (26, 0, 0);
+pub const MIN_API_VERSION: (u32, u32, u32) = (25, 10, 0);
 
 /// Screen an endpoint before it reaches the wire. It must be a usable request-target, since it is spliced into the
 /// request line, and an API version it names must be at or above [`MIN_API_VERSION`].
@@ -145,7 +159,7 @@ pub fn validate_endpoint(endpoint: &str) -> Result<(), ApiError> {
 }
 
 /// The `(major, minor, patch)` an endpoint pins, or `None` when it names no version. Absent components read as 0, so
-/// `/api/v26.0` is `(26, 0, 0)`.
+/// `/api/v27.0` is `(27, 0, 0)`.
 fn pinned_api_version(endpoint: &str) -> Option<(u32, u32, u32)> {
     let rest = endpoint.strip_prefix("/api/v")?;
     let rest = rest.split('/').next()?;
@@ -160,19 +174,55 @@ fn pinned_api_version(endpoint: &str) -> Option<(u32, u32, u32)> {
 }
 
 impl ApiConfig {
+    /// The bound on one open, the dial, the upgrade and the setup together.
+    pub(crate) fn open_timeout(&self) -> Option<Duration> {
+        if pinned_api_version(&self.endpoint).is_some() {
+            self.pinned_connect_timeout
+        } else {
+            self.connect_timeout
+        }
+    }
+
+    /// Refuse a configuration under which no session could open, one with no sessions at all or with an open bound of
+    /// zero.
+    pub(crate) fn validate(&self) -> Result<(), ApiError> {
+        let invalid = |what: &str| {
+            Err(ApiError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                what.to_owned(),
+            )))
+        };
+        if self.max_sessions == 0 {
+            return invalid("max_sessions must be at least 1");
+        }
+        if self.connect_timeout.is_some_and(|t| t.is_zero()) {
+            return invalid("connect_timeout must be non-zero");
+        }
+        if self.pinned_connect_timeout.is_some_and(|t| t.is_zero()) {
+            return invalid("pinned_connect_timeout must be non-zero");
+        }
+        Ok(())
+    }
+
     /// The `net::client` tuning this projects to.
     ///
-    /// `expect_server_push` is unconditional, since notifications arrive with nothing awaiting. `max_in_flight` is only
-    /// a transport accounting ceiling that must never be reached, since correlation is by JSON-RPC id and the
-    /// concurrency limit is the session budget. The idle and response clocks stay off, as a subscribed session may be
-    /// silent for hours.
-    pub(crate) fn to_client(&self) -> ClientConfig {
+    /// Every frame goes out one-way, so no inbound frame answers a request on the transport. `expect_server_push` is
+    /// unconditional because the transport would otherwise close the connection over the first frame that arrives.
+    /// `max_in_flight` bounds nothing for the same reason, and it stays above 1 so that the ring is sized for a send
+    /// and a receive in flight on every connection at once. The idle and response clocks stay off, as a subscribed
+    /// session may be silent for hours. `max_send_backlog` holds a full call budget of the largest uploads, since a
+    /// send refused for want of room ends its session.
+    ///
+    /// A ring for a client of this configuration comes from `truenas_ros::net::client::setup_ring` over this value,
+    /// which is what [`ApiClient::setup_ring`](crate::ApiClient::setup_ring) does.
+    pub fn client_config(&self) -> ClientConfig {
         ClientConfig {
             pool_size: self.max_sessions,
             max_reply_bytes: self.max_message_bytes,
             max_in_flight: 1024,
             connect_timeout: self.connect_timeout,
             expect_server_push: true,
+            max_send_backlog: MAX_SEND_BACKLOG,
             ..ClientConfig::default()
         }
     }
@@ -230,7 +280,63 @@ impl SessionOpts {
 
 #[cfg(test)]
 mod tests {
-    use super::{MIDDLEWARE_MSG_CAP, MIDDLEWARE_MSG_CAP_EXTENDED, MSG_SIZE_EXTENDED_METHODS, outbound_cap};
+    use super::{ApiConfig, MIDDLEWARE_MSG_CAP, MIDDLEWARE_MSG_CAP_EXTENDED, MSG_SIZE_EXTENDED_METHODS, outbound_cap};
+    use std::time::Duration;
+
+    /// An open on an endpoint that pins an API version takes the pinned bound, and on any other endpoint the ordinary
+    /// one.
+    #[test]
+    fn a_pinned_endpoint_takes_the_pinned_open_bound() {
+        let (ordinary, pinned) = (Duration::from_secs(1), Duration::from_secs(2));
+        let cfg = |endpoint: &str| ApiConfig {
+            endpoint: endpoint.into(),
+            connect_timeout: Some(ordinary),
+            pinned_connect_timeout: Some(pinned),
+            ..ApiConfig::default()
+        };
+        for endpoint in ["/api/v27.0.0", "/api/v25.10"] {
+            assert_eq!(cfg(endpoint).open_timeout(), Some(pinned), "{endpoint}");
+        }
+        for endpoint in ["/api/current", "/ws"] {
+            assert_eq!(cfg(endpoint).open_timeout(), Some(ordinary), "{endpoint}");
+        }
+    }
+
+    /// A configuration under which no session could open is refused, and the default one is not. This catches a client
+    /// built with no session to open, or with an open bound of zero, which fails every open as it starts.
+    #[test]
+    fn a_config_that_can_open_no_session_is_refused() {
+        assert!(
+            ApiConfig::default().validate().is_ok(),
+            "the default config was refused"
+        );
+        let zero = Some(Duration::ZERO);
+        for (what, cfg) in [
+            (
+                "max_sessions",
+                ApiConfig {
+                    max_sessions: 0,
+                    ..ApiConfig::default()
+                },
+            ),
+            (
+                "connect_timeout",
+                ApiConfig {
+                    connect_timeout: zero,
+                    ..ApiConfig::default()
+                },
+            ),
+            (
+                "pinned_connect_timeout",
+                ApiConfig {
+                    pinned_connect_timeout: zero,
+                    ..ApiConfig::default()
+                },
+            ),
+        ] {
+            assert!(cfg.validate().is_err(), "{what} of zero was accepted");
+        }
+    }
 
     /// The extended cap is an exemption from the ordinary one, so it may only ever raise a session that has the
     /// ordinary one, and never one lowered to 8192 for an unauthenticated session.

@@ -305,7 +305,7 @@ jobs:
           -- -D warnings
     - name: loom (concurrency models)
       env:
-        MODELS: "40"
+        MODELS: "44"
       run: |
         .github/workflows/scripts/counted-cargo-test.sh "$MODELS" "loom" -- \
           env RUSTFLAGS="--cfg loom" \
@@ -395,7 +395,7 @@ jobs:
         for f in sync-fs xattr mount acl fhandle fanotify fsiter idmap shutil \
                  configfile audit log secrets signal uring net-core net-server \
                  net-client net-client-starttls net-client-udp net-client-async \
-                 uring-fs http ws __fuzz; do
+                 net-server-readers uring-fs http ws __fuzz; do
           echo "::group::clippy --features $f"
           cargo clippy --no-default-features --features "$f" \
             --all-targets -- -D warnings
@@ -409,12 +409,15 @@ jobs:
         # exactly one distinct `all(..)` feature pair today,
         # `all(net-server, uring-fs)`, at ~70 sites (the file-body path),
         # which is the first entry; `http,uring-fs` is the shape a consumer
-        # ships. The remaining two are forward guards on the axes where an
-        # `all(..)` would plausibly appear next. Add a pair here when a new
-        # `all(..)` predicate does. Clippy stops at check, so each is one
-        # compile, not a VM job.
+        # ships. `net-server-readers,net-client-async` is the smallest build
+        # that compiles the tests of a client loop a server hosts. The
+        # remaining two are forward guards on the axes where an `all(..)`
+        # would plausibly appear next. Add a pair here when a new `all(..)`
+        # predicate does. Clippy stops at check, so each is one compile, not a
+        # VM job.
         for p in net-server,uring-fs net-client,uring-fs \
-                 net-server,net-client http,uring-fs ws,net-client; do
+                 net-server,net-client http,uring-fs ws,net-client \
+                 net-server-readers,net-client-async; do
           echo "::group::clippy --features $p"
           cargo clippy --no-default-features --features "$p" \
             --all-targets -- -D warnings
@@ -531,6 +534,14 @@ jobs:
     - name: clippy (release)
       run: cargo clippy --release --all-targets -- -D warnings
 
+    # The `loop` feature's driver and its suite compile only with the feature
+    # on, so the lines above never see them.
+    - name: clippy (all features)
+      run: cargo clippy --all-features --all-targets -- -D warnings
+
+    - name: clippy (release, all features)
+      run: cargo clippy --release --all-features --all-targets -- -D warnings
+
     - name: Verify io_uring is available
       run: |
         disabled=$(cat /proc/sys/kernel/io_uring_disabled 2>/dev/null || echo 0)
@@ -549,6 +560,16 @@ jobs:
       env:
         TRUENAS_ROS_REQUIRE_IO_URING: "1"
 
+    - name: test (all features)
+      run: cargo test --all-features --no-fail-fast
+      env:
+        TRUENAS_ROS_REQUIRE_IO_URING: "1"
+
+    - name: test (release, all features)
+      run: cargo test --release --all-features --no-fail-fast
+      env:
+        TRUENAS_ROS_REQUIRE_IO_URING: "1"
+
     - name: MSRV (the toolchain Cargo.toml declares)
       run: |
         msrv=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)
@@ -558,8 +579,14 @@ jobs:
         fi
         rustup toolchain install "$msrv" --profile minimal
         cargo "+$msrv" check --all-targets
+        cargo "+$msrv" check --all-features --all-targets
 
     - name: docs (deny warnings)
       run: cargo doc --no-deps
+      env:
+        RUSTDOCFLAGS: "-D warnings"
+
+    - name: docs (all features, deny warnings)
+      run: cargo doc --all-features --no-deps
       env:
         RUSTDOCFLAGS: "-D warnings"

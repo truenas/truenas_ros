@@ -7,7 +7,6 @@ use super::{FsHandle, FsInject, FsOutcome, OffloadBounds, Personality, Privilege
 use crate::errno::{self, Errno};
 use crate::sync::{Arc, mpsc};
 use crate::uring::engine::Engine;
-use crate::uring::offload_pool::MAX_OFFLOAD_THREADS;
 use crate::uring::probe::probe_op_supported;
 use crate::uring::ring::RingFd;
 use crate::uring::sys::{IORING_CQE_F_MORE, IORING_OP_OPENAT2, IoUringCqe, register_personality};
@@ -43,7 +42,7 @@ pub struct FsConfig {
     /// hits. Submitting past it fails `EBUSY` however deep the ring is.
     pub ops: u32,
     /// Sizing for the blocking-offload pool that backs `FsConn::offload` and the hybrid lister. Per ring; see
-    /// [`OffloadBounds`].
+    /// [`OffloadBounds`]. Its floor must be at least 1.
     pub offload: OffloadBounds,
 }
 
@@ -150,12 +149,11 @@ impl UringFs {
         }
         // Both offload bounds are OS threads and `floor` spawns eagerly on the reactor thread at first use, so an
         // absurd value is a thread storm inside one `offload` call. The pool normalises an inverted pair.
-        let widest = cfg.offload.floor.max(cfg.offload.ceiling);
-        if widest > MAX_OFFLOAD_THREADS {
-            return Err(crate::Error::Validation(format!(
-                "FsConfig::offload asks for {widest} worker threads; the \
-                 pool is bounded at {MAX_OFFLOAD_THREADS}"
-            )));
+        cfg.offload.check_cap("FsConfig::offload")?;
+        if cfg.offload.floor == 0 {
+            return Err(crate::Error::Validation(
+                "FsConfig::offload.floor must be at least 1".into(),
+            ));
         }
         Ok(())
     }
@@ -504,6 +502,7 @@ mod tests {
     use super::*;
     use crate::sync_fs::openat2::RawOpenHow;
     use crate::sync_fs::{OFlag, OpenHow};
+    use crate::uring::offload_pool::MAX_OFFLOAD_THREADS;
     use crate::uring::ring::Ring;
     use crate::uring::sys::{
         IORING_OP_FGETXATTR, IORING_OP_FSETXATTR, IORING_SETUP_SINGLE_ISSUER, IoUringParams, io_uring_setup,
@@ -623,6 +622,24 @@ mod tests {
                      offload spawns them on the reactor thread"
                 ),
             }
+        }
+    }
+
+    /// A floor of 0 lets a pool retire every worker, which the file pool must not do, so it is refused at
+    /// construction.
+    #[test]
+    fn an_offload_floor_of_zero_is_refused() {
+        let cold = FsConfig {
+            offload: crate::uring_fs::OffloadBounds {
+                floor: 0,
+                ..crate::uring_fs::OffloadBounds::default()
+            },
+            ..FsConfig::default()
+        };
+        match UringFs::new(cold) {
+            Err(crate::Error::Validation(_)) => {}
+            Err(e) => panic!("UringFs::new with no offload floor: {e}"),
+            Ok(_fs) => panic!("accepted a file pool that retires its last worker"),
         }
     }
 

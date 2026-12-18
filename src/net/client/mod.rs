@@ -14,7 +14,9 @@
 #![cfg_attr(
     feature = "net-client-async",
     doc = "Under `net-client-async`, [`ClientLoop`] runs a client through callbacks instead, with timers, blocking \
-           jobs on an elastic pool, and a [`LoopHandle`] through which other threads run work on the loop."
+           jobs on an elastic pool, and a [`LoopHandle`] through which other threads run work on the loop. \
+           Another loop can drive a `ClientLoop` on its own thread, through its ring's descriptor and \
+           [`ClientLoop::turn_ready`]."
 )]
 
 mod config;
@@ -34,9 +36,14 @@ pub use config::ClientConfig;
 pub use event::SockId;
 pub use event::{ConnId, ConnectOpts, Event, RequestId};
 #[cfg(feature = "net-client-async")]
-pub use event_loop::{ClientLoop, Dropped, LoopHandle, Message, Pending, Reply, Stopped, TimerId};
+pub use event_loop::{
+    ClientLoop, Dropped, JoinError, LoopHandle, LoopOptions, Message, Pending, Reply, Stopped, TimerId,
+};
 pub use tls::{ConnectDeferral, TlsConnectContext};
 
+// Named by `LoopOptions::pool`.
+#[cfg(feature = "net-client-async")]
+pub use crate::uring::offload_pool::OffloadBounds;
 // Named by the `setup_ring` -> `CredBroker::spawn` -> `with_ring` recipe.
 pub use crate::uring::personality::Personality;
 pub use crate::uring::ring::RingFd;
@@ -55,6 +62,10 @@ use tls::{HandshakeResult, TlsConnectFn};
 
 /// Kernel cap on SQ ring entries.
 const MAX_RING_ENTRIES: u32 = 32768;
+
+/// The slot of the loop's ring timer under `Op::Deadline`. `next_event_timeout` keeps slot 0 for its own deadline.
+#[cfg(feature = "net-client-async")]
+const RING_TIMER_SLOT: u32 = 1;
 
 /// Submission-queue depth for a client under `config`.
 fn ring_entries(config: &ClientConfig) -> u32 {
@@ -121,6 +132,18 @@ where
     // staging a fresh one. Two deadlines with one `user_data` must never coexist, since the stale one would end the new
     // call early with `None`.
     deadline_inflight: bool,
+    // The timespec of the loop's ring timer (`Op::Deadline` on slot `RING_TIMER_SLOT`), which an embedded loop arms
+    // for its earliest timer so that the ring fd reads ready when the timer is due. It is boxed for the reason that
+    // `deadline_pad` is. The submission copies it, and that may come after the call that staged it.
+    #[cfg(feature = "net-client-async")]
+    ring_timer_pad: Box<KernelTimespec>,
+    // When the ring timer in flight is due, or `None` while none is.
+    #[cfg(feature = "net-client-async")]
+    ring_timer: Option<std::time::Instant>,
+    // The generation in the `user_data` of the last ring timer armed. A re-arm cancels the timer it replaces, whose
+    // completion carries an older generation and so is not taken for the new one's.
+    #[cfg(feature = "net-client-async")]
+    ring_timer_gen: u32,
     // TLS begun on an open connection (`start_tls`), by slot. A closed connection's entry is removed.
     #[cfg(feature = "net-client-starttls")]
     upgrades: HashMap<u32, start_tls::Upgrade>,
@@ -196,6 +219,12 @@ where
             cfg: config,
             deadline_pad: Box::new(KernelTimespec::default()),
             deadline_inflight: false,
+            #[cfg(feature = "net-client-async")]
+            ring_timer_pad: Box::new(KernelTimespec::default()),
+            #[cfg(feature = "net-client-async")]
+            ring_timer: None,
+            #[cfg(feature = "net-client-async")]
+            ring_timer_gen: 0,
             #[cfg(feature = "net-client-starttls")]
             upgrades: HashMap::new(),
             #[cfg(feature = "net-client-starttls")]
@@ -234,16 +263,18 @@ where
     }
 
     /// A wake poke was heard (a handshake worker handed back an outcome): drain the outcomes, then re-arm the wake READ
-    /// if any handshake is still parked (else leave it disarmed - the just-completed READ is not renewed).
+    /// if any handshake is still parked (else leave it disarmed - the just-completed READ is not renewed). A loop that
+    /// other threads wake re-arms before the drain, which runs the framer, so a drain that fails or panics leaves the
+    /// READ in flight.
     pub(super) fn on_wake(&mut self) -> crate::errno::Result<()> {
         self.wake_armed = false;
-        self.drain_handshake_outcomes()?;
-        let keep = self.parked_handshakes > 0;
         #[cfg(feature = "net-client-async")]
-        let keep = keep || self.wake_pinned;
-        if keep {
-            self.core.arm_wake()?;
-            self.wake_armed = true;
+        if self.wake_pinned {
+            self.ensure_wake_armed()?;
+        }
+        self.drain_handshake_outcomes()?;
+        if self.parked_handshakes > 0 {
+            self.ensure_wake_armed()?;
         }
         Ok(())
     }
@@ -253,6 +284,51 @@ where
     pub(super) fn pin_wake(&mut self) -> crate::errno::Result<()> {
         self.wake_pinned = true;
         self.ensure_wake_armed()
+    }
+
+    /// Arm a `TIMEOUT` that completes at `due`, only so that the ring fd reads ready then, for a loop that a host
+    /// drives by polling it. It cancels the one in flight, so the kernel holds one at most. Each counts as in flight
+    /// until it completes, and teardown cancels it.
+    #[cfg(feature = "net-client-async")]
+    pub(super) fn arm_ring_timer(&mut self, due: std::time::Instant) -> crate::errno::Result<()> {
+        use crate::net::core::conn::pack;
+        self.cancel_ring_timer()?;
+        self.ring_timer_gen = self.ring_timer_gen.wrapping_add(1);
+        *self.ring_timer_pad = connect::ts_of(due.saturating_duration_since(std::time::Instant::now()));
+        let ts_ptr = std::ptr::addr_of!(*self.ring_timer_pad) as u64;
+        self.core
+            .stage(pack(Op::Deadline, RING_TIMER_SLOT, self.ring_timer_gen), move |sqe| {
+                sqe.opcode = IORING_OP_TIMEOUT;
+                sqe.addr = ts_ptr;
+                sqe.len = 1; // exactly one timespec, per the kernel
+            })?;
+        self.ring_timer = Some(due);
+        Ok(())
+    }
+
+    /// Cancel the ring timer in flight, if there is one. The canceled timer still completes, so the ring fd reads
+    /// ready once more.
+    #[cfg(feature = "net-client-async")]
+    pub(super) fn cancel_ring_timer(&mut self) -> crate::errno::Result<()> {
+        use crate::net::core::conn::pack;
+        if self.ring_timer.is_some() {
+            self.core
+                .cancel_op(pack(Op::Deadline, RING_TIMER_SLOT, self.ring_timer_gen))?;
+            self.ring_timer = None;
+        }
+        Ok(())
+    }
+
+    /// When the ring timer in flight is due, or `None` while none is.
+    #[cfg(feature = "net-client-async")]
+    pub(super) fn ring_timer(&self) -> Option<std::time::Instant> {
+        self.ring_timer
+    }
+
+    /// The ring fd, for a host loop that polls it.
+    #[cfg(feature = "net-client-async")]
+    pub(super) fn ring_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        self.core.engine.ring.as_fd()
     }
 
     /// Whether `conn` is still an open, serving connection (not closed, stale, or still connecting).
@@ -329,6 +405,13 @@ where
             Some(Op::Sweep) => self.core.on_sweep()?,
             // Its cancel of the linked op does the work.
             Some(Op::LinkTimeout) => {}
+            // The loop's ring timer, which only wakes the ring.
+            #[cfg(feature = "net-client-async")]
+            Some(Op::Deadline) if slot == RING_TIMER_SLOT => {
+                if generation == self.ring_timer_gen {
+                    self.ring_timer = None;
+                }
+            }
             // `next_event_timeout` reaps its own deadline, so one reaching here is the stray of a call that unwound.
             // Consuming it retires the flag, or the next call would wait for a completion already reaped.
             Some(Op::Deadline) => self.deadline_inflight = false,

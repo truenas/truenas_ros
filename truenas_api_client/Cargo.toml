@@ -29,10 +29,23 @@ serde = { version = "1", default-features = false, features = [
 ] }
 serde_json = { version = "1", features = ["raw_value"] }
 
+[features]
+# The driver that runs this client's sessions on a `truenas_ros` `ClientLoop`
+# (`on_loop`), beside whatever other protocols the loop carries, with
+# callbacks and a cross-thread handle in place of the pump.
+loop = ["truenas_ros/net-client-async"]
+
 [dev-dependencies]
 # The mock middlewared's integration tests classify an io_uring setup
 # errno for the environment-skip discipline; no runtime code links libc.
 libc = "0.2.155"
+# The server example serves HTTP on the reactor and turns the API loop from
+# one of its readers.
+truenas_ros = { path = "..", features = ["http", "net-server-readers"] }
+
+[[example]]
+name = "server_callbacks"
+required-features = ["loop"]
 
 [workspace]
 members = ["."]

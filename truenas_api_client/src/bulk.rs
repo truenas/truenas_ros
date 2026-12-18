@@ -5,7 +5,7 @@
 //! background work costs one request per method per tick rather than one per item.
 //!
 //! This is the sans-io storage and chunk builder for one session, since `core.bulk` runs its items under the calling
-//! session's credentials. The tick clock, the flush and the per-item fan-out live in the driver.
+//! session's credentials. The tick clock, the flush and the per-item fan-out live in `ApiCore`.
 
 use crate::error::ApiError;
 use crate::{__json, BulkTicket};

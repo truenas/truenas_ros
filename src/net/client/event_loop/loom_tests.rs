@@ -66,7 +66,7 @@ fn loom_submitted_work_is_never_lost() {
             match shared.wake.park() {
                 Park::Block => {
                     shared.wake.drain();
-                    shared.wake.unpark();
+                    shared.wake.unpark_awake();
                 }
                 Park::Drain => {}
             }
@@ -130,6 +130,25 @@ fn loom_a_dropped_reply_answers_dropped() {
         let dropper = loom::thread::spawn(move || drop(reply));
         assert_eq!(pending.wait(), Err(Dropped));
         dropper.join().unwrap();
+    });
+}
+
+/// An answer that the caller drops untaken reaches the reclaim once, whether the drop comes before the answer or after
+/// it. A drop that lets an answer it holds go with it, or a send that stores an answer for a caller who has gone, loses
+/// what the answer holds open.
+#[test]
+fn loom_an_untaken_answer_is_reclaimed_once() {
+    bounded_model(|| {
+        let (reply, pending) = pair::<u64>();
+        let reclaimed = Arc::new(AtomicU64::new(0));
+        let seen = Arc::clone(&reclaimed);
+        let pending = pending.reclaim_with(move |value| {
+            seen.fetch_add(value, crate::sync::atomic::Ordering::SeqCst);
+        });
+        let sender = loom::thread::spawn(move || reply.send(7));
+        drop(pending);
+        sender.join().unwrap();
+        assert_eq!(reclaimed.load(crate::sync::atomic::Ordering::SeqCst), 7);
     });
 }
 

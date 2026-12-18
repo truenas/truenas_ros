@@ -567,6 +567,14 @@ impl Ring {
         self.fd.as_raw_fd()
     }
 
+    /// The ring fd, which polls readable while completions are waiting (`io_uring_poll` in `io_uring/io_uring.c`), for
+    /// a host loop that drives this ring's owner.
+    #[cfg(feature = "net-client-async")]
+    pub(crate) fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        use std::os::fd::AsFd;
+        self.fd.as_fd()
+    }
+
     /// Bound the io-wq workers for bounded work of this ring's tasks to `bounded`, 0 leaving it as it is, and give back
     /// the bounds held before ([`register_iowq_max_workers`]).
     #[cfg(feature = "net-server")]
@@ -708,8 +716,8 @@ impl Ring {
             match io_uring_enter(self.raw_fd(), self.to_submit, 0, 0) {
                 Ok(0) => break,
                 Ok(n) => self.to_submit -= n,
-                // CQ full / temporarily unavailable: leave the rest staged;
-                // the caller reaps to free space and retries.
+                // The kernel took none of them for want of memory to allocate a request (`io_submit_sqes`,
+                // `io_uring/io_uring.c`). They stay staged for the next submit.
                 Err(Errno::EBUSY | Errno::EAGAIN) => break,
                 Err(e) => return Err(e),
             }
@@ -787,7 +795,7 @@ impl Ring {
     }
 
     /// How many SQEs are staged and not yet submitted.
-    #[cfg(all(test, not(loom)))]
+    #[cfg(any(test, feature = "net-client-async"))]
     pub(crate) fn staged_count(&self) -> u32 {
         self.to_submit
     }

@@ -63,9 +63,9 @@ poll loop), so no handler is ever installed and the reactors never see one.
 `full` is the default set plus the net roles, `http`, `secrets`, and
 `signal`. It never includes `uring-fs`, which needs a credential broker
 forked before the daemon starts threads and so has to be chosen deliberately.
-Nor does it include `net-client-starttls`, `net-client-udp` or
-`net-client-async`, so a reactor carries their paths only where a consumer
-asks for them.
+Nor does it include `net-client-starttls`, `net-client-udp`,
+`net-client-async` or `net-server-readers`, so a reactor carries their
+paths only where a consumer asks for them.
 
 `uring-fs` covers opens, vectored positional I/O (`preadv2` / `pwritev2`),
 a positional read into the spare room of one buffer (`pread_spare`), sync,

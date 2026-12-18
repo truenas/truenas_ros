@@ -3,16 +3,21 @@
 //! `send`, `request` and `next_event`.
 
 use super::Client;
+use super::config::MAX_POOL;
 use super::connect::ts_of;
 use super::event::{ConnId, Event, RequestId};
 use crate::errno;
-use crate::net::core::conn::{Op, pack, unpack};
+use crate::net::core::conn::{Op, pack};
 use crate::net::core::protocol::{Body, CloseReason, Framing};
 use crate::net::core::reactor::{Enacted, Gate, RecvStep, SendStep};
 use crate::uring::sys::*;
 use std::collections::VecDeque;
 use std::io;
 use std::time::Duration;
+
+/// The slot of `next_event_timeout`'s cancel under `Op::Cancel`. No connection has it, since a pool holds at most
+/// `MAX_POOL` connections, so no other cancel completes under the same `user_data`.
+const DEADLINE_CANCEL_SLOT: u32 = MAX_POOL;
 
 impl<U, F> Client<U, F>
 where
@@ -30,12 +35,22 @@ where
                 Gate::Stop => return Ok(()),
                 Gate::Proceed => {}
             }
-            let verdict = {
+            let framed = {
                 // `self.core.table` and `self.framer` are disjoint fields, so the framer can run while the connection
                 // is borrowed.
                 let conn = self.core.table.conn_mut(slot);
                 let (buf, state) = conn.frame_parts();
-                (self.framer)(buf, state)
+                let framer = &mut self.framer;
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| framer(buf, state)))
+            };
+            // A framer that panics leaves its connection with no read in flight. It is closed before the panic goes
+            // on, so that its requests and its close are still answered.
+            let verdict = match framed {
+                Ok(verdict) => verdict,
+                Err(panic) => {
+                    let _ = self.core.close_conn(slot, generation, CloseReason::Malformed);
+                    std::panic::resume_unwind(panic);
+                }
             };
             match self.core.enact_frame_step(slot, generation, verdict)? {
                 Enacted::Done => return Ok(()),
@@ -296,8 +311,9 @@ where
             self.core.engine.ring.submit_and_wait(1)?;
             self.core.tick_clock();
             while let Some(cqe) = self.core.engine.ring.reap() {
-                let (op, _, _) = unpack(cqe.user_data);
-                if matches!(op, Some(Op::Deadline)) {
+                // This call's own deadline only, by its whole `user_data`, since another `Op::Deadline` slot is a timer
+                // of its own.
+                if cqe.user_data == deadline_ud {
                     // Not multishot - count it off exactly as `dispatch` would.
                     self.core.engine.inflight = self.core.engine.inflight.saturating_sub(1);
                     fired = true;
@@ -325,7 +341,8 @@ where
     /// rewrite and `inflight` stays exact. Other completions reaped meanwhile are dispatched. A cancel completing
     /// `-ENOENT` matched nothing, so no `Op::Deadline` completion is owed.
     fn cancel_and_reap_deadline(&mut self, deadline_ud: u64) -> errno::Result<()> {
-        self.core.stage(pack(Op::Cancel, 0, 0), move |sqe| {
+        let cancel_ud = pack(Op::Cancel, DEADLINE_CANCEL_SLOT, 0);
+        self.core.stage(cancel_ud, move |sqe| {
             sqe.opcode = IORING_OP_ASYNC_CANCEL;
             sqe.fd = -1;
             sqe.addr = deadline_ud;
@@ -335,14 +352,14 @@ where
             self.core.tick_clock();
             let mut done = false;
             while let Some(cqe) = self.core.engine.ring.reap() {
-                let (op, _, _) = unpack(cqe.user_data);
-                if matches!(op, Some(Op::Deadline)) {
+                // By the whole `user_data`, since the loop's ring timer is an `Op::Deadline` too.
+                if cqe.user_data == deadline_ud {
                     // `-ECANCELED`, or `-ETIME` if it fired concurrently.
                     self.core.engine.inflight = self.core.engine.inflight.saturating_sub(1);
                     done = true;
                 } else {
                     // `-ENOENT` on the cancel means it found no target, so the deadline is gone.
-                    let gone = matches!(op, Some(Op::Cancel)) && cqe.res == -libc::ENOENT;
+                    let gone = cqe.user_data == cancel_ud && cqe.res == -libc::ENOENT;
                     self.dispatch(cqe)?;
                     done |= gone;
                 }

@@ -247,7 +247,7 @@ impl<U> Reactor<U> {
     }
 
     /// Cancel the op whose `user_data` is `target`.
-    fn cancel_op(&mut self, target: u64) -> errno::Result<()> {
+    pub(crate) fn cancel_op(&mut self, target: u64) -> errno::Result<()> {
         self.stage(pack(Op::Cancel, 0, 0), move |sqe| {
             sqe.opcode = IORING_OP_ASYNC_CANCEL;
             sqe.fd = -1;
