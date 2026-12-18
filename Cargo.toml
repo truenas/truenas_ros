@@ -161,6 +161,12 @@ net-client-udp = ["net-client"]
 # await or block for its answer. Opt-in and kept out of `full` like the other
 # client extensions.
 net-client-async = ["net-client"]
+# Descriptors the server watches on its own ring (`Server::add_reader`), each
+# running a callback when it reads ready, so that another loop, such as a client
+# loop driven through `ClientLoop::turn_ready`, runs on the server's thread.
+# Opt-in and kept out of `full`, so a server that does not ask for it routes no
+# reader completions.
+net-server-readers = ["net-server"]
 # HTTP/1.1 codec over the `net::server` protocol seam (`src/http`): a framer
 # + request/response vocabulary, not a server — the reactor stays in charge.
 # Head tokenizing is `httparse`; framing, 100-continue, keep-alive,

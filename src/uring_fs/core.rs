@@ -287,9 +287,9 @@ mod armed {
     /// profile, since it runs inside dispatch on consumer input. `chain`/`walk` steps run on a fresh facade that
     /// watches no frame, so their shares stay real and a mid-chain refusal keeps its errno.
     ///
-    /// Which share answers the frame is the slot's rule (`SlotState::Refused`, `task.rs`). A share's refusal parks
-    /// provisionally and the submission carrying the frame's callback owns the outcome, so no refusal discards a real
-    /// completion still in flight.
+    /// Which share answers the frame is the slot's rule (`SlotState::Refused`, `uring/task.rs`). A share's refusal
+    /// parks provisionally and the submission carrying the frame's callback owns the outcome, so no refusal discards a
+    /// real completion still in flight.
     pub(super) fn arm(conn: &mut FsConn<'_>) -> Armed {
         if conn.frame_watching
             && let Some(sink) = &conn.fail_sink

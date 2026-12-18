@@ -53,5 +53,7 @@ pub(crate) mod probe;
 pub(crate) mod ring;
 pub(crate) mod slots;
 pub(crate) mod sys;
+#[cfg(any(feature = "uring-fs", feature = "net-client-async"))]
+pub(crate) mod task;
 pub(crate) mod user_data;
 pub(crate) mod wake;

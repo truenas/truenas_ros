@@ -296,8 +296,9 @@ where
             self.core.engine.ring.submit_and_wait(1)?;
             self.core.tick_clock();
             while let Some(cqe) = self.core.engine.ring.reap() {
-                let (op, _, _) = unpack(cqe.user_data);
-                if matches!(op, Some(Op::Deadline)) {
+                // This call's own deadline only, by its whole `user_data`, since another `Op::Deadline` slot is a timer
+                // of its own.
+                if cqe.user_data == deadline_ud {
                     // Not multishot - count it off exactly as `dispatch` would.
                     self.core.engine.inflight = self.core.engine.inflight.saturating_sub(1);
                     fired = true;

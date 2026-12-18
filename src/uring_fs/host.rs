@@ -43,7 +43,7 @@ pub struct FsConfig {
     /// hits. Submitting past it fails `EBUSY` however deep the ring is.
     pub ops: u32,
     /// Sizing for the blocking-offload pool that backs `FsConn::offload` and the hybrid lister. Per ring; see
-    /// [`OffloadBounds`].
+    /// [`OffloadBounds`]. Its floor must be at least 1.
     pub offload: OffloadBounds,
 }
 
@@ -156,6 +156,11 @@ impl UringFs {
                 "FsConfig::offload asks for {widest} worker threads; the \
                  pool is bounded at {MAX_OFFLOAD_THREADS}"
             )));
+        }
+        if cfg.offload.floor == 0 {
+            return Err(crate::Error::Validation(
+                "FsConfig::offload.floor must be at least 1".into(),
+            ));
         }
         Ok(())
     }
@@ -623,6 +628,24 @@ mod tests {
                      offload spawns them on the reactor thread"
                 ),
             }
+        }
+    }
+
+    /// A floor of 0 lets a pool retire every worker, which the file pool must not do, so it is refused at
+    /// construction.
+    #[test]
+    fn an_offload_floor_of_zero_is_refused() {
+        let cold = FsConfig {
+            offload: crate::uring_fs::OffloadBounds {
+                floor: 0,
+                ..crate::uring_fs::OffloadBounds::default()
+            },
+            ..FsConfig::default()
+        };
+        match UringFs::new(cold) {
+            Err(crate::Error::Validation(_)) => {}
+            Err(e) => panic!("UringFs::new with no offload floor: {e}"),
+            Ok(_fs) => panic!("accepted a file pool that retires its last worker"),
         }
     }
 
