@@ -88,7 +88,8 @@ impl FsCore {
 
     /// Queue `job` on the write lane, once [`Self::write_ready`] has said it may.
     pub(super) fn submit_write(&mut self, job: Job) {
-        // A lane that had a thread keeps its floor, so the job is never handed back here.
+        // `WRITE_FLOOR` and `ServerConfig::validate` keep the lane's floor at 1 or more. A lane that had a thread keeps
+        // its floor, so the job is never handed back here.
         let _ = self.write.try_enqueue(job);
         self.pending_writes += 1;
     }

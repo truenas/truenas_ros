@@ -83,6 +83,20 @@ fn new_loop() -> Option<ClientLoop<(), Frame>> {
     }
 }
 
+/// Whether the ring of `event_loop` reads ready within `wait`, as a host polling it would see.
+fn readable_within(event_loop: &ClientLoop<(), Frame>, wait: Duration) -> bool {
+    use std::os::fd::{AsFd, AsRawFd};
+    let mut polled = libc::pollfd {
+        fd: event_loop.as_fd().as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: `polled` is one valid `pollfd`, and the call reads only that many.
+    let n = unsafe { libc::poll(&mut polled, 1, wait.as_millis() as libc::c_int) };
+    assert!(n >= 0, "poll: {}", io::Error::last_os_error());
+    n > 0
+}
+
 /// The errno a turn was refused with, or `None` for a turn that ran.
 fn refusal(turned: crate::Result<()>) -> Option<Errno> {
     match turned {
@@ -155,27 +169,71 @@ fn a_dropped_sleep_leaves_no_timer_armed() {
     assert!(event_loop.timers.is_empty(), "a dropped sleep left its timer set");
 }
 
-/// A loop driven only by `turn_ready` leaves a ring timer armed for its earliest timer, so a host that polls the ring
-/// wakes for it, and arms no second one while that one is in flight. This catches a timer that only bounds a wait the
-/// embedded loop never makes.
+/// A loop driven only by `turn_ready` keeps one ring timer armed for its earliest timer, so a host that polls the ring
+/// wakes for it. An earlier timer replaces the one in flight, and the ring stays quiet once a turn has reaped what the
+/// replacement cancelled. This catches a timer that only bounds a wait the embedded loop never makes, a replaced ring
+/// timer left in the kernel, and a cancelled one taken for one that fired, which re-arms without end.
 #[test]
 fn turn_ready_arms_a_ring_timer_for_the_earliest_timer() {
     let Some(mut event_loop) = new_loop() else {
         return;
     };
     event_loop.turn_ready().expect("an idle turn");
-    assert_eq!(event_loop.ring_timer, None, "an idle loop armed a ring timer");
+    assert_eq!(event_loop.client.ring_timer(), None, "an idle loop armed a ring timer");
     event_loop.timer(Duration::from_secs(3600), |_| ());
     event_loop.turn_ready().expect("a turn with a timer set");
-    let armed = event_loop.ring_timer.expect("no ring timer for the timer");
+    let armed = event_loop.client.ring_timer().expect("no ring timer for the timer");
+    let settled = event_loop.client.core.engine.inflight;
     event_loop.timer(Duration::from_secs(7200), |_| ());
     event_loop.turn_ready().expect("a turn with a later timer set");
-    assert_eq!(event_loop.ring_timer, Some(armed), "a later timer moved the ring timer");
-    event_loop.timer(Duration::from_secs(60), |_| ());
-    event_loop.turn_ready().expect("a turn with an earlier timer set");
+    assert_eq!(
+        event_loop.client.ring_timer(),
+        Some(armed),
+        "a later timer moved the ring timer"
+    );
+    for i in 1..=40 {
+        event_loop.timer(Duration::from_secs(3600 - 60 * i), |_| ());
+        event_loop.turn_ready().expect("a turn with an earlier timer set");
+    }
     assert!(
-        event_loop.ring_timer.is_some_and(|at| at < armed),
+        event_loop.client.ring_timer().is_some_and(|at| at < armed),
         "an earlier timer did not arm an earlier ring timer"
+    );
+    event_loop.turn_ready().expect("a turn that reaps the last replacement");
+    assert_eq!(
+        event_loop.client.core.engine.inflight, settled,
+        "40 earlier timers left more ops in flight than one did"
+    );
+    assert!(
+        !readable_within(&event_loop, Duration::from_millis(50)),
+        "the ring read ready with no timer due"
+    );
+}
+
+/// A ring timer that fires inside `turn` leaves none armed, so a later `flush` arms one for the next timer. This
+/// catches a fired ring timer that only `turn_ready` spends, after which every deadline looks covered and a host that
+/// waits on the ring never wakes for a timer.
+#[test]
+fn a_ring_timer_fired_in_a_turn_lets_a_later_flush_arm() {
+    let Some(mut event_loop) = new_loop() else {
+        return;
+    };
+    event_loop.timer(Duration::from_millis(20), |_| ());
+    event_loop.flush().expect("a flush that arms a ring timer");
+    assert!(
+        event_loop.client.ring_timer().is_some(),
+        "the flush armed no ring timer"
+    );
+    let give_up = Instant::now() + PATIENCE;
+    while event_loop.client.ring_timer().is_some() {
+        assert!(Instant::now() < give_up, "the ring timer never fired in a turn");
+        event_loop.turn(Some(Duration::from_millis(10))).expect("a turn");
+    }
+    event_loop.timer(Duration::from_secs(3600), |_| ());
+    event_loop.flush().expect("a flush after the ring timer fired");
+    assert!(
+        event_loop.client.ring_timer().is_some(),
+        "the flush after a fired ring timer armed none"
     );
 }
 

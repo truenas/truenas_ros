@@ -17,13 +17,15 @@
 //! - **An operation never runs a callback before it returns**, so its caller may hold a borrow that the callback also
 //!   takes. A refusal returns `Err`, and an answer that the operation causes at once runs from a timer of no delay.
 //! - **No callback runs while the driver is borrowed.** Each callback is taken out of the driver before it runs.
+//! - **A callback that panics loses nothing else.** The panic goes on to the host, a handler goes back to its session
+//!   or subscription, and the answers still queued run in a later turn.
 //! - **No timer is armed while nothing is in flight.** A session has one timer at its next deadline while it has one,
 //!   an open has one until it is answered, and the bulk tick runs while items are queued.
 
 mod fut;
 mod handle;
 
-pub use fut::ApiFuture;
+pub use fut::{ApiFuture, OpenFuture};
 pub use handle::ApiHandle;
 
 // What a host names to build and run a loop, so that a consumer of this client alone need not import `truenas_ros`.
@@ -44,6 +46,7 @@ use serde::Serialize;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::io;
+use std::panic::{self, AssertUnwindSafe};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 use truenas_ros::Errno;
@@ -652,7 +655,8 @@ where
         }
     }
 
-    /// Deliver every event in `out`, one at a time, with the driver free while each callback runs.
+    /// Deliver every event in `out`, one at a time, with the driver free while each callback runs. A callback that
+    /// panics leaves the rest to a timer of no delay.
     fn drain(lp: &mut ClientLoop<U, F>) {
         let Some(rc) = shared(lp) else {
             return;
@@ -665,7 +669,12 @@ where
                 };
                 d.route(lp, event)
             };
-            routed.run(lp, &rc);
+            if let Err(panic) = panic::catch_unwind(AssertUnwindSafe(|| routed.run(lp, &rc))) {
+                if let Ok(mut d) = rc.try_borrow_mut() {
+                    d.schedule_drain(lp);
+                }
+                panic::resume_unwind(panic);
+            }
         }
     }
 
@@ -806,7 +815,8 @@ where
     F: FnMut(&[u8], &mut U) -> Framing + 'static,
 {
     /// Run the callback with the driver free, and give a handler back to the driver unless the callback replaced it or
-    /// its session or subscription ended meanwhile.
+    /// its session or subscription ended meanwhile. A handler goes back when it panics too. Every handler of an update
+    /// hears it before the first panic goes on.
     fn run(self, lp: &mut ClientLoop<U, F>, rc: &Shared<U, F>) {
         let Routed { run, slot, subs } = self;
         drop(slot);
@@ -821,24 +831,35 @@ where
             Delivery::Unsubscribed(done, result) => done(lp, result),
             Delivery::Closed(done, reason) => done(lp, reason),
             Delivery::Event(conn, mut handler, event) => {
-                handler(lp, event);
+                let ran = panic::catch_unwind(AssertUnwindSafe(|| handler(lp, event)));
                 let spare = match rc.borrow_mut().sessions.get_mut(&conn) {
                     Some(slot) if slot.on_event.is_none() => slot.on_event.replace(handler),
                     _ => Some(handler),
                 };
                 drop(spare);
+                if let Err(panic) = ran {
+                    panic::resume_unwind(panic);
+                }
             }
             Delivery::Updates(handlers, update) => {
                 let mut update = Some(update);
                 let last = handlers.len() - 1;
+                let mut first_panic = None;
                 for (i, (call, mut handler)) in handlers.into_iter().enumerate() {
                     let this = if i == last { update.take() } else { update.clone() };
-                    handler(lp, this.expect("the last handler takes the update"));
+                    let this = this.expect("the last handler takes the update");
+                    let ran = panic::catch_unwind(AssertUnwindSafe(|| handler(lp, this)));
                     let spare = match rc.borrow_mut().subs.iter_mut().find(|s| s.call == call) {
                         Some(sub) if sub.on_update.is_none() => sub.on_update.replace(handler),
                         _ => Some(handler),
                     };
                     drop(spare);
+                    if let Err(panic) = ran {
+                        first_panic.get_or_insert(panic);
+                    }
+                }
+                if let Some(panic) = first_panic {
+                    panic::resume_unwind(panic);
                 }
             }
         }
@@ -871,7 +892,7 @@ pub trait ApiLoopExt: sealed::Sealed {
     ) -> Result<SessionId, ApiError>;
 
     /// [`api_open`](Self::api_open) as a future, which resolves with a refusal at once.
-    fn api_open_fut(&mut self, opts: SessionOpts) -> ApiFuture<SessionId>;
+    fn api_open_fut(&mut self, opts: SessionOpts) -> OpenFuture;
 
     /// Call `method` on `session` and run `done` once with the result, or with why there is none. `params` must
     /// serialize to a JSON Array ([`params!`](crate::params) builds one). Calls past the session's concurrency budget
@@ -1003,11 +1024,11 @@ where
         Driver::open(self, opts, Box::new(done)).map_err(|(e, _)| e)
     }
 
-    fn api_open_fut(&mut self, opts: SessionOpts) -> ApiFuture<SessionId> {
+    fn api_open_fut(&mut self, opts: SessionOpts) -> OpenFuture {
         let (settle, settled) = oneshot();
         match self.api_open(opts, move |_, result| settle.settle(result)) {
-            Ok(_) => ApiFuture::waiting(settled),
-            Err(e) => ApiFuture::refused(e),
+            Ok(session) => OpenFuture::waiting(session, settled),
+            Err(e) => OpenFuture::refused(e),
         }
     }
 

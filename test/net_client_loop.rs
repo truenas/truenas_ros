@@ -421,6 +421,46 @@ fn messages_reach_their_handler() {
     });
 }
 
+/// A message handler that panics stays installed, so the next message on its connection reaches it once the host has
+/// caught the panic and runs the loop again. This catches a handler dropped in the unwind, which leaves the connection
+/// open with nobody to hear it.
+#[test]
+fn a_message_handler_that_panics_stays_installed() {
+    with_server(echo, |addr| {
+        let Some(mut event_loop) = new_loop(ClientConfig {
+            match_replies: false,
+            ..ClientConfig::default()
+        }) else {
+            return;
+        };
+        let _watchdog = watchdog(&mut event_loop);
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let log = Rc::clone(&seen);
+        event_loop
+            .connect(
+                ServerAddr::Tcp(addr),
+                ConnectOpts::default(),
+                (),
+                move |event_loop, up| {
+                    let conn = up.expect("connected");
+                    event_loop.on_message(conn, move |event_loop, message| {
+                        let body = message.body.to_vec();
+                        assert_ne!(body, b"one", "the handler panics on its first message");
+                        log.borrow_mut().push(body);
+                        event_loop.stop();
+                    });
+                    event_loop.send(conn, frame(b"one")).unwrap();
+                    event_loop.send(conn, frame(b"two")).unwrap();
+                },
+            )
+            .unwrap();
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| event_loop.run()));
+        assert!(unwound.is_err(), "the handler's panic did not reach the host");
+        event_loop.run().unwrap();
+        assert_eq!(*seen.borrow(), [b"two".to_vec()]);
+    });
+}
+
 /// Timers fire in the order of their deadlines, wake a loop that has nothing else to wait for, and a cancelled one
 /// does not fire. This catches a loop that waits past its next timer, timers fired out of order, and a cancel that does
 /// not hold.

@@ -139,9 +139,13 @@ where
     // is: the submission copies it, and that may come after the call that staged it.
     #[cfg(feature = "net-client-async")]
     ring_timer_pad: Box<KernelTimespec>,
-    // Whether a ring timer completed since the loop last asked.
+    // When the ring timer in flight is due, or `None` while none is.
     #[cfg(feature = "net-client-async")]
-    ring_timer_fired: bool,
+    ring_timer: Option<std::time::Instant>,
+    // The generation in the `user_data` of the last ring timer armed. A re-arm cancels the timer it replaces, whose
+    // completion carries an older generation and so is not taken for the new one's.
+    #[cfg(feature = "net-client-async")]
+    ring_timer_gen: u32,
     // TLS begun on an open connection (`start_tls`), by slot. A closed connection's entry is removed.
     #[cfg(feature = "net-client-starttls")]
     upgrades: HashMap<u32, start_tls::Upgrade>,
@@ -220,7 +224,9 @@ where
             #[cfg(feature = "net-client-async")]
             ring_timer_pad: Box::new(KernelTimespec::default()),
             #[cfg(feature = "net-client-async")]
-            ring_timer_fired: false,
+            ring_timer: None,
+            #[cfg(feature = "net-client-async")]
+            ring_timer_gen: 0,
             #[cfg(feature = "net-client-starttls")]
             upgrades: HashMap::new(),
             #[cfg(feature = "net-client-starttls")]
@@ -280,26 +286,38 @@ where
         self.ensure_wake_armed()
     }
 
-    /// Arm a `TIMEOUT` that completes after `after`, only so that the ring fd reads ready then, for a loop that a host
-    /// drives by polling it. It counts as in flight until it completes, and teardown cancels it.
+    /// Arm a `TIMEOUT` that completes at `due`, only so that the ring fd reads ready then, for a loop that a host drives
+    /// by polling it. It cancels the one in flight, so the kernel holds one at most. Each counts as in flight until it
+    /// completes, and teardown cancels it.
     #[cfg(feature = "net-client-async")]
-    pub(super) fn arm_ring_timer(&mut self, after: std::time::Duration) -> crate::errno::Result<()> {
-        *self.ring_timer_pad = connect::ts_of(after);
+    pub(super) fn arm_ring_timer(&mut self, due: std::time::Instant) -> crate::errno::Result<()> {
+        use crate::net::core::conn::pack;
+        if self.ring_timer.is_some() {
+            let armed = pack(Op::Deadline, RING_TIMER_SLOT, self.ring_timer_gen);
+            self.core.stage(pack(Op::Cancel, 0, 0), move |sqe| {
+                sqe.opcode = IORING_OP_ASYNC_CANCEL;
+                sqe.fd = -1;
+                sqe.addr = armed;
+            })?;
+            self.ring_timer = None;
+        }
+        self.ring_timer_gen = self.ring_timer_gen.wrapping_add(1);
+        *self.ring_timer_pad = connect::ts_of(due.saturating_duration_since(std::time::Instant::now()));
         let ts_ptr = std::ptr::addr_of!(*self.ring_timer_pad) as u64;
-        self.core.stage(
-            crate::net::core::conn::pack(Op::Deadline, RING_TIMER_SLOT, 0),
-            move |sqe| {
+        self.core
+            .stage(pack(Op::Deadline, RING_TIMER_SLOT, self.ring_timer_gen), move |sqe| {
                 sqe.opcode = IORING_OP_TIMEOUT;
                 sqe.addr = ts_ptr;
                 sqe.len = 1; // exactly one timespec, per the kernel
-            },
-        )
+            })?;
+        self.ring_timer = Some(due);
+        Ok(())
     }
 
-    /// Whether a ring timer completed since the last call.
+    /// When the ring timer in flight is due, or `None` while none is.
     #[cfg(feature = "net-client-async")]
-    pub(super) fn take_ring_timer_fired(&mut self) -> bool {
-        std::mem::take(&mut self.ring_timer_fired)
+    pub(super) fn ring_timer(&self) -> Option<std::time::Instant> {
+        self.ring_timer
     }
 
     /// The ring fd, for a host loop that polls it.
@@ -384,7 +402,11 @@ where
             Some(Op::LinkTimeout) => {}
             // The loop's ring timer, which only wakes the ring.
             #[cfg(feature = "net-client-async")]
-            Some(Op::Deadline) if slot == RING_TIMER_SLOT => self.ring_timer_fired = true,
+            Some(Op::Deadline) if slot == RING_TIMER_SLOT => {
+                if generation == self.ring_timer_gen {
+                    self.ring_timer = None;
+                }
+            }
             // `next_event_timeout` reaps its own deadline, so one reaching here is the stray of a call that unwound.
             // Consuming it retires the flag, or the next call would wait for a completion already reaped.
             Some(Op::Deadline) => self.deadline_inflight = false,

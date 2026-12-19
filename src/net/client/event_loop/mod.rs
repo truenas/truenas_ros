@@ -161,9 +161,6 @@ where
     /// Set while a turn runs, so that [`turn`](Self::turn), [`turn_ready`](Self::turn_ready) and [`run`](Self::run)
     /// can refuse to run inside one.
     in_turn: Rc<Cell<bool>>,
-    /// The deadline of the ring timer that [`turn_ready`](Self::turn_ready) armed for the earliest timer, while it is
-    /// in flight, so that a host polling the ring wakes for it.
-    ring_timer: Option<Instant>,
 }
 
 /// A `Send` and `Sync` handle to a [`ClientLoop`], which runs work on the loop thread. Cloning it is cheap.
@@ -301,7 +298,6 @@ where
             shared,
             abandoned: Rc::new(RefCell::new(Vec::new())),
             in_turn: Rc::new(Cell::new(false)),
-            ring_timer: None,
         })
     }
 
@@ -677,8 +673,9 @@ where
         }
     }
 
-    /// Run the message handler of `conn`, which goes back unless the call replaced it or the connection went. A message
-    /// with no handler reaches nobody who could scrub it, so it is scrubbed here where the client scrubs.
+    /// Run the message handler of `conn`, which goes back unless the call replaced it or the connection went. It goes
+    /// back when it panics too, so the connection is not left open with nobody to hear it. A message with no handler
+    /// reaches nobody who could scrub it, so it is scrubbed here where the client scrubs.
     fn deliver_message(&mut self, conn: ConnId, mut message: Message) {
         let Some(mut handler) = self.messages.remove(&conn) else {
             if self.client.cfg.scrub_buffers {
@@ -687,21 +684,28 @@ where
             }
             return;
         };
-        handler(self, message);
+        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handler(self, message)));
         if self.client.is_open(conn) {
             self.messages.entry(conn).or_insert(handler);
         }
+        if let Err(panic) = ran {
+            std::panic::resume_unwind(panic);
+        }
     }
 
-    /// Run the handler of `sock`, which goes back unless the call replaced it or closed the socket.
+    /// Run the handler of `sock`, which goes back unless the call replaced it or closed the socket. It goes back when it
+    /// panics too.
     #[cfg(feature = "net-client-udp")]
     fn deliver_datagram(&mut self, sock: SockId, outcome: Result<Vec<u8>, Errno>) {
         let Some(mut handler) = self.datagrams.remove(&sock) else {
             return;
         };
-        handler(self, outcome);
+        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handler(self, outcome)));
         if self.client.udp.is_live(sock) {
             self.datagrams.entry(sock).or_insert(handler);
+        }
+        if let Err(panic) = ran {
+            std::panic::resume_unwind(panic);
         }
     }
 }
@@ -767,21 +771,18 @@ where
                 self.client.dispatch(cqe)?;
             }
             let _ = self.client.core.take_pool_freed();
-            if self.client.take_ring_timer_fired() {
-                self.ring_timer = None;
-            }
             self.run_ready()?;
             self.cancel_abandoned();
             let pool = flush_pool(&self.pool, std::mem::take(&mut self.unflushed));
-            self.arm_ring_timer(pool)?;
-            // What the callbacks staged goes out before the host waits.
-            self.client.core.engine.submit_and_flush_overflow()?;
             // A timer a callback set that is due already, such as one of no delay, runs in the next pass rather than
             // through a ring timer and the host's wait.
             let due = self.timers.keys().next().is_some_and(|(at, _)| *at <= Instant::now());
             if (reaped || due) && pass < PASSES {
                 continue;
             }
+            self.arm_ring_timer(pool)?;
+            // What the callbacks staged goes out before the host waits.
+            self.client.core.engine.submit_and_flush_overflow()?;
             match self.shared.wake.park() {
                 Park::Block => return Ok(()),
                 Park::Drain if pass < PASSES => {}
@@ -835,11 +836,10 @@ where
         let Some(due) = [timer, pool].into_iter().flatten().min() else {
             return Ok(());
         };
-        if self.ring_timer.is_some_and(|armed| armed <= due) {
+        if self.client.ring_timer().is_some_and(|armed| armed <= due) {
             return Ok(());
         }
-        self.client.arm_ring_timer(due.saturating_duration_since(now))?;
-        self.ring_timer = Some(due);
+        self.client.arm_ring_timer(due)?;
         Ok(())
     }
 

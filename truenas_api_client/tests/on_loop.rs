@@ -1386,3 +1386,102 @@ fn a_send_that_the_loop_refuses_is_answered_after_the_call_returns() {
     drop(lp);
     join(served);
 }
+
+/// A caller that stops awaiting an open can still name the session, use it and close it. This catches an open future
+/// that holds the only name for a session the loop goes on to open, which would serve and hold its `max_sessions`
+/// slot for the life of the loop with nothing able to close it.
+#[test]
+fn a_dropped_open_future_leaves_its_session_nameable() {
+    let mock = serve_one(ping_then_close);
+    let Some((mut lp, _api)) = loop_or_skip(config(&mock)) else {
+        return;
+    };
+    let _watchdog = watchdog(&mut lp);
+    let open = lp.api_open_fut(SessionOpts::default());
+    let session = open.session().expect("the open future named no session");
+    // The host gave up on the answer, as one racing the open against a deadline of its own does.
+    drop(open);
+    let lp = RefCell::new(lp);
+    // Nothing awaits the open, so the host waits for the session to serve before it calls on it.
+    let pong = drive(&lp, async {
+        loop {
+            let nap = lp.borrow_mut().sleep(Duration::from_millis(20));
+            nap.await;
+            let call = lp.borrow_mut().api_call_fut(session, "core.ping", &params!());
+            match call.await {
+                Err(ApiError::Closed { .. }) => continue,
+                answer => break answer,
+            }
+        }
+    });
+    assert_eq!(
+        pong.expect("a call on the session the dropped future named")
+            .decode::<String>()
+            .expect("a string"),
+        "pong"
+    );
+    lp.borrow_mut().api_close(session);
+    let served = stop_when_served(lp.borrow().handle(), move || mock.join());
+    drive_until_stopped(&lp);
+    assert!(
+        !lp.borrow().api_is_open(session),
+        "the session the dropped future named did not close"
+    );
+    drop(lp);
+    join(served);
+}
+
+/// A callback that panics loses nothing else once the host has caught the panic and runs the loop again. The event
+/// handler that panicked hears the next event, and the answers queued behind one that panicked still run. This catches
+/// a handler dropped in the unwind, a session whose connection lost its message handler there, and a panic that
+/// strands the rest of the driver's queue until another operation happens to arm its delivery.
+#[test]
+fn a_callback_that_panics_loses_nothing_else() {
+    let mock = serve_one(|mut w: Wire| {
+        w.accept_session("/api/current");
+        w.send_notification("one", json!([]));
+        w.send_notification("two", json!([]));
+        w.expect_call("core.ping");
+        w.expect_call("core.ping");
+        // One close fails both calls and ends the session, which queues three answers at once.
+        w.send_close(1000, "bye");
+    });
+    let Some((mut lp, _api)) = loop_or_skip(config(&mock)) else {
+        return;
+    };
+    let _watchdog = watchdog(&mut lp);
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let log = Rc::clone(&seen);
+    lp.api_open(SessionOpts::default(), move |lp, opened| {
+        let sid = opened.expect("the open");
+        let closed = Rc::clone(&log);
+        lp.api_on_closed(sid, move |lp, _| {
+            closed.borrow_mut().push("closed");
+            lp.stop();
+        });
+        lp.api_on_event(sid, move |lp, event| {
+            let ApiEvent::Notification { method, .. } = event else {
+                return;
+            };
+            assert_ne!(method, "one", "the handler panics on its first event");
+            log.borrow_mut().push("two");
+            lp.api_call(sid, "core.ping", &params!(), |_, _| panic!("the first answer panics"))
+                .expect("the first ping");
+            let second = Rc::clone(&log);
+            lp.api_call(sid, "core.ping", &params!(), move |_, answer| {
+                assert!(answer.is_err(), "the close answered the second ping");
+                second.borrow_mut().push("second");
+            })
+            .expect("the second ping");
+        });
+    })
+    .expect("the open");
+    for whose in ["the handler's", "the answer's"] {
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| lp.run()));
+        assert!(unwound.is_err(), "{whose} panic did not reach the host");
+    }
+    lp.run().expect("run");
+    assert_eq!(*seen.borrow(), ["two", "second", "closed"]);
+    drop(lp);
+    mock.join();
+}

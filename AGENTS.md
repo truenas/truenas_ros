@@ -257,19 +257,28 @@ cargo clippy --no-default-features --all-targets -- -D warnings
 for f in sync-fs xattr mount acl fhandle fanotify fsiter idmap shutil \
          configfile audit log secrets signal uring net-core net-server \
          net-client net-client-starttls net-client-udp net-client-async \
-         uring-fs http ws __fuzz; do
+         net-server-readers uring-fs http ws __fuzz; do
   cargo clippy --no-default-features --features "$f" \
     --all-targets -- -D warnings || exit 1
 done
 
+# The `loop` feature's driver, its suite and its examples compile only with
+# the feature on, so the default-feature lines never see them.
 (cd truenas_api_client \
   && cargo clippy --all-targets -- -D warnings \
   && cargo clippy --release --all-targets -- -D warnings \
+  && cargo clippy --all-features --all-targets -- -D warnings \
+  && cargo clippy --release --all-features --all-targets -- -D warnings \
   && cargo test --no-fail-fast \
   && cargo test --release --no-fail-fast \
+  && cargo test --all-features --no-fail-fast \
+  && cargo test --release --all-features --no-fail-fast \
   && RUSTDOCFLAGS="-D warnings" cargo doc --no-deps \
+  && RUSTDOCFLAGS="-D warnings" cargo doc --all-features --no-deps \
   && cargo "+$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)" \
-       check --all-targets)
+       check --all-targets \
+  && cargo "+$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)" \
+       check --all-features --all-targets)
 ```
 
 - A lone ring-setup `ENOMEM` under `REQUIRE_IO_URING` comes from the machine.
