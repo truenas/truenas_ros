@@ -313,6 +313,37 @@ fn a_null_id_error_fails_the_calls_in_flight_but_keeps_their_tombstones() {
     assert!(!matches!(s.phase, Phase::Closing), "and the session is still serving");
 }
 
+/// The setup answer that lands after a close began during setup leaves the session closing, since an open session
+/// could send a call after our close frame (RFC 6455 §5.5.1). This catches an answer that reopens the session.
+#[test]
+fn a_setup_answer_after_our_close_does_not_open_the_session() {
+    let key = "dGhlIHNhbXBsZSBub25jZQ==";
+    let mut s = Session::new(key.into(), false, 65_536, 65_536, 256, 1 << 20);
+    let response = format!(
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+         Sec-WebSocket-Accept: {}\r\n\r\n",
+        truenas_ros::ws::accept_for(key)
+    );
+    let id = sent_id(&s.on_head(response.as_bytes(), crate::CallId(0)));
+    assert!(matches!(s.phase, Phase::Setup), "the setup call is out");
+    let _ = s.start_close();
+    let body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": { "legacy_jobs": false, "private_methods": false, "py_exceptions": false },
+    })
+    .to_string();
+    let acts = s.on_frame(head(true, OP_TEXT, body.len()), body.into_bytes());
+    assert!(
+        !acts.iter().any(|a| matches!(a, Act::Ready)),
+        "the setup answer readied a session that is closing: {acts:?}"
+    );
+    assert!(
+        matches!(s.phase, Phase::Closing),
+        "the setup answer reopened the session"
+    );
+}
+
 /// A session still in setup keeps its `core.set_options` tombstone through the same report. Dropping it would leave
 /// the setup answer matching no entry, and the session would then fault itself with "response to no outstanding
 /// call" - a diagnosis of the wrong thing. Its budget slot stays spent with it.

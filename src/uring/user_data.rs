@@ -19,6 +19,15 @@ pub(crate) const TAG_FS_DOMAIN: u8 = 0x80;
 /// did submit still names its buffers.
 pub(crate) const TAG_POSTED: u8 = 0x7f;
 
+/// The tag of a server reader's multishot poll (`net::server::readers`), outside the stream `Op` vocabulary, so the
+/// server routes its completions before the stream `match`.
+#[cfg(feature = "net-server-readers")]
+pub(crate) const TAG_READER: u8 = 0x7e;
+
+/// The tag of the cancel that removes a server reader.
+#[cfg(feature = "net-server-readers")]
+pub(crate) const TAG_READER_CANCEL: u8 = 0x7d;
+
 /// Encode `(tag, slot, generation-low)` into an SQE `user_data` token.
 #[inline]
 pub(crate) fn pack_raw(tag: u8, slot: u32, generation: u32) -> u64 {

@@ -358,3 +358,29 @@ fn loom_shared_pool_init() {
         assert_eq!(ran.load(Ordering::Relaxed), 2, "a job was lost to the init race");
     });
 }
+
+/// With no floor the last worker can retire as a job is queued, and the job must still run. A job left on a pool with
+/// no worker waits for a flush that may not spawn one, and here no flush follows, so the drop finds no worker to run
+/// it.
+#[test]
+fn loom_a_job_queued_as_the_last_worker_retires_still_runs() {
+    bounded_model(|| {
+        let ran = Arc::new(AtomicUsize::new(0));
+        let sp = SharedPool::new(FILE_WORKER, bounds(0, 1));
+        assert!(sp.ready(), "the model's pool always spawns");
+        let shared = sp.pool.with(|p| Arc::clone(&p.shared)).expect("just spawned");
+
+        let s = Arc::clone(&shared);
+        let retire = loom::thread::spawn(move || s.retire_idle_workers(1));
+        sp.enqueue(counting_job(&ran));
+        retire.join().expect("retire requester");
+
+        // The last `Arc`, so the pool's `Drop` drains the queue and joins its workers.
+        drop(sp);
+        assert_eq!(
+            ran.load(Ordering::Relaxed),
+            1,
+            "a job queued on a pool with no worker never ran"
+        );
+    });
+}

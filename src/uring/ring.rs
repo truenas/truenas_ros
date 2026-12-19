@@ -567,6 +567,14 @@ impl Ring {
         self.fd.as_raw_fd()
     }
 
+    /// The ring fd, which polls readable while completions are waiting (`io_uring_poll` in `io_uring/io_uring.c`), for
+    /// a host loop that drives this ring's owner.
+    #[cfg(feature = "net-client-async")]
+    pub(crate) fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        use std::os::fd::AsFd;
+        self.fd.as_fd()
+    }
+
     /// Bound the io-wq workers for bounded work of this ring's tasks to `bounded`, 0 leaving it as it is, and give back
     /// the bounds held before ([`register_iowq_max_workers`]).
     #[cfg(feature = "net-server")]

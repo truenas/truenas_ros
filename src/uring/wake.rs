@@ -177,10 +177,36 @@ impl WakeHandle {
 
     /// The loop is awake again. A poke that arrived while it was parked wrote the eventfd, and the armed `READ`
     /// completes for it.
+    ///
+    /// It swaps rather than stores, so a loop that unparks while awake reads a poke's [`NOTIFIED`] and what the poke
+    /// published instead of overwriting them.
     pub(crate) fn unpark(&self) {
-        if self.state.load(Ordering::Acquire) != LEGACY {
-            self.state.store(ACTIVE, Ordering::Release);
+        // Only the loop leaves `LEGACY`, so this read needs no ordering.
+        if self.state.load(Ordering::Relaxed) != LEGACY {
+            self.state.swap(ACTIVE, Ordering::AcqRel);
         }
+    }
+
+    /// Leave the loop parked between its turns, for a host that waits on the ring's descriptor and not in
+    /// `io_uring_enter`. From here a poke writes the eventfd. A poke that set [`NOTIFIED`] since the loop last drained
+    /// may have written nothing, so it is written now. Either way, the descriptor reads ready for every poke.
+    pub(crate) fn rest(&self) {
+        let mut cur = self.state.load(Ordering::Acquire);
+        loop {
+            match cur {
+                LEGACY | PARKED => return,
+                _ => {}
+            }
+            match self
+                .state
+                .compare_exchange_weak(cur, PARKED, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(ACTIVE) => return,
+                Ok(_) => break,
+                Err(seen) => cur = seen,
+            }
+        }
+        self.signal();
     }
 
     #[cfg(not(loom))]
@@ -213,6 +239,11 @@ impl WakeHandle {
                 Err(seen) => cur = seen,
             }
         }
+        self.signal();
+    }
+
+    /// Add 1 to the eventfd, or to the model's counter.
+    fn signal(&self) {
         #[cfg(not(loom))]
         {
             let one: u64 = 1;
@@ -426,6 +457,47 @@ mod loom_tests {
                 || s.wake.try_drain() > 0
                 || matches!(s.wake.park(), Park::Drain);
             assert!(told, "two pokes and the loop could still block");
+        });
+    }
+
+    /// A loop resting between turns, as one whose host waits on its descriptor does, finds the eventfd written for a
+    /// poke that lands before the rest, during it or after it.
+    #[test]
+    fn loom_a_resting_loop_hears_every_poke() {
+        loom::model(|| {
+            let s = shared();
+            s.wake.activate();
+
+            let p = Arc::clone(&s);
+            let poker = loom::thread::spawn(move || p.wake.poke());
+            s.wake.rest();
+            poker.join().expect("poker");
+
+            assert!(s.wake.try_drain() > 0, "a poke to a resting loop wrote nothing");
+        });
+    }
+
+    /// An unpark while the loop is awake, as at the start of a turn, keeps a poke that races it. The drain after it
+    /// sees the poke's item, the next park refuses to block, or the eventfd is written.
+    #[test]
+    fn loom_an_unpark_while_awake_keeps_a_racing_poke() {
+        loom::model(|| {
+            let s = shared();
+            s.wake.activate();
+            let item = Arc::new(AtomicBool::new(false));
+
+            let (p, it) = (Arc::clone(&s), Arc::clone(&item));
+            let poker = loom::thread::spawn(move || {
+                it.store(true, Ordering::Release);
+                p.wake.poke();
+            });
+            s.wake.unpark();
+            let drained = item.load(Ordering::Acquire);
+            let verdict = s.wake.park();
+            poker.join().expect("poker");
+
+            let told = drained || matches!(verdict, Park::Drain) || s.wake.try_drain() > 0;
+            assert!(told, "an unpark overwrote a poke the loop never saw");
         });
     }
 

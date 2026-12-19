@@ -335,6 +335,19 @@ impl Wire {
         let (opcode, _fin, _payload) = self.read_frame();
         assert_eq!(opcode, 0x8, "expected a close frame");
     }
+
+    /// Whether the client ends the connection within `bound` without sending anything on it.
+    pub fn closed_within(&mut self, bound: std::time::Duration) -> bool {
+        self.stream.set_read_timeout(Some(bound)).expect("timeout");
+        let mut byte = [0u8; 1];
+        match self.stream.read(&mut byte) {
+            Ok(0) => true,
+            Ok(_) => panic!("the client sent {byte:?} on a connection that it should have closed"),
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => true,
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => false,
+            Err(e) => panic!("read: {e}"),
+        }
+    }
 }
 
 /// A listening mock serving `scripts.len()` connections, in accept order, each script on its own thread. Join it at the

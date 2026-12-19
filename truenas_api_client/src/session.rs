@@ -2,8 +2,8 @@
 //!
 //! Everything protocol-stateful lives here - handshake validation, the response/notification split, fragment
 //! reassembly, the ping and close disciplines, call correlation, and the outbound budget against middlewared's
-//! per-connection semaphore - as a pure machine: bytes and parsed frames in, [`Act`]s out. The driver (`ApiClient`)
-//! owns the ring and performs the sends; this module can be unit-tested without a socket anywhere.
+//! per-connection semaphore - as a pure machine: bytes and parsed frames in, [`Act`]s out. `ApiCore` carries out the
+//! acts through its driver's transport; this module can be unit-tested without a socket anywhere.
 
 use crate::error::{ApiError, from_rpc_error};
 use crate::{CallId, SubscriptionId};
@@ -455,7 +455,8 @@ impl Session {
         ]
     }
 
-    /// Begin a local close: the 1000 (normal closure) frame. The driver flushes it and closes the transport.
+    /// Begin the local close of an upgraded session: the 1000 (normal closure) frame. The driver flushes it and closes
+    /// the transport.
     pub(crate) fn start_close(&mut self) -> Vec<Act> {
         if matches!(self.phase, Phase::Closing) {
             return Vec::new();
@@ -613,6 +614,8 @@ impl Session {
             Outcome::Failure(e) => Err(from_rpc_error(e)),
         };
         match p.kind {
+            // A close that began during setup holds, so the session never serves, whatever the answer says.
+            Kind::SetOptions if matches!(self.phase, Phase::Closing) => {}
             Kind::SetOptions => match outcome {
                 // The echo is the authority, not the request (see `legacy_jobs_in_force`).
                 Ok(raw) => match legacy_jobs_in_force(&raw) {
@@ -839,7 +842,7 @@ impl Session {
 /// The echo, not the request, is the authority, as in the reference Python client (`truenas_api_client/__init__.py`).
 ///
 /// **`None` is a refusal.** Every API version that honours the option echoes `legacy_jobs`
-/// (`middlewared/api/v26_0_0/core.py`), and older ones drop it and echo `null` (`api/v25_04_1/core.py`,
+/// (`middlewared/api/v25_10_0/core.py`), and older ones drop it and echo `null` (`api/v25_04_1/core.py`,
 /// `CoreSetOptionsResult.to_previous` in `api/v25_10_0/core.py`), leaving legacy answering in force.
 /// [`validate_endpoint`] refuses those versions up front, and this check does not depend on the endpoint.
 fn legacy_jobs_in_force(raw: &RawValue) -> Option<bool> {

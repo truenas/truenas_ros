@@ -5,6 +5,7 @@ use crate::uring::user_data::{TAG_FS_DOMAIN, pack_raw, unpack_raw};
 use crate::uring_fs::core::{TAG_CANCEL, TAG_WAKE, deliver_embedded, deliver_pool_completions};
 use crate::uring_fs::{Anchor, Leaf, OffloadBounds, OpenStep, Personality, RwFlags, StepPath, ZfsAttr};
 use std::cell::Cell as StdCell;
+use std::cell::RefCell;
 use std::cell::RefCell as StdRefCell;
 use std::time::{Duration, Instant};
 
