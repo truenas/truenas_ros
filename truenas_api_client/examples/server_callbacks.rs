@@ -1,6 +1,6 @@
 //! An HTTP server on the reactor whose handlers call middlewared through callbacks.
 //!
-//! The callback form of `server_await`, with no executor and no futures. The API client's loop runs on the server's
+//! The callback form of `server_await`, with no tasks and no futures. The API client's loop runs on the server's
 //! own thread. The server watches the loop's ring with [`Server::add_reader`] and turns the loop there, so the loop's
 //! callbacks run between requests. A handler starts its call with a callback that answers the deferred request, and
 //! flushes the loop so that the call goes out. A session that closes is opened again from a timer.

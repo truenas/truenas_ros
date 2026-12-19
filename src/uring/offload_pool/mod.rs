@@ -652,6 +652,15 @@ impl SharedPool {
         self.pool.with(|pool| pool.flush_off_loop(loop_wake));
     }
 
+    /// [`submit`](Self::submit), but a job that no thread can take is handed back as
+    /// [`try_enqueue`](Self::try_enqueue) hands it back.
+    #[cfg(feature = "net-client-async")]
+    pub(crate) fn try_submit(&self, job: Job, loop_wake: &WakeHandle) -> Result<(), Job> {
+        self.try_enqueue(job)?;
+        self.pool.with(|pool| pool.flush_off_loop(loop_wake));
+        Ok(())
+    }
+
     /// When the stall rule is next due ([`WorkerPool::recheck_owed`]), or `None` if nothing is due or no pool exists
     /// yet.
     pub(crate) fn recheck_owed(&self) -> Option<Duration> {

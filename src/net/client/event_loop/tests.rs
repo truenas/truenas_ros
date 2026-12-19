@@ -237,6 +237,56 @@ fn a_ring_timer_fired_in_a_turn_lets_a_later_flush_arm() {
     );
 }
 
+/// Cancelling the last timer cancels the ring timer armed for it, so a host that waits on the ring is not woken at a
+/// deadline that is gone. This catches a ring timer left in the kernel for a cancelled timer.
+#[test]
+fn cancelling_the_last_timer_cancels_its_ring_timer() {
+    let Some(mut event_loop) = new_loop() else {
+        return;
+    };
+    let timer = event_loop.timer(Duration::from_millis(200), |_| ());
+    event_loop.flush().expect("a flush that arms a ring timer");
+    assert!(
+        event_loop.client.ring_timer().is_some(),
+        "the flush armed no ring timer"
+    );
+    assert!(event_loop.cancel_timer(timer), "the timer was not set");
+    event_loop.flush().expect("a flush after the cancel");
+    assert_eq!(
+        event_loop.client.ring_timer(),
+        None,
+        "the ring timer outlived its timer"
+    );
+    // The cancelled ring timer completes at once, and this turn takes the completion.
+    event_loop.turn_ready().expect("a turn");
+    assert!(
+        !readable_within(&event_loop, Duration::from_millis(400)),
+        "the ring woke for a cancelled timer"
+    );
+}
+
+/// A job that no worker thread can take is refused, and `done` hears so in a later turn, so the job never runs on the
+/// loop thread. This catches a job run inline, which stalls the loop for as long as the job blocks.
+#[test]
+fn a_job_that_no_worker_can_take_is_refused() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let Some(mut event_loop) = new_loop() else {
+        return;
+    };
+    event_loop.pool.back_off();
+    let job_ran = Arc::new(AtomicBool::new(false));
+    let answer = Rc::new(Cell::new(None));
+    let (ran, seen) = (Arc::clone(&job_ran), Rc::clone(&answer));
+    event_loop.offload(
+        move || ran.store(true, Ordering::Relaxed),
+        move |_, outcome| seen.set(Some(matches!(outcome, Err(JoinError::Refused)))),
+    );
+    assert_eq!(answer.get(), None, "done ran before offload returned");
+    event_loop.turn(Some(Duration::ZERO)).expect("a turn");
+    assert_eq!(answer.get(), Some(true), "done did not hear the refusal");
+    assert!(!job_ran.load(Ordering::Relaxed), "the job ran on the loop thread");
+}
+
 /// A settled value reaches the awaiting task once, and a `Settle` dropped unsettled resolves its future as gone. This
 /// catches a settle that wakes no one, a value taken twice, and a dropped `Settle` that leaves its future pending.
 #[test]
@@ -294,5 +344,122 @@ fn a_dropped_settled_wakes_no_task() {
         wakes.0.load(std::sync::atomic::Ordering::Relaxed),
         0,
         "a value for a dropped future woke its task"
+    );
+}
+
+/// Poll `fut` once with a waker that does nothing.
+fn poll_once<T>(fut: impl Future<Output = T>) -> Poll<T> {
+    std::pin::pin!(fut).poll(&mut Context::from_waker(Waker::noop()))
+}
+
+/// A task's handle that left its task reaches no loop outside a poll, and none during another task's poll, where it
+/// would otherwise act for the wrong task. The debug half, where the refusal asserts.
+#[cfg(debug_assertions)]
+#[test]
+fn a_task_loop_used_outside_its_own_poll_asserts() {
+    let Some(mut event_loop) = new_loop() else {
+        return;
+    };
+    let stash: Rc<RefCell<Option<TaskLoop<(), Frame>>>> = Rc::new(RefCell::new(None));
+    let keep = Rc::clone(&stash);
+    drop(event_loop.spawn(move |task_loop| async move {
+        *keep.borrow_mut() = Some(task_loop);
+    }));
+    let smuggled = stash.borrow_mut().take().expect("the first task ran");
+    let outside = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| smuggled.with(|_| ())));
+    assert!(outside.is_err(), "a handle reached its loop outside any poll");
+    let other = event_loop.spawn(move |_own| async move { smuggled.with(|_| ()) });
+    assert!(
+        matches!(poll_once(other), Poll::Ready(Err(JoinError::Panic(_)))),
+        "a handle reached its loop during another task's poll"
+    );
+}
+
+/// The release half: nothing asserts, so the refusal itself has to hold, and it names the caller rather than
+/// teardown.
+#[cfg(not(debug_assertions))]
+#[test]
+fn a_task_loop_used_outside_its_own_poll_is_refused() {
+    let Some(mut event_loop) = new_loop() else {
+        return;
+    };
+    let stash: Rc<RefCell<Option<TaskLoop<(), Frame>>>> = Rc::new(RefCell::new(None));
+    let keep = Rc::clone(&stash);
+    drop(event_loop.spawn(move |task_loop| async move {
+        *keep.borrow_mut() = Some(task_loop);
+    }));
+    let smuggled = stash.borrow_mut().take().expect("the first task ran");
+    assert!(
+        smuggled.with(|_| ()).is_none(),
+        "a handle reached its loop outside any poll"
+    );
+    let nowhere = ServerAddr::Tcp("127.0.0.1:9".parse().expect("an address"));
+    match smuggled.connect_fut(nowhere, ConnectOpts::default(), ()) {
+        Err(e) => assert_eq!(
+            e.raw_os_error(),
+            Some(libc::EINVAL),
+            "a refusal out of turn read as teardown"
+        ),
+        Ok(_) => panic!("a handle dialed outside any poll"),
+    }
+    let other = event_loop.spawn(move |_own| async move { smuggled.with(|_| ()).is_none() });
+    assert!(
+        matches!(poll_once(other), Poll::Ready(Ok(true))),
+        "a handle reached its loop during another task's poll"
+    );
+}
+
+/// A callback's wake inside a pass is polled before the pass ends, and leaves no poke behind, so the next park may
+/// block. This catches delivery outside a pass, which still runs the task but costs the loop a turn without a wait for
+/// every wake.
+#[test]
+fn a_wake_inside_a_pass_does_not_poke_the_loop() {
+    let Some(mut event_loop) = new_loop() else {
+        return;
+    };
+    let (settle, settled) = oneshot::<u32>();
+    let seen = Rc::new(Cell::new(None));
+    let out = Rc::clone(&seen);
+    drop(event_loop.spawn(move |_| async move { out.set(Some(settled.await)) }));
+    event_loop.timer(Duration::ZERO, move |_| settle.settle(7));
+    // Awake, as a turn is before it delivers anything.
+    event_loop.shared.wake.unpark();
+    event_loop.run_ready().expect("run_ready");
+    assert_eq!(
+        seen.get(),
+        Some(Ok(7)),
+        "the woken task did not run in the pass that woke it"
+    );
+    assert_eq!(
+        event_loop.shared.wake.park(),
+        Park::Block,
+        "a wake inside a pass poked the loop"
+    );
+    event_loop.shared.wake.unpark();
+}
+
+/// The tasks still pending when the loop drops are dropped with it, and none runs on. This catches a teardown that
+/// leaks a pending task, and one that polls a task whose sleep its timer's drop resolved.
+#[test]
+fn pending_tasks_drop_with_the_loop_unrun() {
+    let Some(mut event_loop) = new_loop() else {
+        return;
+    };
+    let held = Rc::new(());
+    let ran = Rc::new(Cell::new(false));
+    let (hold, out) = (Rc::clone(&held), Rc::clone(&ran));
+    let handle = event_loop.spawn(move |task_loop| async move {
+        let _hold = hold;
+        task_loop.sleep(Duration::from_secs(3600)).await;
+        out.set(true);
+    });
+    event_loop.turn(Some(Duration::ZERO)).expect("turn");
+    assert_eq!(Rc::strong_count(&held), 2, "the task ended early");
+    drop(event_loop);
+    assert_eq!(Rc::strong_count(&held), 1, "a pending task outlived its loop");
+    assert!(!ran.get(), "a pending task ran on as its loop dropped");
+    assert!(
+        matches!(poll_once(handle), Poll::Ready(Err(JoinError::Dropped))),
+        "the handle of a task dropped with its loop did not answer Dropped"
     );
 }

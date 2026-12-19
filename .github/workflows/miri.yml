@@ -166,11 +166,15 @@ env:
   # zero-copy rows of the completion count, and removing both took the
   # count back to 130; 131 adds the clamp test of
   # `KernelTimespec::relative`, and 130 drops the engine test that pinned
-  # an io_uring bug the kernel has since fixed.) If that friction is unwanted,
-  # `-lt` pinned at the TRUE count still catches deletion, which is
-  # the failure mode; what it must not be again is a floor far below
-  # what runs.
-  MIRI_TESTS: "130"
+  # an io_uring bug the kernel has since fixed; 132 adds the two tests
+  # that park an unsized value in the executor's scoped-pointer cell,
+  # which need no ring and execute here; 133 adds the host that parks
+  # itself as `dyn Any` and spawns through the executor, the client
+  # loop's pattern, which needs no ring either.) If that friction is
+  # unwanted, `-lt` pinned at the TRUE count still catches deletion,
+  # which is the failure mode; what it must not be again is a floor far
+  # below what runs.
+  MIRI_TESTS: "133"
 
   # The `http` band, run as its own step under its own feature set.
   # Exact for the same reason, and bumped by the same rule: 32 at the
@@ -258,9 +262,10 @@ jobs:
         .github/workflows/scripts/counted-cargo-test.sh "$MIRI_HTTP_TESTS" "miri http band" -- \
           cargo +nightly miri test --lib --no-default-features \
           --features http http::protocol::
-    # The seed sweep, over the WHOLE task module rather than one probe.
+    # The seed sweep, over the WHOLE executor rather than one probe: its
+    # core in `uring::task` and the fs layer over it in `uring_fs::task`.
     # Seeding one test explores that test's interleavings; seeding the
-    # module explores every wake-protocol test's, and the defect this lane
+    # modules explores every wake-protocol test's, and the defect this lane
     # exists for was found by a seed, not by a name. Measured: 16 seeds
     # across the module is 37s, against 8s for 16 seeds on one probe and
     # 29s for 64 on one probe - the module-wide sweep is the better buy at
@@ -270,12 +275,12 @@ jobs:
     # interpreters and their libtest lines interleave, so no line-shaped
     # assertion is reliable. Its exit code is the assertion, and the two
     # counted steps above already pin that the filter names real tests.
-    - name: miri (many seeds, whole task module)
+    - name: miri (many seeds, both task modules)
       env:
         MIRIFLAGS: -Zmiri-many-seeds=0..16 -Zmiri-strict-provenance
       run: |
         cargo +nightly miri test --lib --no-default-features \
-          --features uring-fs uring_fs::task::
+          --features uring-fs -- uring::task:: uring_fs::task::
 
     # The named weak-memory probe. This is the one test whose failure has a
     # known meaning: the pre-`feb37b1` `store(false, Release)` spelling
@@ -297,11 +302,11 @@ jobs:
         .github/workflows/scripts/counted-cargo-test.sh 1 "miri weak-memory probe" -- \
           cargo +nightly miri test --lib --no-default-features \
           --features uring-fs -- --exact \
-          uring_fs::task::tests::miri_a_deduped_wake_publishes_what_it_wrote
+          uring::task::tests::miri_a_deduped_wake_publishes_what_it_wrote
     - name: miri (the weak-memory probe, deeply seeded)
       env:
         MIRIFLAGS: -Zmiri-many-seeds=0..64 -Zmiri-strict-provenance
       run: |
-        probe=uring_fs::task::tests::miri_a_deduped_wake_publishes_what_it_wrote
+        probe=uring::task::tests::miri_a_deduped_wake_publishes_what_it_wrote
         cargo +nightly miri test --lib --no-default-features \
           --features uring-fs -- --exact "$probe"

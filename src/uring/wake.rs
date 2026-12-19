@@ -61,7 +61,7 @@ impl LoopShared {
     /// read `grace_ms == 0` and hard-kill connections it promised to drain.
     ///
     /// **The loom lane owns this edge** (`loom_graceful_publication`), since Miri runs nothing that crosses it. The
-    /// wake dedup's edge (`task::poll_window`) is caught only by Miri, so neither lane can be retired.
+    /// wake dedup's edge (`uring::task::poll_window`) is caught only by Miri, so neither lane can be retired.
     #[inline]
     pub(crate) fn request_graceful(&self, grace_ms: u64) {
         self.grace_ms.store(grace_ms, Ordering::Relaxed);

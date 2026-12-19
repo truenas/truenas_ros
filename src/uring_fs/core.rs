@@ -925,10 +925,10 @@ pub(crate) struct FsCore {
     /// The folder of the ring thread's descriptors under `/proc`, which a reopen names its file in
     /// ([`FsCore::proc_fd_dir`]).
     proc_fd_dir: Option<OwnedFd>,
-    /// Spawned tasks and their run queue ([`super::task`]), polled by the delivery functions below. **Last field on
-    /// purpose**, since fields drop in declaration order and `Tasks::drop`, which runs pending task destructors, relies
-    /// on everything above being gone.
-    pub(crate) tasks: super::task::Tasks,
+    /// Spawned tasks and their run queue ([`crate::uring::task`]), polled by the delivery functions below. **Last field
+    /// on purpose**, since fields drop in declaration order and `Tasks::drop`, which runs pending task destructors,
+    /// relies on everything above being gone.
+    pub(crate) tasks: crate::uring::task::Tasks<Owner>,
 }
 
 impl FsCore {
@@ -979,7 +979,7 @@ impl FsCore {
             #[cfg(feature = "net-server")]
             lease_returns: Arc::new(Mutex::new(VecDeque::new())),
             priv_xattrs: PrivilegedXattrs::default(),
-            tasks: super::task::Tasks::new(),
+            tasks: crate::uring::task::Tasks::new(),
             core_id: {
                 // Plain std atomic: an id fetch is not a cross-thread protocol, and loom need not model it.
                 static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1164,7 +1164,7 @@ pub struct Timer {
 //
 // No method here may return data borrowed from `'a`. The task layer parks a facade in a thread-local as
 // `FsConn<'static>`. The higher-ranked signature of `task::with_conn` stops a caller naming the facade's lifetime, but
-// `task::reach_in` reached at `T = FsConn<'static>` would hand out `&'static` borrows of the ring's tables from safe
+// `uring::task::reach_in` at `T = FsConn<'static>` would hand out `&'static` borrows of the ring's tables from safe
 // code. Keep methods returning owned values or borrows of `&self`, and give any wrapper beside `with_conn` its bound.
 #[cfg_attr(not(feature = "net-server"), allow(dead_code))]
 pub struct FsConn<'a> {

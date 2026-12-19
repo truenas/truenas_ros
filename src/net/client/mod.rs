@@ -16,8 +16,9 @@
     doc = "Under `net-client-async`, [`ClientLoop`] runs a client through callbacks instead, with timers, blocking \
            jobs on an elastic pool, and a [`LoopHandle`] through which other threads run work on the loop. Each \
            operation also has a future form, and a protocol builds its own from [`oneshot`]s that its callbacks \
-           settle; an executor on the loop thread polls them. Another loop can drive a `ClientLoop` on its own \
-           thread, through its ring's descriptor and [`ClientLoop::turn_ready`]."
+           settle. A task of the loop ([`ClientLoop::spawn`]) or any other executor on the loop thread polls them. \
+           Another loop can drive a `ClientLoop` on its own thread, through its ring's descriptor and \
+           [`ClientLoop::turn_ready`]."
 )]
 
 mod config;
@@ -38,8 +39,8 @@ pub use event::SockId;
 pub use event::{ConnId, ConnectOpts, Event, RequestId};
 #[cfg(feature = "net-client-async")]
 pub use event_loop::{
-    ClientLoop, ConnectFuture, Dropped, Gone, JobFuture, JoinError, LoopHandle, LoopOptions, Message, Pending, Reply,
-    ReplyFuture, RequestError, Settle, Settled, Sleep, Stopped, TimerId, oneshot,
+    ClientLoop, ConnectFuture, Dropped, Gone, JobFuture, JoinError, JoinHandle, LoopHandle, LoopOptions, Message,
+    Pending, Reply, ReplyFuture, RequestError, Settle, Settled, Sleep, Stopped, TaskLoop, TimerId, oneshot,
 };
 pub use tls::{ConnectDeferral, TlsConnectContext};
 
@@ -292,15 +293,7 @@ where
     #[cfg(feature = "net-client-async")]
     pub(super) fn arm_ring_timer(&mut self, due: std::time::Instant) -> crate::errno::Result<()> {
         use crate::net::core::conn::pack;
-        if self.ring_timer.is_some() {
-            let armed = pack(Op::Deadline, RING_TIMER_SLOT, self.ring_timer_gen);
-            self.core.stage(pack(Op::Cancel, 0, 0), move |sqe| {
-                sqe.opcode = IORING_OP_ASYNC_CANCEL;
-                sqe.fd = -1;
-                sqe.addr = armed;
-            })?;
-            self.ring_timer = None;
-        }
+        self.cancel_ring_timer()?;
         self.ring_timer_gen = self.ring_timer_gen.wrapping_add(1);
         *self.ring_timer_pad = connect::ts_of(due.saturating_duration_since(std::time::Instant::now()));
         let ts_ptr = std::ptr::addr_of!(*self.ring_timer_pad) as u64;
@@ -311,6 +304,23 @@ where
                 sqe.len = 1; // exactly one timespec, per the kernel
             })?;
         self.ring_timer = Some(due);
+        Ok(())
+    }
+
+    /// Cancel the ring timer in flight, if there is one. The cancelled timer still completes, so the ring fd reads ready
+    /// once more.
+    #[cfg(feature = "net-client-async")]
+    pub(super) fn cancel_ring_timer(&mut self) -> crate::errno::Result<()> {
+        use crate::net::core::conn::pack;
+        if self.ring_timer.is_some() {
+            let armed = pack(Op::Deadline, RING_TIMER_SLOT, self.ring_timer_gen);
+            self.core.stage(pack(Op::Cancel, 0, 0), move |sqe| {
+                sqe.opcode = IORING_OP_ASYNC_CANCEL;
+                sqe.fd = -1;
+                sqe.addr = armed;
+            })?;
+            self.ring_timer = None;
+        }
         Ok(())
     }
 

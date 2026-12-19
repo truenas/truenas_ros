@@ -16,7 +16,8 @@ use std::task::{Context, Poll, Wake, Waker};
 use std::thread;
 use std::time::{Duration, Instant};
 use truenas_ros::net::client::{
-    ClientConfig, ClientLoop, ConnectOpts, Dropped, LoopOptions, RingFd, Stopped, setup_ring,
+    ClientConfig, ClientLoop, ConnectOpts, Dropped, JoinError, JoinHandle, LoopHandle, LoopOptions, RingFd, Stopped,
+    setup_ring,
 };
 use truenas_ros::net::server::{Endian, PrefixWidth, Server, ServerAddr, ShutdownHandle, length_prefixed};
 use truenas_ros::net::{ClientAddr, CloseReason, Framing};
@@ -459,6 +460,173 @@ fn a_message_handler_that_panics_stays_installed() {
         event_loop.run().unwrap();
         assert_eq!(*seen.borrow(), [b"two".to_vec()]);
     });
+}
+
+/// A close answers every request that it owes, and then runs the close callback, even when one answer panics. This
+/// catches a close that stops at a panicking answer and leaves the rest owed for the life of the loop.
+#[test]
+fn a_close_answers_every_request_past_one_that_panics() {
+    with_server(hang_up, |addr| {
+        let Some(mut event_loop) = new_loop(ClientConfig {
+            max_in_flight: 2,
+            ..ClientConfig::default()
+        }) else {
+            return;
+        };
+        let _watchdog = watchdog(&mut event_loop);
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let log = Rc::clone(&seen);
+        event_loop
+            .connect(
+                ServerAddr::Tcp(addr),
+                ConnectOpts::default(),
+                (),
+                move |event_loop, up| {
+                    let conn = up.expect("connected");
+                    let (second, closed) = (Rc::clone(&log), Rc::clone(&log));
+                    event_loop
+                        .request(conn, frame(b"one"), |_, _| panic!("the first answer panics"))
+                        .unwrap();
+                    event_loop
+                        .request(conn, frame(b"two"), move |_, reply| {
+                            second.borrow_mut().push(format!("second failed: {}", reply.is_err()));
+                        })
+                        .unwrap();
+                    event_loop.on_close(conn, move |event_loop, _| {
+                        closed.borrow_mut().push("closed".to_owned());
+                        event_loop.stop();
+                    });
+                },
+            )
+            .unwrap();
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| event_loop.run()));
+        assert!(unwound.is_err(), "the answer's panic did not reach the host");
+        assert_eq!(*seen.borrow(), ["second failed: true", "closed"]);
+    });
+}
+
+/// A server that closes each connection at its first request.
+fn hang_up(_header: &[u8], _body: &[u8], _peer: &ClientAddr) -> Option<Vec<u8>> {
+    None
+}
+
+/// Stops a loop on another thread when the case ends, however it ends.
+struct StopOnDrop(LoopHandle<(), Frame>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.stop();
+    }
+}
+
+/// A task awaits a sleep, a dial and a request to a loopback peer, and a job, one after another, and its handle answers
+/// with what it returned. This catches an operation's future that never resolves, a sleep that ends early, a reply that
+/// reaches the wrong future, and a job that runs on the loop thread.
+#[test]
+fn a_task_awaits_the_loops_operations() {
+    with_server(echo, |addr| {
+        let Some(mut event_loop) = new_loop(ClientConfig::default()) else {
+            return;
+        };
+        let _watchdog = watchdog(&mut event_loop);
+        let looper = thread::current().id();
+        let handle = event_loop.spawn(move |task_loop| async move {
+            let asleep = Instant::now();
+            task_loop.sleep(Duration::from_millis(20)).await;
+            let slept = asleep.elapsed();
+            let conn = task_loop
+                .connect_fut(ServerAddr::Tcp(addr), ConnectOpts::default(), ())
+                .expect("the dial")
+                .await
+                .expect("connected");
+            let reply = task_loop
+                .request_fut(conn, frame(b"through a task"))
+                .expect("the request")
+                .await
+                .expect("a reply");
+            let ran_on = task_loop
+                .offload_fut(|| thread::current().id())
+                .await
+                .expect("the job returned");
+            task_loop.with(|event_loop| event_loop.stop());
+            (slept, reply.body.to_vec(), ran_on)
+        });
+        event_loop.run().unwrap();
+        let (slept, body, ran_on) = block_on(handle).expect("the task's output");
+        assert!(slept >= Duration::from_millis(20), "the sleep ended after {slept:?}");
+        assert_eq!(body, b"through a task");
+        assert_ne!(ran_on, looper, "the job ran on the loop thread");
+    });
+}
+
+/// A task that panics answers its handle with the panic and leaves the loop running, whether it panics in the poll that
+/// `spawn` runs or in one that a turn runs. This catches a panic that unwinds out of the loop, and one that leaves the
+/// loop refusing to turn.
+#[test]
+fn a_panicking_task_is_contained() {
+    let Some(mut event_loop) = new_loop(ClientConfig::default()) else {
+        return;
+    };
+    let _watchdog = watchdog(&mut event_loop);
+    let at_once: JoinHandle<()> = event_loop.spawn(|_| async { panic!("at once") });
+    let in_a_turn: JoinHandle<()> = event_loop.spawn(|task_loop| async move {
+        task_loop.sleep(Duration::from_millis(1)).await;
+        panic!("in a turn")
+    });
+    let after = event_loop.spawn(|task_loop| async move {
+        task_loop.sleep(Duration::from_millis(20)).await;
+        task_loop.with(|event_loop| event_loop.stop());
+        "ran on"
+    });
+    event_loop.run().expect("a run after a task panicked");
+    for (handle, said) in [(at_once, "at once"), (in_a_turn, "in a turn")] {
+        match block_on(handle) {
+            Err(JoinError::Panic(payload)) => assert_eq!(payload.downcast_ref::<&str>(), Some(&said)),
+            other => panic!("the task that panicked {said} answered {other:?}"),
+        }
+    }
+    assert_eq!(block_on(after).ok(), Some("ran on"));
+}
+
+/// A task that awaits a call which another loop answers on its own thread is woken from there while its loop waits in
+/// the ring with nothing in flight. This catches a task's waker that does not reach its loop from another thread.
+#[test]
+fn a_task_awaiting_another_threads_answer_is_woken() {
+    let (send_handle, handle_sent) = mpsc::channel();
+    let other = thread::spawn(move || {
+        let Some(mut other) = new_loop(ClientConfig::default()) else {
+            let _ = send_handle.send(None);
+            return;
+        };
+        let _ = send_handle.send(Some(other.handle()));
+        other.run().expect("the other loop");
+    });
+    let Some(remote) = handle_sent.recv().expect("the other loop's thread") else {
+        return;
+    };
+    let stop_other = StopOnDrop(remote.clone());
+    let Some(mut event_loop) = new_loop(ClientConfig::default()) else {
+        return;
+    };
+    let _watchdog = watchdog(&mut event_loop);
+    let looper = thread::current().id();
+    let handle = event_loop.spawn(move |task_loop| async move {
+        // Answered late, so this loop waits in its ring first.
+        let answer = remote
+            .call(|other, reply| {
+                other.timer(Duration::from_millis(50), move |_| reply.send(thread::current().id()));
+            })
+            .await;
+        task_loop.with(|event_loop| event_loop.stop());
+        answer
+    });
+    event_loop.run().unwrap();
+    let answered_on = block_on(handle)
+        .expect("the task's output")
+        .expect("the other loop's answer");
+    assert_ne!(answered_on, looper, "the call was answered on the task's own thread");
+    drop(stop_other);
+    other.join().expect("the other loop's thread");
 }
 
 /// Timers fire in the order of their deadlines, wake a loop that has nothing else to wait for, and a cancelled one
@@ -1010,6 +1178,32 @@ fn a_flush_after_a_blocking_turn_parks_the_loop() {
     wait_readable(&[event_loop.as_fd().as_raw_fd()], Instant::now() + PATIENCE);
     event_loop.turn_ready().expect("turn_ready");
     assert!(event_loop.is_stopped(), "the handle's work did not run");
+}
+
+/// A callback that panics inside `turn_ready` leaves the loop with its descriptor ready, so a host that catches the
+/// panic and goes back to waiting on the descriptor still wakes for a handle's work. This catches a turn that unwinds
+/// with the loop awake, where a handle's poke writes nothing and the host never wakes.
+#[test]
+fn a_hosted_loop_wakes_after_a_callback_panics() {
+    let Some(mut event_loop) = new_loop(ClientConfig::default()) else {
+        return;
+    };
+    let ring = event_loop.as_fd().as_raw_fd();
+    let give_up = Instant::now() + PATIENCE;
+    event_loop.timer(Duration::ZERO, |_| panic!("the timer's callback panics"));
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| event_loop.turn_ready()));
+    assert!(unwound.is_err(), "the callback's panic did not reach the host");
+    let handle = event_loop.handle();
+    let submitter = thread::spawn(move || {
+        // After the host has gone back to waiting on the ring.
+        thread::sleep(Duration::from_millis(30));
+        handle.submit(|event_loop| event_loop.stop()).expect("the submit");
+    });
+    while !event_loop.is_stopped() {
+        wait_readable(&[ring], give_up);
+        event_loop.turn_ready().expect("turn_ready");
+    }
+    submitter.join().expect("the submitting thread");
 }
 
 /// Submit `left` pieces of work through a handle one after another, each from the one before, counting them in `ran`.

@@ -47,10 +47,11 @@ openssl = { version = "0.10", optional = true }
 # loom (a concurrency permutation checker) backs the `loom_tests` modules: the
 # SQ/CQ ordering model in src/uring/ring.rs, the graceful-drain publication in
 # src/uring/wake.rs, the offload pool models in src/uring/offload_pool, the
-# client loop's hand-off and reply models in src/net/client/event_loop, and the
-# completion sink / inject / identity models in src/uring_fs. Pulled ONLY under
-# `--cfg loom`, so normal builds keep the libc+bitflags charter untouched — see
-# src/sync.rs for the std/loom shim.
+# task wake models in src/uring/task, the client loop's hand-off and reply
+# models in src/net/client/event_loop, and the completion sink / inject /
+# identity models in src/uring_fs. Pulled ONLY under `--cfg loom`, so normal
+# builds keep the libc+bitflags charter untouched — see src/sync.rs for the
+# std/loom shim.
 #   Run: MODELS=$(sed -n 's/^ *MODELS: "\([0-9]*\)"$/\1/p' \
 #                    .github/workflows/ci.yml)
 #        .github/workflows/scripts/counted-cargo-test.sh "$MODELS" loom -- \

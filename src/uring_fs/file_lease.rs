@@ -301,6 +301,7 @@ impl FileLeases {
     }
 
     /// Hand each lease of `broken` to the handler, with a facade on the ring that no connection owns.
+    #[inline]
     pub(crate) fn deliver(fs: &mut super::core::FsCore, eng: &mut Engine, broken: Vec<FileLeaseId>) {
         let Some(mut handler) = fs.file_leases.handler.take() else {
             return;

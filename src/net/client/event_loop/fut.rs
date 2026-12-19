@@ -4,9 +4,9 @@
 //! future is polled, and the operation's callback fills the future. A callback that the loop drops unrun resolves its
 //! future as gone rather than leaving it pending.
 //!
-//! The loop polls no futures itself. Whatever executor runs on the loop thread polls them, such as one that drives an
-//! embedded loop through [`turn_ready`](ClientLoop::turn_ready). The futures are not `Send`, since the loop is not, and
-//! their wakers may be any.
+//! A task ([`ClientLoop::spawn`]) polls them on the loop thread, and so can any other executor there, such as one that
+//! drives an embedded loop through [`turn_ready`](ClientLoop::turn_ready). The futures are not `Send`, since the loop
+//! is not, and their wakers may be any.
 
 use super::oneshot::{Gone, Settled, oneshot};
 use super::{ClientLoop, Message, TimerId};
@@ -37,8 +37,7 @@ where
         }
     }
 
-    /// [`offload`](Self::offload) as a future, which resolves with what `job` returned, or [`JoinError::Panic`] with
-    /// the payload of its panic.
+    /// [`offload`](Self::offload) as a future, which resolves with what `done` would have been given.
     pub fn offload_fut<T: Send + 'static>(&mut self, job: impl FnOnce() -> T + Send + 'static) -> JobFuture<T> {
         let (settle, settled) = oneshot();
         self.offload(job, move |_, outcome| settle.settle(outcome));
@@ -72,14 +71,22 @@ where
 
 /// A [`ClientLoop::sleep`] as a future.
 ///
-/// It resolves once its period has passed. Dropped before then, it cancels its timer at the loop's next turn, so the
-/// loop does not wake for it. A sleep whose timer the loop dropped unfired, which happens only as the loop drops,
-/// resolves at once.
+/// It resolves once its period has passed. Dropped before then, it cancels its timer at the loop's next turn. A host
+/// that drives the loop with [`turn_ready`](ClientLoop::turn_ready) can still wake once for it. A sleep whose timer
+/// the loop dropped unfired, which happens only as the loop drops, resolves at once.
 pub struct Sleep {
     settled: Settled<()>,
     /// The timer, and the list it joins if the sleep is dropped before the timer fires. `None` once the sleep has
     /// resolved, and for a sleep that never had a timer.
     timer: Option<(TimerId, Rc<RefCell<Vec<TimerId>>>)>,
+}
+
+impl Sleep {
+    /// A sleep that a [`TaskLoop`](super::TaskLoop) could not set, which resolves at once.
+    pub(super) fn gone() -> Sleep {
+        let (_, settled) = oneshot();
+        Sleep { settled, timer: None }
+    }
 }
 
 impl Future for Sleep {
@@ -110,16 +117,25 @@ impl std::fmt::Debug for Sleep {
 
 /// A [`ClientLoop::offload_fut`] job's outcome, as a future.
 ///
-/// It resolves with what the job returned, or [`JoinError::Panic`] with the payload of its panic. A job whose answer
-/// the loop dropped, which happens only as the loop drops, resolves [`JoinError::Dropped`].
-pub struct JobFuture<T>(Settled<std::thread::Result<T>>);
+/// It resolves with what the job returned, [`JoinError::Panic`] with the payload of its panic, or
+/// [`JoinError::Refused`] when no worker thread could take it. A job whose answer the loop dropped, which happens only
+/// as the loop drops, resolves [`JoinError::Dropped`].
+pub struct JobFuture<T>(Settled<Result<T, JoinError>>);
+
+impl<T> JobFuture<T> {
+    /// A job that a [`TaskLoop`](super::TaskLoop) could not start, which resolves as gone at once.
+    pub(super) fn gone() -> JobFuture<T> {
+        let (_, settled) = oneshot();
+        JobFuture(settled)
+    }
+}
 
 impl<T> Future for JobFuture<T> {
     type Output = Result<T, JoinError>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<T, JoinError>> {
         Pin::new(&mut self.0).poll(cx).map(|outcome| match outcome {
-            Ok(done) => done.map_err(JoinError::Panic),
+            Ok(done) => done,
             Err(Gone) => Err(JoinError::Dropped),
         })
     }

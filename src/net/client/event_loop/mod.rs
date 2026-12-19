@@ -3,10 +3,12 @@
 mod fut;
 mod oneshot;
 mod reply;
+mod task;
 
 pub use fut::{ConnectFuture, JobFuture, JoinError, ReplyFuture, RequestError, Sleep};
 pub use oneshot::{Gone, Settle, Settled, oneshot};
 pub use reply::{Dropped, Pending, Reply};
+pub use task::{JoinHandle, TaskLoop};
 
 #[cfg(feature = "net-client-udp")]
 use super::SockId;
@@ -16,6 +18,7 @@ use crate::error::Error;
 use crate::net::core::protocol::{Body, CloseReason, Framing, ServerAddr};
 use crate::sync::{Arc, Mutex};
 use crate::uring::offload_pool::{Job, MAX_OFFLOAD_THREADS, OffloadBounds, SharedPool, flush_pool, publish};
+use crate::uring::task::{Tasks, in_pass};
 use crate::uring::wake::{LoopShared, Park};
 use std::any::{Any, TypeId};
 use std::cell::{Cell, RefCell};
@@ -120,7 +123,9 @@ impl Drop for InTurn {
 /// captured, so a [`Reply`] inside it answers [`Dropped`].
 ///
 /// Each operation also has a future form, such as [`request_fut`](Self::request_fut), which the operation's callback
-/// fills. The loop polls no futures itself: an executor on the loop thread does.
+/// fills. A task ([`spawn`](Self::spawn)) is a future that the loop polls on its thread, so a task can await them, and
+/// so can any other executor on the loop thread. Since each turn polls the tasks, [`run`](Self::run),
+/// [`turn`](Self::turn) and [`turn_ready`](Self::turn_ready) need `'static` connection state and framer.
 ///
 /// Another loop can drive this one instead of [`run`](Self::run), on the same thread. The host polls the ring's
 /// descriptor ([`as_fd`](std::os::fd::AsFd::as_fd)) and calls [`turn_ready`](Self::turn_ready) whenever it reads
@@ -158,9 +163,12 @@ where
     shared: Arc<LoopShared>,
     /// The timers of sleeps dropped before they fired, which the next turn cancels before it waits.
     abandoned: Rc<RefCell<Vec<TimerId>>>,
-    /// Set while a turn runs, so that [`turn`](Self::turn), [`turn_ready`](Self::turn_ready) and [`run`](Self::run)
-    /// can refuse to run inside one.
+    /// Set while a turn runs or a task is polled, so that [`turn`](Self::turn), [`turn_ready`](Self::turn_ready) and
+    /// [`run`](Self::run) can refuse to run inside one.
     in_turn: Rc<Cell<bool>>,
+    /// **Last**, since fields drop in declaration order, so the tasks still pending drop after every callback that
+    /// could still settle one of their futures.
+    tasks: Tasks<()>,
 }
 
 /// A `Send` and `Sync` handle to a [`ClientLoop`], which runs work on the loop thread. Cloning it is cheap.
@@ -233,10 +241,16 @@ where
     }
 
     /// Run `job` on the loop's pool, off the loop thread, for blocking work whose result reaches the loop by other
-    /// means. A TLS handshake of [`set_tls_handshake`](ClientLoop::set_tls_handshake) is one. Where no worker can
-    /// spawn, the job runs inline on the calling thread, which is the loop thread for a handler that the loop called.
-    pub fn run_blocking(&self, job: impl FnOnce() + Send + 'static) {
-        self.pool.submit(Box::new(job), &self.shared.wake);
+    /// means. A TLS handshake of [`set_tls_handshake`](ClientLoop::set_tls_handshake) is one.
+    ///
+    /// # Errors
+    ///
+    /// [`Errno::EAGAIN`] when no worker thread can take the job. The job is dropped unrun rather than run on the calling
+    /// thread, which is the loop thread for a handler that the loop called.
+    pub fn run_blocking(&self, job: impl FnOnce() + Send + 'static) -> crate::Result<()> {
+        self.pool
+            .try_submit(Box::new(job), &self.shared.wake)
+            .map_err(|_| Errno::EAGAIN.into())
     }
 
     /// Stop the loop. [`ClientLoop::run`] returns at its next turn, and the loop takes no more work.
@@ -298,6 +312,7 @@ where
             shared,
             abandoned: Rc::new(RefCell::new(Vec::new())),
             in_turn: Rc::new(Cell::new(false)),
+            tasks: Tasks::new(),
         })
     }
 
@@ -504,14 +519,14 @@ where
         self.timers.remove(&(id.at, id.seq)).is_some()
     }
 
-    /// Run `job` on the loop's pool, off the loop thread, and run `done` on the loop thread with its result, or with
-    /// the payload of its panic. It is for work that blocks and that the ring cannot do, such as a call into a library
-    /// that talks to a server over sockets of its own. Where no worker can spawn, the job runs inline on the loop
-    /// thread, which waits for it.
+    /// Run `job` on the loop's pool, off the loop thread, and run `done` on the loop thread with its result. `done`
+    /// gets [`JoinError::Panic`] with the payload of the job's panic, or [`JoinError::Refused`] when no worker thread
+    /// can take the job. It is for work that blocks and that the ring cannot do, such as a call into a library that
+    /// talks to a server over sockets of its own, so the job never runs on the loop thread.
     pub fn offload<T: Send + 'static>(
         &mut self,
         job: impl FnOnce() -> T + Send + 'static,
-        done: impl FnOnce(&mut Self, std::thread::Result<T>) + 'static,
+        done: impl FnOnce(&mut Self, Result<T, JoinError>) + 'static,
     ) {
         let token = self.next_job;
         self.next_job += 1;
@@ -519,7 +534,7 @@ where
             token,
             Box::new(move |event_loop: &mut Self, outcome: Box<dyn Any + Send>| {
                 let outcome = outcome
-                    .downcast::<std::thread::Result<T>>()
+                    .downcast::<Result<T, JoinError>>()
                     .unwrap_or_else(|_| unreachable!("a job's outcome is its own type"));
                 done(event_loop, *outcome);
             }),
@@ -527,11 +542,18 @@ where
         let finished = Arc::clone(&self.finished);
         let shared = Arc::clone(&self.shared);
         let run: Job = Box::new(move || {
-            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).map_err(JoinError::Panic);
             publish(&finished, &shared.wake, (token, Box::new(outcome)));
         });
-        self.pool.enqueue(run);
-        self.unflushed += 1;
+        match self.pool.try_enqueue(run) {
+            Ok(()) => self.unflushed += 1,
+            // The refusal reaches `done` in a later turn, as an answer does.
+            Err(refused) => {
+                drop(refused);
+                let outcome: Result<T, JoinError> = Err(JoinError::Refused);
+                publish(&self.finished, &self.shared.wake, (token, Box::new(outcome)));
+            }
+        }
     }
 
     /// Stop the loop from its own thread, as [`LoopHandle::stop`] does.
@@ -646,18 +668,34 @@ where
                     .map(|(id, _)| *id)
                     .collect();
                 owed.sort();
+                // No later event answers what this one owes, so every callback runs before a panic among them goes on.
+                let mut first_panic = None;
+                let mut ran = |outcome: std::thread::Result<()>| {
+                    if let Err(panic) = outcome {
+                        first_panic.get_or_insert(panic);
+                    }
+                };
                 for id in owed {
                     if let Some((_, done)) = self.replies.remove(&id) {
-                        done(self, Err(reason));
+                        ran(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            done(self, Err(reason))
+                        })));
                     }
                 }
                 self.messages.remove(&conn);
                 #[cfg(feature = "net-client-starttls")]
                 if let Some(done) = self.tls.remove(&conn) {
-                    done(self, Err(reason));
+                    ran(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        done(self, Err(reason))
+                    })));
                 }
                 if let Some(done) = self.closes.remove(&conn) {
-                    done(self, reason);
+                    ran(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        done(self, reason)
+                    })));
+                }
+                if let Some(panic) = first_panic {
+                    std::panic::resume_unwind(panic);
                 }
             }
             #[cfg(feature = "net-client-starttls")]
@@ -710,9 +748,9 @@ where
     }
 }
 
-impl<U, F> ClientLoop<U, F>
+impl<U: 'static, F> ClientLoop<U, F>
 where
-    F: FnMut(&[u8], &mut U) -> Framing,
+    F: FnMut(&[u8], &mut U) -> Framing + 'static,
 {
     /// Run the loop until it is stopped. Work that a handle queued and the loop did not run is dropped as `run`
     /// returns, so a call that it held answers [`Dropped`].
@@ -754,14 +792,33 @@ where
     /// descriptor ready. It does not end the loop at a [`stop`](Self::stop), which the host reads with
     /// [`is_stopped`](Self::is_stopped).
     ///
+    /// A callback's panic goes on to the host. The loop is left with its descriptor ready, so the next turn runs what
+    /// the panic left.
+    ///
     /// # Errors
     ///
     /// A failure of the ring, and [`Errno::EDEADLK`] when a callback of this loop calls it.
     pub fn turn_ready(&mut self) -> crate::Result<()> {
-        /// Passes before the host gets its thread back.
-        const PASSES: u32 = 8;
         let _in_turn = self.enter_turn()?;
         self.shared.wake.unpark();
+        let turned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.ready_passes()));
+        if !matches!(turned, Ok(Ok(()))) {
+            // A turn that ended early skipped its last submit and its park. What it staged goes out, and the descriptor
+            // reads ready, so the next turn finishes the work.
+            let _ = self.client.core.engine.submit_and_flush_overflow();
+            self.shared.wake.rest();
+            self.shared.wake.poke();
+        }
+        match turned {
+            Ok(turned) => turned,
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    }
+
+    /// The passes of [`turn_ready`](Self::turn_ready).
+    fn ready_passes(&mut self) -> crate::Result<()> {
+        /// Passes before the host gets its thread back.
+        const PASSES: u32 = 8;
         for pass in 1..=PASSES {
             self.client.core.engine.submit_and_flush_overflow()?;
             self.client.core.tick_clock();
@@ -828,12 +885,14 @@ where
     }
 
     /// Arm a ring timer for the earliest of the timers and the pool's next deadline, unless one at least as early is in
-    /// flight. A ring timer whose timer was cancelled completes for nothing, and the turn it starts finds nothing due.
+    /// flight, and cancel the ring timer when no deadline is left. A ring timer whose timer was cancelled while a later
+    /// one remains completes for nothing, and the turn it starts finds nothing due.
     fn arm_ring_timer(&mut self, pool: Option<Duration>) -> crate::Result<()> {
         let now = Instant::now();
         let timer = self.timers.keys().next().map(|(at, _)| *at);
         let pool = pool.map(|d| now.checked_add(d).unwrap_or(now + FAR_OFF));
         let Some(due) = [timer, pool].into_iter().flatten().min() else {
+            self.client.cancel_ring_timer()?;
             return Ok(());
         };
         if self.client.ring_timer().is_some_and(|armed| armed <= due) {
@@ -870,11 +929,13 @@ where
         self.run_ready()
     }
 
-    /// Run everything that is ready without waiting, the outcomes of TLS handshakes and then the callbacks.
+    /// Run everything that is ready without waiting, the outcomes of TLS handshakes and then the callbacks, and poll
+    /// the tasks that they woke.
     fn run_ready(&mut self) -> crate::Result<()> {
         // A handshake's outcome arrives with a poke, which writes no completion while the loop is awake.
         self.client.drain_handshake_outcomes()?;
-        self.deliver_ready();
+        // In a pass, so a callback that wakes a task leaves the poke to the drain that ends it.
+        in_pass(self, &mut (), |event_loop, _| event_loop.deliver_ready());
         Ok(())
     }
 }

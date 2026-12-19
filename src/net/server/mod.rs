@@ -838,7 +838,9 @@ impl<U, AcceptFn, HeaderFn, BodyFn> Server<U, AcceptFn, HeaderFn, BodyFn> {
     ///
     /// The server neither reads nor closes `fd`. **`fd` must stay open while it is watched**, as it does when
     /// `on_ready` owns what `fd` belongs to. `on_ready` drains what made `fd` ready, since a wake comes only when the
-    /// descriptor's state changes. It has no access to the server.
+    /// descriptor's state changes. It has no access to the server. A panic in `on_ready` unwinds out of
+    /// [`serve_forever`](Self::serve_forever), as one in any of the server's callbacks does, so a host that keeps
+    /// serving catches it inside `on_ready`.
     ///
     /// # Errors
     ///

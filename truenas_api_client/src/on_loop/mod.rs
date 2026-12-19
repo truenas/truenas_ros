@@ -3,8 +3,8 @@
 //! [`attach`] installs a driver in a loop that runs the sessions of [`ApiClient`](crate::ApiClient) with no pump. The
 //! loop's callbacks bring each dial, frame and close to its session, and its timers bring each deadline. Each answer
 //! runs a callback with the loop, as the loop's own operations do, so a callback can start the next operation.
-//! [`ApiLoopExt`] holds the operations, each with a future form that an executor on the loop thread polls, and an
-//! [`ApiHandle`] runs them from any other thread.
+//! [`ApiLoopExt`] holds the operations, each with a future form that a task of the loop ([`ClientLoop::spawn`]) or any
+//! other executor on the loop thread polls, and an [`ApiHandle`] runs them from any other thread.
 //!
 //! The loop runs on its own thread with [`ClientLoop::run`], or another loop drives it on the same thread: a server
 //! watches its ring with `add_reader`, or an async runtime with its fd watcher, and calls [`ClientLoop::turn_ready`]
@@ -31,7 +31,8 @@ pub use handle::ApiHandle;
 // What a host names to build and run a loop, so that a consumer of this client alone need not import `truenas_ros`.
 pub use truenas_ros::net::Framing;
 pub use truenas_ros::net::client::{
-    ClientConfig, ClientLoop, Dropped, LoopHandle, LoopOptions, OffloadBounds, Pending, Stopped,
+    ClientConfig, ClientLoop, Dropped, JoinError, JoinHandle, LoopHandle, LoopOptions, OffloadBounds, Pending, Stopped,
+    TaskLoop,
 };
 pub use truenas_ros::ws::WsState;
 
@@ -870,7 +871,8 @@ where
 ///
 /// Each callback runs on the loop thread with the loop, once, after the operation that took it has returned. A
 /// callback that the loop drops unrun, because the loop went first, drops what it captured. Each operation has a future
-/// form, which an executor on the loop thread polls, that resolves with what the callback would have been given.
+/// form, which a task of the loop or any other executor on the loop thread polls, that resolves with what the callback
+/// would have been given.
 /// On a loop with no client attached each operation is refused with [`ApiError::Closed`]. It is sealed, so that
 /// operations can be added to it: [`ClientLoop`] is its only implementation.
 pub trait ApiLoopExt: sealed::Sealed {
