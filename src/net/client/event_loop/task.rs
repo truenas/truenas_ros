@@ -32,13 +32,13 @@ std::thread_local! {
     /// outside a poll.
     static CURRENT_LOOP: Cell<Option<NonNull<dyn Any>>> = const { Cell::new(None) };
 
-    /// Which task that poll is running. A cell of its own rather than the fs reactor's, since a task id is unique only
-    /// within its table.
-    static CURRENT_LOOP_TASK: Cell<Option<TaskId>> = const { Cell::new(None) };
+    /// Which loop and which of its tasks that poll is running, since a task id is unique only within its table and two
+    /// loops can share a thread.
+    static CURRENT_LOOP_TASK: Cell<Option<(u64, TaskId)>> = const { Cell::new(None) };
 }
 
 /// Restore [`CURRENT_LOOP_TASK`] on scope exit, a panic included.
-struct RestoreLoopTask(Option<TaskId>);
+struct RestoreLoopTask(Option<(u64, TaskId)>);
 
 impl Drop for RestoreLoopTask {
     fn drop(&mut self) {
@@ -60,7 +60,7 @@ where
 
     fn with_facade<R>(&mut self, _: &mut (), _: (), id: TaskId, poll: impl FnOnce() -> R) -> R {
         let _in_turn = InTurn::mark(&self.in_turn);
-        let _task = RestoreLoopTask(CURRENT_LOOP_TASK.with(|c| c.replace(Some(id))));
+        let _task = RestoreLoopTask(CURRENT_LOOP_TASK.with(|c| c.replace(Some((self.loop_id, id)))));
         park_any(&CURRENT_LOOP, self, poll)
     }
 }
@@ -69,10 +69,10 @@ impl<U: 'static, F> ClientLoop<U, F>
 where
     F: FnMut(&[u8], &mut U) -> Framing + 'static,
 {
-    /// Start a task: `body` builds the future from the [`TaskLoop`] it will reach the loop through, and the loop polls
-    /// it once before this returns, so its first operations are under way when the caller resumes. `body` runs inside
-    /// that first poll. Outside a turn, a host that drives the loop with [`turn_ready`](Self::turn_ready) calls
-    /// [`flush`](Self::flush) after it, as after any operation it starts.
+    /// Start a task. `body` builds the future from the [`TaskLoop`] that the task reaches the loop through. The loop
+    /// polls the task once before this returns, so its first operations are under way when the caller resumes. `body`
+    /// runs inside that first poll. Outside a turn, a host that drives the loop with [`turn_ready`](Self::turn_ready)
+    /// calls [`flush`](Self::flush) after it, as after any operation it starts.
     ///
     /// The task ends by returning. The [`JoinHandle`] resolves with its output, and dropping the handle detaches the
     /// task, so it is not `#[must_use]`.
@@ -90,7 +90,7 @@ where
 
     /// Poll every task woken since the last pass. A turn polls the tasks that its callbacks wake before it returns, so
     /// this is for code outside a turn that woke a task, by settling a [`oneshot`](super::oneshot) for one, and wants
-    /// it to run now.
+    /// it to run now. What the tasks start is only staged until a turn or a [`flush`](Self::flush) submits it.
     pub fn run_woken(&mut self) {
         drain(self, &mut ());
     }
@@ -98,15 +98,16 @@ where
 
 /// A task's way to its loop.
 ///
-/// [`ClientLoop::spawn`] hands it to the task's body, and it reaches the loop only while that task is being polled. Used
-/// out of turn, or by another task that it was moved to, it debug-asserts, and a release build refuses the call as each
-/// method says. At teardown a destructor may reach it legitimately, and there the call is refused quietly.
+/// [`ClientLoop::spawn`] hands it to the task's body, and it reaches the loop only while that task is being polled.
+/// Used out of turn, or by another task that it was moved to, it debug-asserts, and a release build refuses the call as
+/// each method says. At teardown a destructor may reach it legitimately, and there the call is refused quietly.
 pub struct TaskLoop<U, F>
 where
     F: FnMut(&[u8], &mut U) -> Framing,
 {
-    /// `None` cannot happen, since a body is built inside its own first poll, and it refuses every call if it ever does.
-    task: Option<TaskId>,
+    /// The loop and the task it belongs to. `None` cannot happen, since a body is built inside its own first poll, and
+    /// it refuses every call if it ever does.
+    task: Option<(u64, TaskId)>,
     /// `!Send` and `!Sync`, as the loop is.
     _loop: PhantomData<*mut ClientLoop<U, F>>,
 }
@@ -158,10 +159,13 @@ where
         reached
     }
 
-    /// [`ClientLoop::sleep`] on this task's loop. Refused, it resolves at once.
-    pub fn sleep(&self, after: Duration) -> Sleep {
-        self.with(|event_loop| event_loop.sleep(after))
-            .unwrap_or_else(Sleep::gone)
+    /// [`ClientLoop::sleep`] on this task's loop.
+    ///
+    /// # Errors
+    ///
+    /// Refused, it answers [`Errno::EINVAL`], or [`Errno::ECANCELED`] at teardown.
+    pub fn sleep(&self, after: Duration) -> io::Result<Sleep> {
+        self.with(|event_loop| event_loop.sleep(after)).ok_or_else(refused)
     }
 
     /// [`ClientLoop::offload_fut`] on this task's loop. Refused, the job does not run, and the future resolves
@@ -175,7 +179,8 @@ where
     ///
     /// # Errors
     ///
-    /// Those of [`ClientLoop::connect_fut`]. Refused, it answers [`Errno::EINVAL`], or [`Errno::ECANCELED`] at teardown.
+    /// Those of [`ClientLoop::connect_fut`]. Refused, it answers [`Errno::EINVAL`], or [`Errno::ECANCELED`] at
+    /// teardown.
     pub fn connect_fut(&self, addr: ServerAddr, opts: ConnectOpts, state: U) -> io::Result<ConnectFuture> {
         self.with(|event_loop| event_loop.connect_fut(addr, opts, state))
             .unwrap_or_else(|| Err(refused()))
@@ -185,10 +190,18 @@ where
     ///
     /// # Errors
     ///
-    /// Those of [`ClientLoop::request_fut`]. Refused, it answers [`Errno::EINVAL`], or [`Errno::ECANCELED`] at teardown.
+    /// Those of [`ClientLoop::request_fut`]. Refused, it answers [`Errno::EINVAL`], or [`Errno::ECANCELED`] at
+    /// teardown.
     pub fn request_fut(&self, conn: ConnId, pdu: Vec<u8>) -> io::Result<ReplyFuture> {
-        self.with(|event_loop| event_loop.request_fut(conn, pdu))
-            .unwrap_or_else(|| Err(refused()))
+        let mut pdu = Some(pdu);
+        let sent = self.with(|event_loop| event_loop.request_fut(conn, pdu.take().unwrap_or_default()));
+        sent.unwrap_or_else(|| {
+            // A refused PDU is scrubbed whatever the loop's setting, which teardown may already have taken.
+            if let Some(mut pdu) = pdu {
+                crate::scrub::scrub_vec(&mut pdu);
+            }
+            Err(refused())
+        })
     }
 
     /// [`ClientLoop::spawn`] on this task's loop. The child is polled once inline, so two children spawned back to back

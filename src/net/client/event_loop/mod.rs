@@ -51,6 +51,14 @@ pub struct TimerId {
     seq: u64,
 }
 
+/// What a future dropped before it resolved leaves for the loop's next turn to undo.
+enum Abandoned {
+    /// A sleep's timer, cancelled so that the loop does not wake for it.
+    Timer(TimerId),
+    /// A dial's connection, which came up with nobody to take it, closed at once.
+    Conn(ConnId),
+}
+
 /// The loop has stopped, or is gone, so it takes no more work.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Stopped;
@@ -161,11 +169,14 @@ where
     finished: Arc<Mutex<VecDeque<Finished>>>,
     inbox: Arc<Inbox<U, F>>,
     shared: Arc<LoopShared>,
-    /// The timers of sleeps dropped before they fired, which the next turn cancels before it waits.
-    abandoned: Rc<RefCell<Vec<TimerId>>>,
+    /// What futures dropped before they resolved left behind, which the next turn undoes before it waits.
+    abandoned: Rc<RefCell<Vec<Abandoned>>>,
     /// Set while a turn runs or a task is polled, so that [`turn`](Self::turn), [`turn_ready`](Self::turn_ready) and
     /// [`run`](Self::run) can refuse to run inside one.
     in_turn: Rc<Cell<bool>>,
+    /// This loop's identity, which a [`TaskLoop`] checks, since two loops on one thread both number their tasks from
+    /// the same start.
+    loop_id: u64,
     /// **Last**, since fields drop in declaration order, so the tasks still pending drop after every callback that
     /// could still settle one of their futures.
     tasks: Tasks<()>,
@@ -245,8 +256,8 @@ where
     ///
     /// # Errors
     ///
-    /// [`Errno::EAGAIN`] when no worker thread can take the job. The job is dropped unrun rather than run on the calling
-    /// thread, which is the loop thread for a handler that the loop called.
+    /// [`Errno::EAGAIN`] when no worker thread can take the job. The job is dropped unrun rather than run on the
+    /// calling thread, which is the loop thread for a handler that the loop called.
     pub fn run_blocking(&self, job: impl FnOnce() + Send + 'static) -> crate::Result<()> {
         self.pool
             .try_submit(Box::new(job), &self.shared.wake)
@@ -271,7 +282,8 @@ where
     }
 
     /// As [`new`](Self::new), on the ring and with the pool that `opts` gives. It refuses a ring as
-    /// [`Client::with_ring`] does, and pool bounds past the thread cap with [`Error::Validation`].
+    /// [`Client::with_ring`] does, and pool bounds past the thread cap with [`Error::Validation`]. It fails with
+    /// [`Errno::EAGAIN`] when the kernel refuses the first submit for want of memory.
     pub fn with_options(config: super::ClientConfig, framer: F, opts: LoopOptions) -> crate::Result<Self> {
         let widest = opts.pool.floor.max(opts.pool.ceiling);
         if widest > MAX_OFFLOAD_THREADS {
@@ -285,9 +297,12 @@ where
         };
         client.pin_wake()?;
         let shared = Arc::clone(&client.core.engine.shared);
-        // After the wake READ is armed, as `activate` requires. The READ goes to the kernel and the loop parks before
-        // any turn, so a host that waits on the descriptor before its first `turn_ready` hears a poke.
+        // `activate` needs the wake READ armed first. The READ goes to the kernel and the loop parks before any turn,
+        // so a host that waits on the descriptor before its first `turn_ready` hears a poke.
         client.core.engine.submit_and_flush_overflow()?;
+        if client.core.engine.ring.staged_count() > 0 {
+            return Err(Errno::EAGAIN.into());
+        }
         shared.wake.activate();
         shared.wake.rest();
         Ok(ClientLoop {
@@ -312,6 +327,11 @@ where
             shared,
             abandoned: Rc::new(RefCell::new(Vec::new())),
             in_turn: Rc::new(Cell::new(false)),
+            loop_id: {
+                // Plain std atomic: an id fetch is not a cross-thread protocol, and loom need not model it.
+                static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            },
             tasks: Tasks::new(),
         })
     }
@@ -580,12 +600,17 @@ where
         Ok(InTurn::mark(&self.in_turn))
     }
 
-    /// Cancel the timers of sleeps dropped before they fired, so that the loop does not wake for them.
+    /// Undo what futures dropped before they resolved left behind.
     fn cancel_abandoned(&mut self) {
         // Taken out first, since dropping a timer's callback may drop a sleep that joins the list.
         let abandoned = std::mem::take(&mut *self.abandoned.borrow_mut());
-        for timer in abandoned {
-            self.cancel_timer(timer);
+        for left in abandoned {
+            match left {
+                Abandoned::Timer(timer) => {
+                    self.cancel_timer(timer);
+                }
+                Abandoned::Conn(conn) => self.close_now(conn),
+            }
         }
     }
 
@@ -731,8 +756,8 @@ where
         }
     }
 
-    /// Run the handler of `sock`, which goes back unless the call replaced it or closed the socket. It goes back when it
-    /// panics too.
+    /// Run the handler of `sock`, which goes back unless the call replaced it or closed the socket. It goes back when
+    /// it panics too.
     #[cfg(feature = "net-client-udp")]
     fn deliver_datagram(&mut self, sock: SockId, outcome: Result<Vec<u8>, Errno>) {
         let Some(mut handler) = self.datagrams.remove(&sock) else {
@@ -755,16 +780,21 @@ where
     /// Run the loop until it is stopped. Work that a handle queued and the loop did not run is dropped as `run`
     /// returns, so a call that it held answers [`Dropped`].
     ///
+    /// A callback's panic goes on to the host, and the loop is left as [`turn`](Self::turn) leaves it.
+    ///
     /// # Errors
     ///
     /// A failure of the ring, and [`Errno::EDEADLK`] when a callback of this loop calls it, since the turn that runs it
     /// has not returned.
     pub fn run(&mut self) -> crate::Result<()> {
         let _in_turn = self.enter_turn()?;
-        self.shared.wake.unpark();
-        while !self.shared.stop_requested() {
-            self.turn_once(None)?;
-        }
+        self.shared.wake.unpark_awake();
+        self.or_recover(|event_loop| {
+            while !event_loop.shared.stop_requested() {
+                event_loop.turn_once(None)?;
+            }
+            Ok(())
+        })?;
         self.close_inbox();
         Ok(())
     }
@@ -772,14 +802,17 @@ where
     /// Run what is ready, then wait in the ring for at most `wait`, or until the next timer when that is sooner, and
     /// run what the wait brought. `None` waits until something happens.
     ///
+    /// A callback's panic goes on to the host. The loop is left with its descriptor ready, so the next turn runs what
+    /// the panic left.
+    ///
     /// # Errors
     ///
     /// A failure of the ring, and [`Errno::EDEADLK`] when a callback of this loop calls it, since the turn that runs it
     /// has not returned.
     pub fn turn(&mut self, wait: Option<Duration>) -> crate::Result<()> {
         let _in_turn = self.enter_turn()?;
-        self.shared.wake.unpark();
-        self.turn_once(wait)
+        self.shared.wake.unpark_awake();
+        self.or_recover(|event_loop| event_loop.turn_once(wait))
     }
 
     /// Run what is ready and return without waiting, for a host loop that drives this one on the same thread in place
@@ -797,20 +830,29 @@ where
     ///
     /// # Errors
     ///
-    /// A failure of the ring, and [`Errno::EDEADLK`] when a callback of this loop calls it.
+    /// A failure of the ring, and [`Errno::EDEADLK`] when a callback of this loop calls it. [`Errno::EAGAIN`] when the
+    /// kernel refuses the last submit for want of memory. The descriptor may then never read ready, so the host calls
+    /// [`flush`](Self::flush) again after a delay.
     pub fn turn_ready(&mut self) -> crate::Result<()> {
         let _in_turn = self.enter_turn()?;
-        self.shared.wake.unpark();
-        let turned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.ready_passes()));
-        if !matches!(turned, Ok(Ok(()))) {
-            // A turn that ended early skipped its last submit and its park. What it staged goes out, and the descriptor
-            // reads ready, so the next turn finishes the work.
+        self.shared.wake.unpark_awake();
+        self.or_recover(Self::ready_passes)?;
+        self.submitted_all()
+    }
+
+    /// Run `body`, a run, a turn or a flush, and pass on its result or its panic. One that ends early has skipped its
+    /// last submit and its park, so what it staged goes out, and a `NOP` makes the descriptor read ready for the next
+    /// turn to finish the work. The wake READ goes back first, since an early end can leave none in flight.
+    fn or_recover(&mut self, body: impl FnOnce(&mut Self) -> crate::Result<()>) -> crate::Result<()> {
+        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body(self)));
+        if !matches!(ran, Ok(Ok(()))) {
+            let _ = self.client.ensure_wake_armed();
+            let _ = self.client.stage_nop();
             let _ = self.client.core.engine.submit_and_flush_overflow();
             self.shared.wake.rest();
-            self.shared.wake.poke();
         }
-        match turned {
-            Ok(turned) => turned,
+        match ran {
+            Ok(ran) => ran,
             Err(panic) => std::panic::resume_unwind(panic),
         }
     }
@@ -819,6 +861,7 @@ where
     fn ready_passes(&mut self) -> crate::Result<()> {
         /// Passes before the host gets its thread back.
         const PASSES: u32 = 8;
+        self.client.ensure_wake_armed()?;
         for pass in 1..=PASSES {
             self.client.core.engine.submit_and_flush_overflow()?;
             self.client.core.tick_clock();
@@ -865,21 +908,39 @@ where
     ///
     /// # Errors
     ///
-    /// A failure of the ring.
+    /// A failure of the ring, and [`Errno::EAGAIN`] as [`turn_ready`](Self::turn_ready) answers it.
     pub fn flush(&mut self) -> crate::Result<()> {
         if self.in_turn.get() {
             return Ok(());
         }
-        self.shared.wake.rest();
-        self.cancel_abandoned();
-        let pool = flush_pool(&self.pool, std::mem::take(&mut self.unflushed));
-        self.arm_ring_timer(pool)?;
-        self.client.core.engine.submit_and_flush_overflow()?;
+        self.or_recover(|event_loop| {
+            event_loop.shared.wake.rest();
+            event_loop.cancel_abandoned();
+            let pool = flush_pool(&event_loop.pool, std::mem::take(&mut event_loop.unflushed));
+            event_loop.arm_ring_timer(pool)?;
+            event_loop.client.core.engine.submit_and_flush_overflow()?;
+            Ok(())
+        })?;
+        self.submitted_all()
+    }
+
+    /// Submit once more what the kernel left staged, and fail with [`Errno::EAGAIN`] if it takes none of it again. It
+    /// refuses a submit only for want of memory, and a host that then waits on the descriptor would wait for
+    /// operations, the wake's `READ` among them, that the kernel never saw.
+    fn submitted_all(&mut self) -> crate::Result<()> {
+        let engine = &mut self.client.core.engine;
+        if engine.ring.staged_count() > 0 {
+            engine.submit_and_flush_overflow()?;
+        }
+        if engine.ring.staged_count() > 0 {
+            return Err(Errno::EAGAIN.into());
+        }
         Ok(())
     }
 
     /// Whether the loop was asked to stop, by [`stop`](Self::stop) or [`LoopHandle::stop`]. [`run`](Self::run) returns
-    /// once it is, and a host that drives the loop with [`turn_ready`](Self::turn_ready) lets it go.
+    /// once it is, and a host that drives the loop with [`turn_ready`](Self::turn_ready) lets it go. A server reader
+    /// that turns the loop answers `false` then, so the server stops watching the ring.
     pub fn is_stopped(&self) -> bool {
         self.shared.stop_requested()
     }
@@ -903,6 +964,7 @@ where
     }
 
     fn turn_once(&mut self, wait: Option<Duration>) -> crate::Result<()> {
+        self.client.ensure_wake_armed()?;
         self.run_ready()?;
         self.cancel_abandoned();
         let now = Instant::now();
@@ -916,7 +978,7 @@ where
         match self.shared.wake.park() {
             Park::Block => {
                 let waited = self.client.core.engine.ring.submit_and_wait_for(1, timeout);
-                self.shared.wake.unpark();
+                self.shared.wake.unpark_awake();
                 waited?;
             }
             Park::Drain => self.client.core.engine.submit_and_flush_overflow()?,

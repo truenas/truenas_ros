@@ -6,7 +6,7 @@
 //! [`ApiLoopExt`] holds the operations, each with a future form that a task of the loop ([`ClientLoop::spawn`]) or any
 //! other executor on the loop thread polls, and an [`ApiHandle`] runs them from any other thread.
 //!
-//! The loop runs on its own thread with [`ClientLoop::run`], or another loop drives it on the same thread: a server
+//! The loop runs on its own thread with [`ClientLoop::run`], or another loop drives it on the same thread. A server
 //! watches its ring with `add_reader`, or an async runtime with its fd watcher, and calls [`ClientLoop::turn_ready`]
 //! whenever the ring reads ready.
 //!
@@ -102,8 +102,10 @@ pub fn api_loop(cfg: ApiConfig, opts: LoopOptions) -> Result<(ApiLoop, ApiHandle
 /// The loop's [`ClientConfig`] must let the client's frames through. Every frame arrives with no request awaiting it,
 /// so the loop needs `expect_server_push` or no `match_replies`. A message may be as long as
 /// [`ApiConfig::max_message_bytes`], and a subscribed session may be silent for hours, so `idle_timeout` and
-/// `response_timeout` must be `None`. The driver holds the client to [`ApiConfig::max_sessions`] itself, whatever the
-/// loop's pool holds.
+/// `response_timeout` must be `None`. The driver holds the client to [`ApiConfig::max_sessions`] sessions itself,
+/// whatever the loop's pool holds. A dial that a close abandons still holds its pool slot until it ends. A send that
+/// the loop refuses for want of room ends its session, so a host whose sessions upload gives the loop the
+/// `max_send_backlog` of [`ApiConfig::client_config`].
 ///
 /// Each dial passes [`ApiConfig::connect_timeout`] as its connect timeout, which links a timeout to the connect. A
 /// loop's ring is sized for that link only when its own `ClientConfig::connect_timeout` is set, so a host sets one, or
@@ -112,7 +114,8 @@ pub fn api_loop(cfg: ApiConfig, opts: LoopOptions) -> Result<(ApiLoop, ApiHandle
 ///
 /// # Errors
 ///
-/// [`ApiError::Attach`] with the rule that the loop breaks, and the refusals of [`validate_endpoint`].
+/// [`ApiError::Attach`] with the rule that the loop breaks, the refusals of [`validate_endpoint`], and
+/// [`ApiError::Io`] for an [`ApiConfig`] under which no session could open.
 pub fn attach<U, F>(lp: &mut ClientLoop<U, F>, cfg: ApiConfig) -> Result<ApiHandle<U, F>, ApiError>
 where
     U: ApiConn,
@@ -132,6 +135,7 @@ where
         return Err(ApiError::Attach(AttachError::ResponseTimeout));
     }
     validate_endpoint(&cfg.endpoint)?;
+    cfg.validate()?;
     if lp.local::<Shared<U, F>>().is_some() {
         return Err(ApiError::Attach(AttachError::AlreadyAttached));
     }
@@ -177,9 +181,15 @@ where
     lp.local::<Shared<U, F>>().cloned()
 }
 
+/// The least delay of the bulk tick's timer.
+const MIN_TICK_DELAY: Duration = Duration::from_millis(1);
+
+/// Why an operation on a loop with no client attached fails.
+const NOT_ATTACHED: &str = "no API client is attached to this loop";
+
 fn not_attached() -> ApiError {
     ApiError::Closed {
-        reason: "no API client is attached to this loop".into(),
+        reason: NOT_ATTACHED.into(),
     }
 }
 
@@ -484,19 +494,20 @@ where
         drop(spare);
     }
 
-    /// Set `session`'s close handler, as [`set_on_event`](Self::set_on_event) sets its event handler.
+    /// Set `session`'s close handler, as [`set_on_event`](Self::set_on_event) sets its event handler. A handler for a
+    /// session that has ended already runs from a timer of no delay, so that one set too late still runs once.
     fn set_on_closed(lp: &mut ClientLoop<U, F>, session: SessionId, handler: OnClosed<U, F>) {
-        let Some(rc) = shared(lp) else {
-            return;
-        };
-        let spare = {
-            let mut d = rc.borrow_mut();
-            match d.sessions.get_mut(&session.0) {
-                Some(slot) => slot.on_closed.replace(handler),
-                None => Some(handler),
-            }
+        let (spare, late) = match shared(lp) {
+            Some(rc) => match rc.borrow_mut().sessions.get_mut(&session.0) {
+                Some(slot) => (slot.on_closed.replace(handler), None),
+                None => (None, Some((handler, "the session is not open".to_owned()))),
+            },
+            None => (None, Some((handler, NOT_ATTACHED.to_owned()))),
         };
         drop(spare);
+        if let Some((handler, reason)) = late {
+            lp.timer(Duration::ZERO, move |lp| handler(lp, reason));
+        }
     }
 
     /// The dial of a session's connection, which `conn` names, ended.
@@ -640,7 +651,10 @@ where
                 if let Some((timer, _)) = armed {
                     lp.cancel_timer(timer);
                 }
-                let timer = lp.timer(at.saturating_duration_since(Instant::now()), Self::on_tick);
+                // A tick of zero would otherwise fire on every turn while its items wait on a session that is not
+                // ready, as the pump's own wait is floored too.
+                let after = at.saturating_duration_since(Instant::now()).max(MIN_TICK_DELAY);
+                let timer = lp.timer(after, Self::on_tick);
                 self.tick = Some((timer, at));
             }
             _ => {}
@@ -742,12 +756,14 @@ where
                 }
             }
             // A pending subscription takes updates too, since an event source sends its first state before the
-            // subscribe's answer.
+            // subscribe's answer. An update that came while the server subscription to its collection was ending is
+            // that subscription's, so only an answered subscription takes it.
             ApiEvent::CollectionUpdate { session, update } => {
                 let handlers: Vec<(CallId, OnUpdate<U, F>)> = self
                     .subs
                     .iter_mut()
                     .filter(|s| s.conn == session.0 && (s.collection == update.collection || s.collection == "*"))
+                    .filter(|s| s.sub.is_some() || !update.ending)
                     .filter_map(|s| s.on_update.take().map(|handler| (s.call, handler)))
                     .collect();
                 routed.run = if handlers.is_empty() {
@@ -756,7 +772,8 @@ where
                     Some(Delivery::Updates(handlers, update))
                 };
             }
-            // The server ends what it has answered, as the session forgets it.
+            // The server ends what it has answered, as the session forgets it. The session has failed the subscribes
+            // still in flight for the collection already.
             ApiEvent::SubscriptionEnded {
                 session,
                 collection,
@@ -815,13 +832,23 @@ where
     U: ApiConn,
     F: FnMut(&[u8], &mut U) -> Framing + 'static,
 {
-    /// Run the callback with the driver free, and give a handler back to the driver unless the callback replaced it or
-    /// its session or subscription ended meanwhile. A handler goes back when it panics too. Every handler of an update
-    /// hears it before the first panic goes on.
+    /// Drop what the event ended, then run the callback with the driver free. A panic in a drop neither stops the
+    /// callback nor loses a handler that it carries, and the callback's own panic goes on first.
     fn run(self, lp: &mut ClientLoop<U, F>, rc: &Shared<U, F>) {
         let Routed { run, slot, subs } = self;
-        drop(slot);
-        drop(subs);
+        let dropped = panic::catch_unwind(AssertUnwindSafe(move || drop((slot, subs))));
+        let delivered = panic::catch_unwind(AssertUnwindSafe(|| Self::deliver(run, lp, rc)));
+        for outcome in [delivered, dropped] {
+            if let Err(panic) = outcome {
+                panic::resume_unwind(panic);
+            }
+        }
+    }
+
+    /// Run the callback, and give a handler back to the driver unless the callback replaced it or its session or
+    /// subscription ended meanwhile. A handler goes back when it panics too. Every handler of an update hears it before
+    /// the first panic goes on.
+    fn deliver(run: Option<Delivery<U, F>>, lp: &mut ClientLoop<U, F>, rc: &Shared<U, F>) {
         let Some(run) = run else {
             return;
         };
@@ -874,7 +901,7 @@ where
 /// form, which a task of the loop or any other executor on the loop thread polls, that resolves with what the callback
 /// would have been given.
 /// On a loop with no client attached each operation is refused with [`ApiError::Closed`]. It is sealed, so that
-/// operations can be added to it: [`ClientLoop`] is its only implementation.
+/// operations can be added to it. [`ClientLoop`] is its only implementation.
 pub trait ApiLoopExt: sealed::Sealed {
     /// Open a session: the dial, under [`SessionOpts::personality`] when it names one, the upgrade and the setup.
     /// `done` runs once with the session when it is ready, or with why it never became ready.
@@ -893,7 +920,8 @@ pub trait ApiLoopExt: sealed::Sealed {
         done: impl FnOnce(&mut Self, Result<SessionId, ApiError>) + 'static,
     ) -> Result<SessionId, ApiError>;
 
-    /// [`api_open`](Self::api_open) as a future, which resolves with a refusal at once.
+    /// [`api_open`](Self::api_open) as a future, which resolves with a refusal at once. Dropping the future before it
+    /// resolves closes the session.
     fn api_open_fut(&mut self, opts: SessionOpts) -> OpenFuture;
 
     /// Call `method` on `session` and run `done` once with the result, or with why there is none. `params` must
@@ -926,6 +954,11 @@ pub trait ApiLoopExt: sealed::Sealed {
     /// The updates of an event source's first state come before `done` runs. The session's
     /// [event handler](Self::api_on_event) hears when the server ends the subscription.
     ///
+    /// Avoid two subscriptions to one collection on one session. They share one subscription on the server, which
+    /// sends each update once, and each handler hears it once. The later one misses the first state that some event
+    /// sources send a new subscription. One handler that passes each update on to the parts of a program that want it
+    /// misses nothing.
+    ///
     /// # Errors
     ///
     /// The refusals of [`ApiClient::subscribe_start`](crate::ApiClient::subscribe_start). Neither callback runs.
@@ -937,7 +970,8 @@ pub trait ApiLoopExt: sealed::Sealed {
         done: impl FnOnce(&mut Self, Result<SubscriptionId, ApiError>) + 'static,
     ) -> Result<CallId, ApiError>;
 
-    /// [`api_subscribe`](Self::api_subscribe) as a future, which resolves with a refusal at once.
+    /// [`api_subscribe`](Self::api_subscribe) as a future, which resolves with a refusal at once. Dropping the future
+    /// before it resolves ends the subscription once the server has answered.
     fn api_subscribe_fut(
         &mut self,
         session: SessionId,
@@ -945,7 +979,9 @@ pub trait ApiLoopExt: sealed::Sealed {
         on_update: impl FnMut(&mut Self, CollectionUpdate) + 'static,
     ) -> ApiFuture<SubscriptionId>;
 
-    /// End `sub` (`core.unsubscribe`), whose handler hears no more updates once `done` runs.
+    /// End `sub`, whose handler hears no more updates once `done` runs. The last subscription of its session to its
+    /// collection ends the server's with `core.unsubscribe`. One that times out keeps its handler until the server's
+    /// late answer ends the subscription.
     ///
     /// # Errors
     ///
@@ -1003,7 +1039,8 @@ pub trait ApiLoopExt: sealed::Sealed {
 
     /// Run `handler` with the reason once `session` closes, after its pending calls have failed. It replaces the
     /// session's earlier handler. A session that never became ready reports to its open instead, and drops this
-    /// handler unrun.
+    /// handler unrun. A session that has ended already runs it at the loop's next turn, with the reason "the session is
+    /// not open".
     fn api_on_closed(&mut self, session: SessionId, handler: impl FnOnce(&mut Self, String) + 'static);
 }
 
@@ -1029,7 +1066,12 @@ where
     fn api_open_fut(&mut self, opts: SessionOpts) -> OpenFuture {
         let (settle, settled) = oneshot();
         match self.api_open(opts, move |_, result| settle.settle(result)) {
-            Ok(session) => OpenFuture::waiting(session, settled),
+            Ok(session) => {
+                let handle = self.handle();
+                OpenFuture::waiting(session, settled, move |session| {
+                    let _ = handle.submit(move |lp| lp.api_close(session));
+                })
+            }
             Err(e) => OpenFuture::refused(e),
         }
     }
@@ -1074,8 +1116,21 @@ where
         on_update: impl FnMut(&mut Self, CollectionUpdate) + 'static,
     ) -> ApiFuture<SubscriptionId> {
         let (settle, settled) = oneshot();
-        match self.api_subscribe(session, collection, on_update, move |_, result| settle.settle(result)) {
-            Ok(_) => ApiFuture::waiting(settled),
+        // A subscription whose future went first, or drops it untaken, has nobody to end it.
+        let subscribed = self.api_subscribe(session, collection, on_update, move |lp, result| {
+            if let Err(Ok(sub)) = settle.try_settle(result) {
+                let _ = lp.api_unsubscribe(session, sub, |_, _| {});
+            }
+        });
+        match subscribed {
+            Ok(_) => {
+                let handle = self.handle();
+                ApiFuture::waiting(settled).undone_by(move |sub| {
+                    let _ = handle.submit(move |lp| {
+                        let _ = lp.api_unsubscribe(session, sub, |_, _| {});
+                    });
+                })
+            }
             Err(e) => ApiFuture::refused(e),
         }
     }

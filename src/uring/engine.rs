@@ -42,6 +42,10 @@ pub(crate) struct StageSeam {
     /// Refuse the next stage with `EBUSY`, as `push_sqe` answers a full SQ whose flush moved nothing.
     #[cfg(test)]
     pub(crate) refuse_next: bool,
+    /// Refuse this many submits of [`Engine::submit_and_flush_overflow`], as the kernel refuses one for want of memory,
+    /// so what is staged stays staged.
+    #[cfg(test)]
+    pub(crate) refuse_submits: u32,
 }
 
 impl StageSeam {
@@ -51,6 +55,16 @@ impl StageSeam {
             return Err(errno::Errno::EBUSY);
         }
         Ok(())
+    }
+
+    #[inline]
+    fn submit_refused(&mut self) -> bool {
+        #[cfg(test)]
+        if self.refuse_submits > 0 {
+            self.refuse_submits -= 1;
+            return true;
+        }
+        false
     }
 }
 
@@ -212,7 +226,9 @@ impl Engine {
     /// A bare `submit` carries no `IORING_ENTER_GETEVENTS`, so it leaves the backlog in the kernel. `cq_overflowed` is
     /// a plain load, so a ring with no backlog makes no extra enter.
     pub(crate) fn submit_and_flush_overflow(&mut self) -> errno::Result<()> {
-        self.ring.submit()?;
+        if !self.stage_seam.submit_refused() {
+            self.ring.submit()?;
+        }
         if self.ring.cq_overflowed() {
             self.ring.flush_overflow()?;
         }

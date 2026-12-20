@@ -177,10 +177,17 @@ impl WakeHandle {
 
     /// The loop is awake again. A poke that arrived while it was parked wrote the eventfd, and the armed `READ`
     /// completes for it.
-    ///
-    /// It swaps rather than stores, so a loop that unparks while awake reads a poke's [`NOTIFIED`] and what the poke
-    /// published instead of overwriting them.
     pub(crate) fn unpark(&self) {
+        if self.state.load(Ordering::Acquire) != LEGACY {
+            self.state.store(ACTIVE, Ordering::Release);
+        }
+    }
+
+    /// [`unpark`](Self::unpark), for a loop that may unpark while it is awake, as a client loop does as each of its
+    /// turns begins. It swaps rather than stores, so the loop acquires what a poke published before it set
+    /// [`NOTIFIED`]. The turn that follows drains that work, so the [`NOTIFIED`] that the swap overwrites owes nothing.
+    #[cfg(feature = "net-client-async")]
+    pub(crate) fn unpark_awake(&self) {
         // Only the loop leaves `LEGACY`, so this read needs no ordering.
         if self.state.load(Ordering::Relaxed) != LEGACY {
             self.state.swap(ACTIVE, Ordering::AcqRel);
@@ -477,9 +484,10 @@ mod loom_tests {
         });
     }
 
-    /// An unpark while the loop is awake, as at the start of a turn, keeps a poke that races it. The drain after it
-    /// sees the poke's item, the next park refuses to block, or the eventfd is written.
+    /// An unpark while the loop is awake, as at the start of a client loop's turn, keeps a poke that races it. The
+    /// drain after it sees the poke's item, the next park refuses to block, or the eventfd is written.
     #[test]
+    #[cfg(feature = "net-client-async")]
     fn loom_an_unpark_while_awake_keeps_a_racing_poke() {
         loom::model(|| {
             let s = shared();
@@ -491,7 +499,7 @@ mod loom_tests {
                 it.store(true, Ordering::Release);
                 p.wake.poke();
             });
-            s.wake.unpark();
+            s.wake.unpark_awake();
             let drained = item.load(Ordering::Acquire);
             let verdict = s.wake.park();
             poker.join().expect("poker");

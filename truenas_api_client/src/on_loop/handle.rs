@@ -64,11 +64,18 @@ where
     F: FnMut(&[u8], &mut U) -> Framing + 'static,
 {
     /// Open a session, as [`ApiLoopExt::api_open`] does, and answer with it once it is ready or with why it never
-    /// became ready.
+    /// became ready. A session whose [`Pending`] is dropped without its answer taken is closed once it is ready.
     pub fn open(&self, opts: SessionOpts) -> Pending<Result<SessionId, ApiError>> {
-        self.lh.call(move |lp, reply| {
-            start_open(lp, opts, Box::new(move |_, result| reply.send(result)));
-        })
+        let lh = self.lh.clone();
+        self.lh
+            .call(move |lp, reply| {
+                start_open(lp, opts, Box::new(move |_, result| reply.send(result)));
+            })
+            .reclaim_with(move |answer| {
+                if let Ok(session) = answer {
+                    let _ = lh.submit(move |lp| lp.api_close(session));
+                }
+            })
     }
 
     /// [`open`](Self::open), with `done` run on the loop thread in place of an answer.
@@ -214,8 +221,9 @@ where
     D: FnOnce(Result<T, ApiError>),
 {
     fn drop(&mut self) {
+        // Most often this runs while the loop drops, where a second panic in the same unwind would abort the process.
         if let Some(done) = self.done.take() {
-            done(Err(dropped_unrun()));
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| done(Err(dropped_unrun()))));
         }
     }
 }

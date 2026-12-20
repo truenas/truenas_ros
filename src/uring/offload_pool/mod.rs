@@ -214,7 +214,7 @@ pub(crate) struct WorkerPool {
 }
 
 impl WorkerPool {
-    /// An elastic pool with the default timings. Test-only.
+    /// An elastic pool with the default timings.
     #[cfg(test)]
     pub(crate) fn try_elastic(name: &'static str, bounds: OffloadBounds) -> std::io::Result<WorkerPool> {
         Self::try_elastic_tuned(
@@ -291,7 +291,7 @@ impl WorkerPool {
         let _ = self.flush(1);
     }
 
-    /// [`try_enqueue`](Self::try_enqueue), which the test expects to queue the job. Test-only.
+    /// [`try_enqueue`](Self::try_enqueue), which the test expects to queue the job.
     #[cfg(test)]
     pub(crate) fn enqueue(&self, job: Job) {
         assert!(self.try_enqueue(job).is_ok(), "no worker could spawn for the job");
@@ -601,7 +601,7 @@ pub(crate) struct SharedPool {
     /// The name of the pool's threads.
     name: &'static str,
     bounds: OffloadBounds,
-    /// [`OFFLOAD_IDLE_TIMEOUT`]. Tests set their own.
+    /// How long an idle worker waits before it retires, [`OFFLOAD_IDLE_TIMEOUT`] unless a test sets its own.
     idle_timeout: Duration,
     /// Epoch for [`retry_spawn_us`](Self::retry_spawn_us).
     epoch: Instant,

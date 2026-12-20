@@ -91,7 +91,7 @@ pub enum ApiError {
     /// Validation failed: middlewared's `-32602`, with the same payload decoded. Held apart from [`ApiError::Call`]
     /// because this is the code whose [`CallError::extra`] carries the per-attribute failures.
     ///
-    /// Work may have begun before validation failed, as in a job: with `legacy_jobs` off, middlewared answers a job
+    /// Work may have begun before validation failed, as in a job. With `legacy_jobs` off, middlewared answers a job
     /// call with the job's own exception (`api/base/server/method.py`).
     InvalidParams(Box<CallError>),
     /// middlewared refused the call at its per-connection concurrency hard limit (`-32000`). Retryable once earlier
@@ -296,9 +296,21 @@ fn member<T: DeserializeOwned>(data: Option<&Value>, name: &str) -> Option<T> {
 ///
 /// Shared by `-32001` and `-32602`. Decoding per member means a drifted `extra` does not also lose `errname`.
 fn call_error(e: &truenas_jsonrpc::ErrorObject) -> CallError {
-    let data = e.data();
+    call_error_from(e.message().to_owned(), e.data())
+}
+
+/// The error that middlewared ends a subscription with (`notify_unsubscribed`), which carries the payload of a
+/// `-32001` error.
+pub(crate) fn ended_subscription(data: &Value) -> ApiError {
+    ApiError::Call(Box::new(call_error_from(
+        "the server ended the subscription".to_owned(),
+        Some(data),
+    )))
+}
+
+fn call_error_from(message: String, data: Option<&Value>) -> CallError {
     CallError {
-        message: e.message().to_owned(),
+        message,
         errno: member(data, "error"),
         errname: member(data, "errname"),
         reason: member(data, "reason"),

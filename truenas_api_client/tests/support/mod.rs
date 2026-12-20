@@ -330,6 +330,13 @@ impl Wire {
         Some((opcode, fin, payload))
     }
 
+    /// Fail each later read that waits longer than `bound`, so a script that waits for the client to act fails when it
+    /// never does, rather than hanging.
+    #[allow(dead_code)] // only the loop's suite uses it
+    pub fn read_within(&mut self, bound: std::time::Duration) {
+        self.stream.set_read_timeout(Some(bound)).expect("timeout");
+    }
+
     /// Read the client's close echo (or its initiated close).
     pub fn expect_close(&mut self) {
         let (opcode, _fin, _payload) = self.read_frame();

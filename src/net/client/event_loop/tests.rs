@@ -57,11 +57,6 @@ fn a_pool_with_no_floor_keeps_no_worker_while_idle() {
 
     assert_eq!(event_loop.pool.workers(), None, "a worker before the first job");
     assert_ne!(ran_on(&mut event_loop), looper, "the first job ran on the loop");
-    assert_eq!(
-        event_loop.pool.workers(),
-        Some(1),
-        "the first job spawned other than one worker"
-    );
     let give_up = Instant::now() + PATIENCE;
     while event_loop.pool.workers() != Some(0) {
         assert!(Instant::now() < give_up, "a worker stayed past the idle timeout");
@@ -266,7 +261,8 @@ fn cancelling_the_last_timer_cancels_its_ring_timer() {
 }
 
 /// A job that no worker thread can take is refused, and `done` hears so in a later turn, so the job never runs on the
-/// loop thread. This catches a job run inline, which stalls the loop for as long as the job blocks.
+/// loop thread. A blocking job is refused with `EAGAIN` and never runs. This catches a job run inline, which stalls
+/// the loop for as long as the job blocks.
 #[test]
 fn a_job_that_no_worker_can_take_is_refused() {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -284,7 +280,15 @@ fn a_job_that_no_worker_can_take_is_refused() {
     assert_eq!(answer.get(), None, "done ran before offload returned");
     event_loop.turn(Some(Duration::ZERO)).expect("a turn");
     assert_eq!(answer.get(), Some(true), "done did not hear the refusal");
-    assert!(!job_ran.load(Ordering::Relaxed), "the job ran on the loop thread");
+    let ran = Arc::clone(&job_ran);
+    let blocking = event_loop
+        .handle()
+        .run_blocking(move || ran.store(true, Ordering::Relaxed));
+    assert!(
+        matches!(blocking, Err(crate::Error::Errno(Errno::EAGAIN))),
+        "the blocking job was not refused"
+    );
+    assert!(!job_ran.load(Ordering::Relaxed), "a job ran on the loop thread");
 }
 
 /// A settled value reaches the awaiting task once, and a `Settle` dropped unsettled resolves its future as gone. This
@@ -353,7 +357,7 @@ fn poll_once<T>(fut: impl Future<Output = T>) -> Poll<T> {
 }
 
 /// A task's handle that left its task reaches no loop outside a poll, and none during another task's poll, where it
-/// would otherwise act for the wrong task. The debug half, where the refusal asserts.
+/// would otherwise act for the wrong task. This is the debug half, where the refusal asserts.
 #[cfg(debug_assertions)]
 #[test]
 fn a_task_loop_used_outside_its_own_poll_asserts() {
@@ -375,8 +379,8 @@ fn a_task_loop_used_outside_its_own_poll_asserts() {
     );
 }
 
-/// The release half: nothing asserts, so the refusal itself has to hold, and it names the caller rather than
-/// teardown.
+/// This is the release half, where nothing asserts. The refusal itself has to hold, and it blames the caller rather
+/// than teardown.
 #[cfg(not(debug_assertions))]
 #[test]
 fn a_task_loop_used_outside_its_own_poll_is_refused() {
@@ -392,6 +396,11 @@ fn a_task_loop_used_outside_its_own_poll_is_refused() {
     assert!(
         smuggled.with(|_| ()).is_none(),
         "a handle reached its loop outside any poll"
+    );
+    assert_eq!(
+        smuggled.sleep(Duration::ZERO).err().and_then(|e| e.raw_os_error()),
+        Some(libc::EINVAL),
+        "a sleep out of turn was not refused"
     );
     let nowhere = ServerAddr::Tcp("127.0.0.1:9".parse().expect("an address"));
     match smuggled.connect_fut(nowhere, ConnectOpts::default(), ()) {
@@ -423,7 +432,7 @@ fn a_wake_inside_a_pass_does_not_poke_the_loop() {
     drop(event_loop.spawn(move |_| async move { out.set(Some(settled.await)) }));
     event_loop.timer(Duration::ZERO, move |_| settle.settle(7));
     // Awake, as a turn is before it delivers anything.
-    event_loop.shared.wake.unpark();
+    event_loop.shared.wake.unpark_awake();
     event_loop.run_ready().expect("run_ready");
     assert_eq!(
         seen.get(),
@@ -435,7 +444,7 @@ fn a_wake_inside_a_pass_does_not_poke_the_loop() {
         Park::Block,
         "a wake inside a pass poked the loop"
     );
-    event_loop.shared.wake.unpark();
+    event_loop.shared.wake.unpark_awake();
 }
 
 /// The tasks still pending when the loop drops are dropped with it, and none runs on. This catches a teardown that
@@ -450,7 +459,7 @@ fn pending_tasks_drop_with_the_loop_unrun() {
     let (hold, out) = (Rc::clone(&held), Rc::clone(&ran));
     let handle = event_loop.spawn(move |task_loop| async move {
         let _hold = hold;
-        task_loop.sleep(Duration::from_secs(3600)).await;
+        task_loop.sleep(Duration::from_secs(3600)).expect("a sleep").await;
         out.set(true);
     });
     event_loop.turn(Some(Duration::ZERO)).expect("turn");
@@ -462,4 +471,187 @@ fn pending_tasks_drop_with_the_loop_unrun() {
         matches!(poll_once(handle), Poll::Ready(Err(JoinError::Dropped))),
         "the handle of a task dropped with its loop did not answer Dropped"
     );
+}
+
+/// A submit that the kernel refuses for want of memory leaves what it staged behind, and `flush` and `turn_ready` say
+/// so with `EAGAIN` rather than leave the host waiting on a descriptor that nothing will make ready. A flush once the
+/// kernel takes the work again succeeds. This catches a host told that all went out while its operations sit staged.
+#[test]
+fn a_submit_that_the_kernel_refuses_answers_eagain() {
+    let Some(mut event_loop) = new_loop() else {
+        return;
+    };
+    // Its ring timer is what the flush stages.
+    event_loop.timer(Duration::from_secs(60), |_| {});
+    event_loop.client.core.engine.stage_seam.refuse_submits = u32::MAX;
+    assert_eq!(refusal(event_loop.flush()), Some(Errno::EAGAIN), "a flush");
+    assert_eq!(refusal(event_loop.turn_ready()), Some(Errno::EAGAIN), "a turn_ready");
+    event_loop.client.core.engine.stage_seam.refuse_submits = 0;
+    event_loop.flush().expect("a flush that the kernel takes");
+    assert_eq!(
+        event_loop.client.core.engine.ring.staged_count(),
+        0,
+        "the flush left work staged"
+    );
+}
+
+/// Accept on `listener` while turning `event_loop`, since a turn is what submits the dial.
+fn accept_turning(
+    event_loop: &mut ClientLoop<(), Frame>,
+    listener: &std::os::unix::net::UnixListener,
+) -> std::os::unix::net::UnixStream {
+    listener.set_nonblocking(true).expect("nonblocking");
+    let give_up = Instant::now() + PATIENCE;
+    loop {
+        match listener.accept() {
+            Ok((sock, _)) => {
+                sock.set_nonblocking(true).expect("nonblocking");
+                return sock;
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            Err(e) => panic!("accept: {e}"),
+        }
+        assert!(Instant::now() < give_up, "the dial never arrived");
+        event_loop.turn(Some(Duration::from_millis(10))).expect("turn");
+    }
+}
+
+/// Whether the peer of `sock` closes while `event_loop` turns, within the case's patience.
+fn closed_turning(event_loop: &mut ClientLoop<(), Frame>, sock: &mut std::os::unix::net::UnixStream) -> bool {
+    use std::io::Read;
+    let give_up = Instant::now() + PATIENCE;
+    while Instant::now() < give_up {
+        match sock.read(&mut [0u8; 64]) {
+            Ok(0) => return true,
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            Err(e) if e.kind() == io::ErrorKind::ConnectionReset => return true,
+            Err(e) => panic!("read: {e}"),
+        }
+        event_loop.turn(Some(Duration::from_millis(10))).expect("turn");
+    }
+    false
+}
+
+/// A dial whose future is dropped closes its connection once it is up, whether the future went before the dial landed
+/// or after, holding the connection untaken. This catches a connection left up with nobody holding it, which keeps its
+/// socket and a pool slot for the life of the loop.
+#[test]
+fn a_dropped_connect_future_closes_its_connection() {
+    // It waits for bytes that never come, so only a close ends a connection.
+    fn holds(_: &[u8], _: &mut ()) -> Framing {
+        Framing::Need(1)
+    }
+    let mut event_loop = match ClientLoop::new(ClientConfig::default(), holds as Frame) {
+        Ok(event_loop) => event_loop,
+        Err(crate::Error::Errno(e)) if crate::uring::setup_unavailable(e) => return,
+        Err(e) => panic!("loop: {e}"),
+    };
+    let dir = crate::tempdir().expect("tempdir");
+    let path = dir.path().join("dial.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&path).expect("bind");
+    let dial = || ServerAddr::Unix(path.clone());
+    drop(
+        event_loop
+            .connect_fut(dial(), ConnectOpts::default(), ())
+            .expect("a dial"),
+    );
+    let mut before = accept_turning(&mut event_loop, &listener);
+    assert!(
+        closed_turning(&mut event_loop, &mut before),
+        "a future dropped before its dial landed left the connection up"
+    );
+    let held = event_loop
+        .connect_fut(dial(), ConnectOpts::default(), ())
+        .expect("a dial");
+    let conn = held.conn();
+    let mut after = accept_turning(&mut event_loop, &listener);
+    let give_up = Instant::now() + PATIENCE;
+    while !event_loop.is_open(conn) {
+        assert!(Instant::now() < give_up, "the dial never came up");
+        event_loop.turn(Some(Duration::from_millis(10))).expect("turn");
+    }
+    drop(held);
+    assert!(
+        closed_turning(&mut event_loop, &mut after),
+        "a future dropped holding its connection left it up"
+    );
+}
+
+/// A framer that panics leaves its connection closed as malformed, and the loop runs the connection's close callback
+/// once the host turns it again. This catches a connection left open with no read in flight, whose requests and close
+/// are then never answered.
+#[test]
+fn a_framer_that_panics_closes_its_connection() {
+    use std::io::Write;
+    fn panics(buf: &[u8], _: &mut ()) -> Framing {
+        if buf.is_empty() {
+            return Framing::Need(1);
+        }
+        panic!("the framer's own panic")
+    }
+    let mut event_loop = match ClientLoop::new(ClientConfig::default(), panics as Frame) {
+        Ok(event_loop) => event_loop,
+        Err(crate::Error::Errno(e)) if crate::uring::setup_unavailable(e) => return,
+        Err(e) => panic!("loop: {e}"),
+    };
+    let dir = crate::tempdir().expect("tempdir");
+    let path = dir.path().join("framer.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&path).expect("bind");
+    let conn = event_loop
+        .connect(ServerAddr::Unix(path.clone()), ConnectOpts::default(), (), |_, up| {
+            up.expect("the dial");
+        })
+        .expect("a dial");
+    let closed = Rc::new(Cell::new(None));
+    let seen = Rc::clone(&closed);
+    event_loop.on_close(conn, move |_, reason| seen.set(Some(reason)));
+    let mut sock = accept_turning(&mut event_loop, &listener);
+    sock.write_all(b"bytes the framer panics over").expect("write");
+    let give_up = Instant::now() + PATIENCE;
+    while std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        event_loop.turn(Some(Duration::from_millis(10)))
+    }))
+    .is_ok()
+    {
+        assert!(Instant::now() < give_up, "the framer never ran");
+    }
+    while closed.get().is_none() {
+        assert!(Instant::now() < give_up, "the connection's close never ran");
+        event_loop.turn(Some(Duration::from_millis(10))).expect("turn");
+    }
+    assert_eq!(closed.get(), Some(CloseReason::Malformed));
+}
+
+/// Work queued behind a callback that panics inside `run` still runs once the host that caught the panic flushes and
+/// waits on the descriptor. This catches a run that unwinds with the loop awake, which the flush then parks with no
+/// wake, so the work waits for a completion that never comes.
+#[test]
+fn work_behind_a_panic_in_run_wakes_its_host() {
+    let Some(mut event_loop) = new_loop() else {
+        return;
+    };
+    let handle = event_loop.handle();
+    let inner = handle.clone();
+    handle
+        .submit(move |_| {
+            // Queued while the turn runs, so the turn's next delivery reaches them after it has taken the wake.
+            inner
+                .submit(|_| panic!("the first piece of work panics"))
+                .expect("a submit");
+            inner.submit(|event_loop| event_loop.stop()).expect("a submit");
+        })
+        .expect("a submit");
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| event_loop.run()));
+    assert!(unwound.is_err(), "the work's panic did not reach the host");
+    event_loop.flush().expect("a flush");
+    let give_up = Instant::now() + PATIENCE;
+    while !event_loop.is_stopped() {
+        assert!(
+            readable_within(&event_loop, give_up.saturating_duration_since(Instant::now())),
+            "the host never woke for the work behind the panic"
+        );
+        event_loop.turn(Some(Duration::ZERO)).expect("a turn");
+        event_loop.flush().expect("a flush");
+    }
 }

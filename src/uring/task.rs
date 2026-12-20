@@ -100,6 +100,29 @@ impl<V> Slot<V> {
         }
     }
 
+    /// Fill as [`fill`](Self::fill) does, or hand `v` back when the future was dropped first.
+    #[cfg(feature = "net-client-async")]
+    pub(crate) fn try_fill(&self, v: V) -> Result<(), V> {
+        if matches!(&*self.0.borrow(), SlotState::Spent) {
+            return Err(v);
+        }
+        self.fill(Some(v));
+        Ok(())
+    }
+
+    /// Take a value that landed and that no poll has taken.
+    #[cfg(feature = "net-client-async")]
+    pub(crate) fn take_landed(&self) -> Option<V> {
+        let mut s = self.0.borrow_mut();
+        match std::mem::replace(&mut *s, SlotState::Spent) {
+            SlotState::Ready(v) => Some(v),
+            other => {
+                *s = other;
+                None
+            }
+        }
+    }
+
     /// Give up on the outcome, for a future dropped before it resolved, so a later fill wakes no one and drops what it
     /// lands.
     pub(crate) fn abandon(&self) {
@@ -167,7 +190,8 @@ pub enum JoinError {
     /// panics during an unwind aborts the process before any guard in this crate can run.
     Panic(Box<dyn std::any::Any + Send>),
     /// The task or the job produced no output and never will, since it was dropped at teardown, or a task handle's
-    /// `spawn` called out of turn in a release build never ran its body.
+    /// `spawn` called out of turn in a release build never ran its body. A job's future answers it too when it is
+    /// polled again after it resolved.
     Dropped,
     /// This handle already yielded the task's output, so the caller polled a resolved handle.
     Consumed,
@@ -490,9 +514,9 @@ impl<M> Drop for Tasks<M> {
     ///
     /// A destructor here runs with no poll on the stack, so a submit-on-drop guard reaches its task's handle with
     /// nothing parked. That is the documented teardown, not misuse, and an assert there would be a second panic that
-    /// aborts a teardown which is itself an unwind. Parking a facade is not possible, since `tasks` is the last field of
-    /// its host and what a facade borrows has dropped before it. Each task drops under its own guard, and a payload goes
-    /// to its join handle as [`poll_one`] does.
+    /// aborts a teardown which is itself an unwind. Parking a facade is not possible, since `tasks` is the last field
+    /// of its host and what a facade borrows has dropped before it. Each task drops under its own guard, and a payload
+    /// goes to its join handle as [`poll_one`] does.
     fn drop(&mut self) {
         let _restore = RestoreTeardown(TEARDOWN.with(|c| c.replace(true)));
         // Explicit, because the field's own drop glue runs *after* this returns - by then the mark is cleared.

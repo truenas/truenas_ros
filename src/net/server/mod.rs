@@ -831,30 +831,27 @@ impl<U, AcceptFn, HeaderFn, BodyFn> Server<U, AcceptFn, HeaderFn, BodyFn> {
         Ok(())
     }
 
-    /// Run `on_ready` on this server's thread whenever `fd` reads ready, until [`remove_reader`](Self::remove_reader)
-    /// or the server drops. This is how another loop runs on the server's thread: watch a client loop's ring
-    /// ([`as_fd`](std::os::fd::AsFd::as_fd)) and call its `ClientLoop::turn_ready` here, and have a handler that starts
-    /// operations on it call its `ClientLoop::flush`.
+    /// Run `on_ready` on this server's thread whenever `fd` reads ready, until it answers `false`, until
+    /// [`remove_reader`](Self::remove_reader), or until the server drops. Another loop runs on the server's thread this
+    /// way. The host watches a client loop's ring ([`as_fd`](std::os::fd::AsFd::as_fd)) and calls its
+    /// `ClientLoop::turn_ready` here, and a handler that starts operations on that loop calls its `ClientLoop::flush`.
     ///
-    /// The server neither reads nor closes `fd`. **`fd` must stay open while it is watched**, as it does when
-    /// `on_ready` owns what `fd` belongs to. `on_ready` drains what made `fd` ready, since a wake comes only when the
-    /// descriptor's state changes. It has no access to the server. A panic in `on_ready` unwinds out of
-    /// [`serve_forever`](Self::serve_forever), as one in any of the server's callbacks does, so a host that keeps
-    /// serving catches it inside `on_ready`.
+    /// The server watches a duplicate of `fd`, which it closes when the reader goes, so `fd` itself may close while it
+    /// is watched. Until then the reader keeps open what `fd` refers to. `on_ready` drains what made `fd` ready, since
+    /// a wake comes only when the descriptor's state changes. It has no access to the server. A panic in `on_ready`
+    /// unwinds out of [`serve_forever`](Self::serve_forever), as one in any of the server's callbacks does, so a host
+    /// that keeps serving catches it inside `on_ready`.
     ///
     /// # Errors
     ///
-    /// A failure of the ring to take the poll.
+    /// A failure to duplicate `fd`, and a failure of the ring to take the poll.
     #[cfg(feature = "net-server-readers")]
     pub fn add_reader(
         &mut self,
         fd: std::os::fd::BorrowedFd<'_>,
-        on_ready: impl FnMut() + 'static,
+        on_ready: impl FnMut() -> bool + 'static,
     ) -> crate::Result<ReaderId> {
-        use std::os::fd::AsRawFd;
-        Ok(self
-            .readers
-            .add(&mut self.core.engine, fd.as_raw_fd(), Box::new(on_ready))?)
+        Ok(self.readers.add(&mut self.core.engine, fd, Box::new(on_ready))?)
     }
 
     /// Stop watching `id`. Its callback drops at once and runs no more. Answers whether `id` was being watched.

@@ -118,7 +118,7 @@ impl ApiCore {
         Ok(call)
     }
 
-    /// Subscribe to `collection` with `core.subscribe`.
+    /// Subscribe to `collection`, with `core.subscribe` unless the session holds a subscription to it already.
     pub(crate) fn subscribe_start(
         &mut self,
         t: &mut impl Transport,
@@ -126,20 +126,16 @@ impl ApiCore {
         session: SessionId,
         collection: &str,
     ) -> Result<CallId, ApiError> {
-        let raw = array_params(&[collection])?;
         let call = self.mint_call();
         let sub = SubscriptionId(self.next_sub);
+        let deadline = deadline_in(self.cfg.call_timeout);
+        let acts = self.open_session(session)?.subscribe(call, sub, collection, deadline)?;
         self.next_sub += 1;
-        let kind = Kind::Subscribe {
-            collection: collection.to_owned(),
-            sub,
-        };
-        let acts = self.submit(session, call, kind, "core.subscribe", &raw)?;
         self.apply(t, out, session.0, acts);
         Ok(call)
     }
 
-    /// Tear down `sub` with `core.unsubscribe` and the ident that the server issued.
+    /// End `sub`, with `core.unsubscribe` once no other subscription of the session shares its collection.
     pub(crate) fn unsubscribe_start(
         &mut self,
         t: &mut impl Transport,
@@ -149,23 +145,21 @@ impl ApiCore {
     ) -> Result<CallId, ApiError> {
         let call = self.mint_call();
         let deadline = deadline_in(self.cfg.call_timeout);
-        let acts = {
-            let sess = self.session_mut(session)?;
-            // This call reaches `Act::Send` through `submit`, past the backlog's phase gate, so without this guard a
-            // call after `close()` would put a data frame behind our Close (RFC 6455 §5.5.1).
-            if !matches!(sess.phase, Phase::Open) {
-                return Err(ApiError::Closed {
-                    reason: "session is not open".into(),
-                });
-            }
-            let Some(ident) = sess.sub_ident(sub) else {
-                return Err(ApiError::UnknownSession);
-            };
-            let raw = array_params(&[ident])?;
-            sess.submit(call, Kind::Unsubscribe { sub }, "core.unsubscribe", &raw, deadline)?
-        };
+        let acts = self.open_session(session)?.unsubscribe(call, sub, deadline)?;
         self.apply(t, out, session.0, acts);
         Ok(call)
+    }
+
+    /// `session`, refused unless it is open. A call that reaches `Act::Send` past this guard after `close()` would put
+    /// a data frame behind our Close (RFC 6455 §5.5.1).
+    fn open_session(&mut self, session: SessionId) -> Result<&mut Session, ApiError> {
+        let sess = self.session_mut(session)?;
+        if !matches!(sess.phase, Phase::Open) {
+            return Err(ApiError::Closed {
+                reason: "session is not open".into(),
+            });
+        }
+        Ok(sess)
     }
 
     /// Account `call` on `session`, refused unless the session is open, and return the acts that send it.
@@ -178,13 +172,7 @@ impl ApiCore {
         raw: &RawValue,
     ) -> Result<Vec<Act>, ApiError> {
         let deadline = deadline_in(self.cfg.call_timeout);
-        let sess = self.session_mut(session)?;
-        if !matches!(sess.phase, Phase::Open) {
-            return Err(ApiError::Closed {
-                reason: "session is not open".into(),
-            });
-        }
-        sess.submit(call, kind, method, raw, deadline)
+        self.open_session(session)?.submit(call, kind, method, raw, deadline)
     }
 
     /// Queue one call of `method` for the deferred `core.bulk` path on `session`.

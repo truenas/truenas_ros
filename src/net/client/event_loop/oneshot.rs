@@ -20,7 +20,7 @@ impl std::error::Error for Gone {}
 
 /// A fresh oneshot's two halves. [`Settle::settle`] gives the value that the [`Settled`] future resolves with.
 ///
-/// It lets a protocol build futures over callbacks of its own: the callback keeps the [`Settle`], and a task of the
+/// It lets a protocol build futures over callbacks of its own. The callback keeps the [`Settle`], and a task of the
 /// loop awaits the [`Settled`]. Both halves are `!Send`, since they live on the loop thread. A [`Reply`](super::Reply)
 /// answers from another thread instead.
 pub fn oneshot<T>() -> (Settle<T>, Settled<T>) {
@@ -35,6 +35,15 @@ impl<T> Settle<T> {
     /// Resolve the [`Settled`] with `value`, and wake the task that awaits it.
     pub fn settle(self, value: T) {
         self.0.fire(value);
+    }
+
+    /// [`settle`](Self::settle), or hand `value` back when the [`Settled`] was dropped first, for a callback that
+    /// undoes what nobody will take.
+    pub fn try_settle(mut self, value: T) -> Result<(), T> {
+        match self.0.0.take() {
+            Some(slot) => slot.try_fill(value),
+            None => Err(value),
+        }
     }
 }
 
@@ -51,6 +60,14 @@ impl<T> std::fmt::Debug for Settle<T> {
 /// task.
 #[must_use = "the value arrives only through the `Settled`"]
 pub struct Settled<T>(Rc<Slot<T>>);
+
+impl<T> Settled<T> {
+    /// The value, when it has come and no poll has taken it, for a future that undoes what it drops untaken. A poll
+    /// after it took the value resolves `Err(Gone)`.
+    pub fn try_take(&mut self) -> Option<T> {
+        self.0.take_landed()
+    }
+}
 
 impl<T> Future for Settled<T> {
     type Output = Result<T, Gone>;

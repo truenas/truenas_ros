@@ -358,11 +358,11 @@ fn a_flush_hands_the_kernel_what_the_host_started() {
     let log = Rc::clone(&seen);
     lp.api_open(SessionOpts::default(), move |lp, opened| {
         let sid = opened.expect("the open");
+        lp.api_on_closed(sid, |lp, _| lp.stop());
         lp.api_call(sid, "core.ping", &params!(), move |lp, answered| {
             log.borrow_mut()
                 .push(answered.expect("the call").decode::<String>().expect("a string"));
             lp.api_close(sid);
-            lp.stop();
         })
         .expect("the call");
     })
@@ -375,11 +375,8 @@ fn a_flush_hands_the_kernel_what_the_host_started() {
         lp.turn_ready().expect("turn_ready");
     }
     assert_eq!(*seen.borrow(), ["pong"]);
-    let served = stop_when_served(lp.handle(), move || mock.join());
-    let lp = RefCell::new(lp);
-    drive_until_stopped(&lp);
-    drop(lp);
-    join(served);
+    // The handler runs once the connection has closed, so the mock has its end with the loop still alive.
+    mock.join();
 }
 
 /// Compiles only for a value that threads may share and copy.
@@ -580,7 +577,7 @@ fn the_bulk_tick_flushes_what_is_queued() {
         }
         end(&mut w);
     });
-    let tick = Duration::from_millis(300);
+    let tick = Duration::from_secs(2);
     let Some((mut lp, _api)) = loop_or_skip(ApiConfig {
         bulk_tick: tick,
         ..config(&mock)
@@ -592,13 +589,13 @@ fn the_bulk_tick_flushes_what_is_queued() {
     let log = Rc::clone(&seen);
     lp.api_open(SessionOpts::default(), move |lp, opened| {
         let sid = opened.expect("the open");
+        let started = Instant::now();
         lp.api_queue_bulk(sid, "a.method", &params!(1), move |lp, first| {
             log.borrow_mut()
                 .push((first.expect("the first item").decode::<u32>().expect("a number"), None));
-            let queued = Instant::now();
             lp.api_queue_bulk(sid, "a.method", &params!(2), move |lp, second| {
                 let second = second.expect("the second item").decode::<u32>().expect("a number");
-                log.borrow_mut().push((second, Some(queued.elapsed())));
+                log.borrow_mut().push((second, Some(started.elapsed())));
                 let queued = Instant::now();
                 lp.api_queue_bulk(sid, "a.method", &params!(3), move |lp, third| {
                     let third = third.expect("the third item").decode::<u32>().expect("a number");
@@ -620,8 +617,8 @@ fn the_bulk_tick_flushes_what_is_queued() {
     assert_eq!((seen[0].0, seen[1].0, seen[2].0), (10, 20, 30));
     let waited = seen[1].1.expect("timed");
     assert!(
-        waited >= tick / 2,
-        "the second item went out {waited:?} after it was queued"
+        waited >= tick,
+        "the second item was answered {waited:?} after the first was queued"
     );
     let flushed = seen[2].1.expect("timed");
     assert!(
@@ -819,221 +816,6 @@ fn a_close_during_setup_answers_the_open_once() {
         [
             format!("first: {}", closed("peer closed (1001: going away)")),
             format!("second: {}", closed("the session was closed before it was ready")),
-        ]
-    );
-    drop(lp);
-    join(served);
-}
-
-/// A subscription's handler takes each update for its collection, from the first state that an event source sends
-/// before the subscribe's answer until the subscription ends, and the session's event handler takes an update that no
-/// subscription does. This catches a pending subscription that misses its first state, a handler that does not go back
-/// after it runs, one that outlives its unsubscribe, and an update that no subscription takes reaching no one.
-#[test]
-fn a_subscription_takes_its_updates_until_it_ends() {
-    let mock = serve_one(|mut w: Wire| {
-        w.accept_session("/api/current");
-        let update = |id: u32| json!({ "msg": "changed", "collection": "pool.query", "id": id });
-        let (id, params) = w.expect_call("core.subscribe");
-        assert_eq!(params, json!(["pool.query"]));
-        w.send_notification("collection_update", update(1));
-        w.respond_ok(&id, json!("sub-1"));
-        w.send_notification("collection_update", update(2));
-        let (id, params) = w.expect_call("core.unsubscribe");
-        assert_eq!(params, json!(["sub-1"]));
-        w.respond_ok(&id, json!(null));
-        w.send_notification("collection_update", update(3));
-        end(&mut w);
-    });
-    let Some((mut lp, _api)) = loop_or_skip(config(&mock)) else {
-        return;
-    };
-    let _watchdog = watchdog(&mut lp);
-    let seen = Rc::new(RefCell::new(Vec::new()));
-    let log = Rc::clone(&seen);
-    lp.api_open(SessionOpts::default(), move |lp, opened| {
-        let sid = opened.expect("the open");
-        let sub = Rc::new(Cell::new(None));
-        let (heard, ended, said) = (Rc::clone(&log), Rc::clone(&log), Rc::clone(&log));
-        let (unsubscribing, subscribed) = (Rc::clone(&sub), Rc::clone(&sub));
-        lp.api_on_event(sid, move |lp, event| {
-            match event {
-                ApiEvent::CollectionUpdate { update, .. } => said.borrow_mut().push(format!("event {:?}", update.id)),
-                other => panic!("an event that no subscription takes: {other:?}"),
-            }
-            lp.api_close(sid);
-        });
-        lp.api_subscribe(
-            sid,
-            "pool.query",
-            move |lp, update| {
-                heard.borrow_mut().push(format!("update {:?}", update.id));
-                if update.id == Some(json!(2)) {
-                    let sub = unsubscribing.get().expect("subscribed by now");
-                    let ended = Rc::clone(&ended);
-                    lp.api_unsubscribe(sid, sub, move |_, done| {
-                        done.expect("the unsubscribe");
-                        ended.borrow_mut().push("unsubscribed".to_owned());
-                    })
-                    .expect("the unsubscribe");
-                }
-            },
-            move |_, sub| {
-                subscribed.set(Some(sub.expect("the subscribe")));
-                log.borrow_mut().push("subscribed".to_owned());
-            },
-        )
-        .expect("the subscribe");
-    })
-    .expect("the open");
-    let served = stop_when_served(lp.handle(), move || mock.join());
-    lp.run().expect("run");
-    let id = |id: u32| Some(json!(id));
-    assert_eq!(
-        *seen.borrow(),
-        [
-            format!("update {:?}", id(1)),
-            "subscribed".to_owned(),
-            format!("update {:?}", id(2)),
-            "unsubscribed".to_owned(),
-            format!("event {:?}", id(3)),
-        ]
-    );
-    drop(lp);
-    join(served);
-}
-
-/// A subscription to `*` takes the updates of every collection, which middlewared sends under their own names. This
-/// catches a wildcard that is matched as a collection name.
-#[test]
-fn a_wildcard_subscription_takes_every_collection() {
-    let mock = serve_one(|mut w: Wire| {
-        w.accept_session("/api/current");
-        let (id, params) = w.expect_call("core.subscribe");
-        assert_eq!(params, json!(["*"]));
-        w.respond_ok(&id, json!("sub-1"));
-        w.send_notification(
-            "collection_update",
-            json!({ "msg": "changed", "collection": "pool.query", "id": 1 }),
-        );
-        w.send_notification(
-            "collection_update",
-            json!({ "msg": "added", "collection": "core.get_jobs", "id": 2 }),
-        );
-        end(&mut w);
-    });
-    let Some((mut lp, _api)) = loop_or_skip(config(&mock)) else {
-        return;
-    };
-    let _watchdog = watchdog(&mut lp);
-    let seen = Rc::new(RefCell::new(Vec::new()));
-    let log = Rc::clone(&seen);
-    lp.api_open(SessionOpts::default(), move |lp, opened| {
-        let sid = opened.expect("the open");
-        lp.api_on_event(sid, |_, event| {
-            panic!("an event that the wildcard did not take: {event:?}")
-        });
-        lp.api_subscribe(
-            sid,
-            "*",
-            move |lp, update| {
-                log.borrow_mut().push(format!("{} {:?}", update.collection, update.id));
-                if update.id == Some(json!(2)) {
-                    lp.api_close(sid);
-                }
-            },
-            |_, sub| {
-                sub.expect("the subscribe");
-            },
-        )
-        .expect("the subscribe");
-    })
-    .expect("the open");
-    let served = stop_when_served(lp.handle(), move || mock.join());
-    lp.run().expect("run");
-    assert_eq!(
-        *seen.borrow(),
-        [
-            format!("pool.query {:?}", Some(json!(1))),
-            format!("core.get_jobs {:?}", Some(json!(2))),
-        ]
-    );
-    drop(lp);
-    join(served);
-}
-
-/// A subscription that middlewared ends (`notify_unsubscribed`) takes no more updates, and the session's event handler
-/// hears the end with the server's error. This catches a subscription that outlives the server's end of it.
-#[test]
-fn a_subscription_that_the_server_ends_takes_no_more_updates() {
-    let mock = serve_one(|mut w: Wire| {
-        w.accept_session("/api/current");
-        let update = |id: u32| json!({ "msg": "changed", "collection": "pool.query", "id": id });
-        let (id, _) = w.expect_call("core.subscribe");
-        w.respond_ok(&id, json!("sub-1"));
-        w.send_notification("collection_update", update(1));
-        w.send_notification(
-            "notify_unsubscribed",
-            json!({
-                "collection": "pool.query",
-                "error": {
-                    "error": 5,
-                    "errname": "EIO",
-                    "reason": "the event source failed",
-                    "trace": null,
-                    "extra": null,
-                },
-            }),
-        );
-        w.send_notification("collection_update", update(2));
-        end(&mut w);
-    });
-    let Some((mut lp, _api)) = loop_or_skip(config(&mock)) else {
-        return;
-    };
-    let _watchdog = watchdog(&mut lp);
-    let seen = Rc::new(RefCell::new(Vec::new()));
-    let log = Rc::clone(&seen);
-    lp.api_open(SessionOpts::default(), move |lp, opened| {
-        let sid = opened.expect("the open");
-        let said = Rc::clone(&log);
-        lp.api_on_event(sid, move |lp, event| match event {
-            ApiEvent::SubscriptionEnded { collection, error, .. } => {
-                let reason = error.as_ref().and_then(|e| e["reason"].as_str()).map(str::to_owned);
-                said.borrow_mut().push(format!("ended {collection}: {reason:?}"));
-            }
-            ApiEvent::CollectionUpdate { update, .. } => {
-                said.borrow_mut().push(format!("event {:?}", update.id));
-                lp.api_close(sid);
-            }
-            other => panic!("an event that the case does not expect: {other:?}"),
-        });
-        lp.api_subscribe(
-            sid,
-            "pool.query",
-            move |_, update| {
-                assert_eq!(
-                    update.id,
-                    Some(json!(1)),
-                    "an update reached the subscription that the server ended"
-                );
-                log.borrow_mut().push(format!("update {:?}", update.id));
-            },
-            |_, sub| {
-                sub.expect("the subscribe");
-            },
-        )
-        .expect("the subscribe");
-    })
-    .expect("the open");
-    let served = stop_when_served(lp.handle(), move || mock.join());
-    lp.run().expect("run");
-    assert_eq!(
-        *seen.borrow(),
-        [
-            format!("update {:?}", Some(json!(1))),
-            format!("ended pool.query: {:?}", Some("the event source failed")),
-            format!("event {:?}", Some(json!(2))),
         ]
     );
     drop(lp);
@@ -1269,24 +1051,27 @@ fn voluntary_switches() -> i64 {
 }
 
 /// A loop with a session open and nothing in flight waits in its ring for as long as it is asked to and sleeps once,
-/// after an open, a call and a bulk item have each armed a timer and been answered. Each of those timers would fire
-/// inside the wait if it were left armed. This catches a timer left armed once nothing waits on it, such as an open's
-/// after the open is answered, a call's deadline after its answer, or a tick with nothing queued.
+/// after an open, a call and two bulk items have each armed a timer and been answered. The second item is flushed
+/// before its tick. Each of those timers would fire inside the wait if it were left armed. This catches a timer left
+/// armed once nothing waits on it, such as an open's after the open is answered, a call's deadline after its answer,
+/// or a tick after a flush emptied its queue.
 #[test]
 fn an_idle_loop_with_a_session_open_does_not_wake() {
     let mock = serve_one(|mut w: Wire| {
         w.accept_session("/api/current");
         let (id, _) = w.expect_call("core.ping");
         w.respond_ok(&id, json!("pong"));
-        let (id, _) = w.expect_call("core.bulk");
-        w.respond_ok(&id, json!([{ "result": 1, "error": null }]));
+        for item in 1..=2 {
+            let (id, _) = w.expect_call("core.bulk");
+            w.respond_ok(&id, json!([{ "result": item, "error": null }]));
+        }
         end(&mut w);
     });
     let window = Duration::from_secs(2);
     let cfg = ApiConfig {
         connect_timeout: Some(window / 2),
         call_timeout: Some(window / 4),
-        bulk_tick: Duration::from_millis(20),
+        bulk_tick: window / 2,
         ..config(&mock)
     };
     let Some((mut lp, _api)) = loop_or_skip(cfg) else {
@@ -1298,11 +1083,16 @@ fn an_idle_loop_with_a_session_open_does_not_wake() {
         let sid = opened.expect("the open");
         lp.api_call(sid, "core.ping", &params!(), move |lp, answered| {
             answered.expect("the call");
-            lp.api_queue_bulk(sid, "a.method", &params!(1), move |_, item| {
-                item.expect("the item");
-                idle.set(Some(sid));
+            lp.api_queue_bulk(sid, "a.method", &params!(1), move |lp, item| {
+                item.expect("the first item");
+                lp.api_queue_bulk(sid, "a.method", &params!(2), move |_, item| {
+                    item.expect("the second item");
+                    idle.set(Some(sid));
+                })
+                .expect("the second item");
+                lp.api_flush_bulk();
             })
-            .expect("the item");
+            .expect("the first item");
         })
         .expect("the call");
     })
@@ -1387,12 +1177,17 @@ fn a_send_that_the_loop_refuses_is_answered_after_the_call_returns() {
     join(served);
 }
 
-/// A caller that stops awaiting an open can still name the session, use it and close it. This catches an open future
-/// that holds the only name for a session the loop goes on to open, which would serve and hold its `max_sessions`
-/// slot for the life of the loop with nothing able to close it.
+/// An open whose future is dropped before it resolves closes its session, and the connection that its dial opens
+/// closes with nothing sent on it. This catches a dropped open future that leaves a session serving with nobody to
+/// close it, which holds its `max_sessions` slot for the life of the loop.
 #[test]
-fn a_dropped_open_future_leaves_its_session_nameable() {
-    let mock = serve_one(ping_then_close);
+fn a_dropped_open_future_closes_its_session() {
+    let mock = serve_one(|mut w: Wire| {
+        assert!(
+            w.closed_within(PATIENCE),
+            "the client held open the session of a dropped open future"
+        );
+    });
     let Some((mut lp, _api)) = loop_or_skip(config(&mock)) else {
         return;
     };
@@ -1401,34 +1196,71 @@ fn a_dropped_open_future_leaves_its_session_nameable() {
     let session = open.session().expect("the open future named no session");
     // The host gave up on the answer, as one racing the open against a deadline of its own does.
     drop(open);
-    let lp = RefCell::new(lp);
-    // Nothing awaits the open, so the host waits for the session to serve before it calls on it.
-    let pong = drive(&lp, async {
-        loop {
-            let nap = lp.borrow_mut().sleep(Duration::from_millis(20));
-            nap.await;
-            let call = lp.borrow_mut().api_call_fut(session, "core.ping", &params!());
-            match call.await {
-                Err(ApiError::Closed { .. }) => continue,
-                answer => break answer,
-            }
-        }
-    });
-    assert_eq!(
-        pong.expect("a call on the session the dropped future named")
-            .decode::<String>()
-            .expect("a string"),
-        "pong"
-    );
-    lp.borrow_mut().api_close(session);
-    let served = stop_when_served(lp.borrow().handle(), move || mock.join());
-    drive_until_stopped(&lp);
+    let served = stop_when_served(lp.handle(), move || mock.join());
+    lp.run().expect("run");
+    settle(&mut lp);
     assert!(
-        !lp.borrow().api_is_open(session),
-        "the session the dropped future named did not close"
+        !lp.api_is_open(session),
+        "the session of the dropped open future is open"
     );
     drop(lp);
     join(served);
+}
+
+/// A close handler set on a session that has ended runs once, with the reason that the session is not open. This
+/// catches a handler dropped unrun, which a task that sets it after its open resolves can meet when the close came in
+/// the same pass.
+#[test]
+fn a_close_handler_set_after_the_session_ended_still_runs() {
+    let mock = serve_one(|mut w: Wire| {
+        w.accept_session("/api/current");
+        end(&mut w);
+    });
+    let Some((mut lp, _api)) = loop_or_skip(config(&mock)) else {
+        return;
+    };
+    let _watchdog = watchdog(&mut lp);
+    let lp = RefCell::new(lp);
+    let session = drive(&lp, async {
+        let open = lp.borrow_mut().api_open_fut(SessionOpts::default());
+        open.await.expect("the open")
+    });
+    let served = stop_when_served(lp.borrow().handle(), move || mock.join());
+    lp.borrow_mut().api_close(session);
+    drive_until_stopped(&lp);
+    settle(&mut lp.borrow_mut());
+    assert!(!lp.borrow().api_is_open(session), "the session did not close");
+    let reasons = Rc::new(RefCell::new(Vec::new()));
+    let seen = Rc::clone(&reasons);
+    lp.borrow_mut()
+        .api_on_closed(session, move |_, reason| seen.borrow_mut().push(reason));
+    assert!(
+        reasons.borrow().is_empty(),
+        "the handler ran before api_on_closed returned"
+    );
+    settle(&mut lp.borrow_mut());
+    assert_eq!(*reasons.borrow(), ["the session is not open"]);
+    drop(lp);
+    join(served);
+}
+
+/// A session opened through a handle whose `Pending` is dropped untaken closes once it is ready. This catches a
+/// handle's open that leaves a session serving with nobody able to name it.
+#[test]
+fn a_handle_open_whose_answer_is_dropped_closes_its_session() {
+    let mock = serve_one(|mut w: Wire| {
+        w.read_within(PATIENCE);
+        w.accept_session("/api/current");
+        end(&mut w);
+    });
+    let Some((api, _tid, looper)) = loop_thread(config(&mock)) else {
+        return;
+    };
+    let _stop = StopOnDrop(api.loop_handle().clone());
+    drop(api.open(SessionOpts::default()));
+    mock.join();
+    api.loop_handle().stop();
+    join(looper);
 }
 
 /// A callback that panics loses nothing else once the host has caught the panic and runs the loop again. The event
@@ -1485,3 +1317,6 @@ fn a_callback_that_panics_loses_nothing_else() {
     drop(lp);
     mock.join();
 }
+
+#[path = "on_loop/subscriptions.rs"]
+mod subscriptions;

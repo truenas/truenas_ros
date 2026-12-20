@@ -109,7 +109,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // The API loop's callbacks run on this thread whenever its ring has something for them.
     let turned = Rc::clone(&api);
     server.add_reader(api.borrow().as_fd(), move || {
-        turned.borrow_mut().turn_ready().expect("the API loop's ring failed");
+        let mut api = turned.borrow_mut();
+        api.turn_ready().expect("the API loop's ring failed");
+        !api.is_stopped()
     })?;
     println!("listening on {:?}", server.local_addrs());
     server.serve_forever()?;

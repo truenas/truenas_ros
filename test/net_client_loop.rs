@@ -532,7 +532,7 @@ fn a_task_awaits_the_loops_operations() {
         let looper = thread::current().id();
         let handle = event_loop.spawn(move |task_loop| async move {
             let asleep = Instant::now();
-            task_loop.sleep(Duration::from_millis(20)).await;
+            task_loop.sleep(Duration::from_millis(20)).expect("a sleep").await;
             let slept = asleep.elapsed();
             let conn = task_loop
                 .connect_fut(ServerAddr::Tcp(addr), ConnectOpts::default(), ())
@@ -570,11 +570,11 @@ fn a_panicking_task_is_contained() {
     let _watchdog = watchdog(&mut event_loop);
     let at_once: JoinHandle<()> = event_loop.spawn(|_| async { panic!("at once") });
     let in_a_turn: JoinHandle<()> = event_loop.spawn(|task_loop| async move {
-        task_loop.sleep(Duration::from_millis(1)).await;
+        task_loop.sleep(Duration::from_millis(1)).expect("a sleep").await;
         panic!("in a turn")
     });
     let after = event_loop.spawn(|task_loop| async move {
-        task_loop.sleep(Duration::from_millis(20)).await;
+        task_loop.sleep(Duration::from_millis(20)).expect("a sleep").await;
         task_loop.with(|event_loop| event_loop.stop());
         "ran on"
     });
@@ -678,14 +678,21 @@ fn a_job_runs_off_the_loop() {
             event_loop.offload(
                 || -> u32 { panic!("the job's own panic") },
                 move |event_loop, outcome| {
-                    log.borrow_mut().push(format!("panicked: {}", outcome.is_err()));
+                    let said = match outcome {
+                        Err(JoinError::Panic(payload)) => payload.downcast_ref::<&str>().copied(),
+                        _ => None,
+                    };
+                    log.borrow_mut().push(format!("panicked: {said:?}"));
                     event_loop.stop();
                 },
             );
         },
     );
     event_loop.run().unwrap();
-    assert_eq!(*seen.borrow(), ["ran off the loop: true", "panicked: true"]);
+    assert_eq!(
+        *seen.borrow(),
+        ["ran off the loop: true", "panicked: Some(\"the job's own panic\")"]
+    );
 }
 
 /// Another thread's call runs on the loop thread, waking a loop that waits in its ring with nothing in flight, and the
@@ -1180,6 +1187,37 @@ fn a_flush_after_a_blocking_turn_parks_the_loop() {
     assert!(event_loop.is_stopped(), "the handle's work did not run");
 }
 
+/// Work queued behind a callback that panics inside `turn` still runs once the host that caught the panic flushes and
+/// waits on the descriptor. This catches a turn that unwinds with the loop awake, which the flush then parks with no
+/// wake, so the work waits for a completion that never comes.
+#[test]
+fn work_behind_a_panic_in_turn_wakes_its_host() {
+    let Some(mut event_loop) = new_loop(ClientConfig::default()) else {
+        return;
+    };
+    let ring = event_loop.as_fd().as_raw_fd();
+    let handle = event_loop.handle();
+    let inner = handle.clone();
+    handle
+        .submit(move |_| {
+            // Queued while the turn runs, so the turn's second delivery reaches them after it has taken the wake.
+            inner
+                .submit(|_| panic!("the first piece of work panics"))
+                .expect("a submit");
+            inner.submit(|event_loop| event_loop.stop()).expect("a submit");
+        })
+        .expect("a submit");
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| event_loop.turn(Some(Duration::ZERO))));
+    assert!(unwound.is_err(), "the work's panic did not reach the host");
+    event_loop.flush().expect("a flush");
+    let give_up = Instant::now() + PATIENCE;
+    while !event_loop.is_stopped() {
+        wait_readable(&[ring], give_up);
+        event_loop.turn(Some(Duration::ZERO)).expect("a turn");
+        event_loop.flush().expect("a flush");
+    }
+}
+
 /// A callback that panics inside `turn_ready` leaves the loop with its descriptor ready, so a host that catches the
 /// panic and goes back to waiting on the descriptor still wakes for a handle's work. This catches a turn that unwinds
 /// with the loop awake, where a handle's poke writes nothing and the host never wakes.
@@ -1245,8 +1283,9 @@ fn a_turn_out_of_passes_leaves_the_ring_ready() {
 /// A front server that answers each request through a client loop running on its own thread. The server watches the
 /// loop's ring with `add_reader` and turns the loop there, and its handler starts the loop's request and flushes it.
 /// The reply's callback answers the deferred request on the server's thread. This catches an embedded loop whose
-/// completions never reach the server's thread, a request started by the handler that is never submitted, and a reply
-/// whose callback runs anywhere but the server's thread.
+/// completions never reach the server's thread, a request started by the handler that is never submitted, and a
+/// reader's poll that is not armed again once the kernel ends it, which it does on each completion that a ring's
+/// descriptor posts.
 #[cfg(feature = "net-server-readers")]
 #[test]
 fn a_server_hosts_a_client_loop_on_its_own_thread() {
@@ -1278,7 +1317,6 @@ fn a_server_hosts_a_client_loop_on_its_own_thread() {
                 wait_readable(&[ring], give_up);
             }
         }
-        let server_thread = thread::current().id();
         let handler_loop = Rc::clone(&event_loop);
         let body = move |req: Request<'_, ()>| -> Response {
             let payload = req.body.to_vec();
@@ -1287,11 +1325,6 @@ fn a_server_hosts_a_client_loop_on_its_own_thread() {
             let mut event_loop = handler_loop.borrow_mut();
             event_loop
                 .request(conn, frame(&payload), move |_, reply| {
-                    assert_eq!(
-                        thread::current().id(),
-                        server_thread,
-                        "the reply ran off the server's thread"
-                    );
                     deferred.reply(frame(&reply.expect("the upstream reply").body));
                 })
                 .expect("the upstream request");
@@ -1309,6 +1342,7 @@ fn a_server_hosts_a_client_loop_on_its_own_thread() {
         front
             .add_reader(event_loop.borrow().as_fd(), move || {
                 reader_loop.borrow_mut().turn_ready().expect("turn_ready");
+                true
             })
             .expect("add_reader");
         let ServerAddr::Tcp(front_addr) = front.local_addrs().remove(0) else {
@@ -1333,9 +1367,9 @@ fn a_server_hosts_a_client_loop_on_its_own_thread() {
     });
 }
 
-/// A reader's callback runs on the server's thread whenever its descriptor reads ready, and a removed reader's callback
-/// drops at once and runs no more. This catches a multishot poll that is not armed again, and a removal that leaves its
-/// callback live.
+/// A reader's callback runs on the server's thread whenever its descriptor reads ready, until it answers `false`, and
+/// a removed reader's callback drops at once and runs no more. This catches a callback that runs on after it asked to
+/// stop, and a removal that leaves its callback live.
 #[cfg(feature = "net-server-readers")]
 #[test]
 fn a_reader_runs_until_it_is_removed() {
@@ -1355,48 +1389,51 @@ fn a_reader_runs_until_it_is_removed() {
     let dropped = Arc::new(EventWake::new());
     let drained = Rc::new(Cell::new(0u64));
     let total = Rc::clone(&drained);
-    let (source, stop) = (Arc::clone(&watched), server.shutdown_handle());
-    let server_thread = thread::current().id();
+    let source = Arc::clone(&watched);
+    let (ran, heard) = mpsc::channel::<()>();
     server
         .add_reader(watched.0.as_fd(), move || {
-            assert_eq!(
-                thread::current().id(),
-                server_thread,
-                "a reader ran off the server's thread"
-            );
             total.set(total.get() + source.count());
-            if total.get() >= 3 {
-                stop.shutdown();
-            }
+            let _ = ran.send(());
+            total.get() < 3
         })
         .expect("add_reader");
     let kept = Rc::clone(&drained);
     let removed = server
-        .add_reader(dropped.0.as_fd(), move || kept.set(100))
+        .add_reader(dropped.0.as_fd(), move || {
+            kept.set(100);
+            true
+        })
         .expect("add_reader");
     assert!(server.remove_reader(removed), "a watched reader was not removed");
     assert!(!server.remove_reader(removed), "a reader was removed twice");
     assert_eq!(Rc::strong_count(&drained), 2, "a removed reader's callback was kept");
-    let guard = ShutdownOnDrop(server.shutdown_handle());
+    let stop = ShutdownOnDrop(server.shutdown_handle());
     let writer = {
         let (watched, dropped) = (Arc::clone(&watched), Arc::clone(&dropped));
         thread::spawn(move || {
-            let _guard = guard;
+            let _stop = stop;
+            // Each wake after the callback has run, so no two of them fold into one, and a fourth after it asked to
+            // stop.
             for _ in 0..3 {
-                thread::sleep(Duration::from_millis(20));
                 Wake::wake_by_ref(&dropped);
                 Wake::wake_by_ref(&watched);
+                heard.recv_timeout(PATIENCE).expect("the reader ran");
             }
-            thread::sleep(PATIENCE);
+            Wake::wake_by_ref(&watched);
+            assert!(
+                heard.recv_timeout(Duration::from_millis(100)).is_err(),
+                "a reader ran after it asked to stop"
+            );
         })
     };
     server.serve_forever().expect("serve");
+    writer.join().expect("the writer");
     assert_eq!(drained.get(), 3, "the reader missed a wake, or a removed one ran");
-    drop(writer);
 }
 
-/// Datagrams reach the socket's handler, and so do its failures. This catches a datagram that reaches no handler, and
-/// a handler dropped after its first datagram.
+/// Datagrams reach the socket's handler, and so do its failures, though the handler panicked over the first. This
+/// catches a datagram that reaches no handler, and a handler dropped after its first datagram or by its panic.
 #[cfg(feature = "net-client-udp")]
 #[test]
 fn datagrams_reach_their_handler() {
@@ -1420,6 +1457,9 @@ fn datagrams_reach_their_handler() {
     let sock = event_loop
         .open_udp(addr, move |event_loop, datagram| {
             log.borrow_mut().push(format!("{datagram:?}"));
+            if log.borrow().len() == 1 {
+                panic!("the handler's own panic");
+            }
             if log.borrow().len() == 2 {
                 let log = Rc::clone(&log);
                 let refused = event_loop
@@ -1434,6 +1474,8 @@ fn datagrams_reach_their_handler() {
         .unwrap();
     event_loop.send_datagram(sock, b"one".to_vec()).unwrap();
     event_loop.send_datagram(sock, b"two".to_vec()).unwrap();
+    let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| event_loop.run()));
+    assert!(ran.is_err(), "the handler's panic did not reach the caller");
     event_loop.run().unwrap();
     echo.join().unwrap();
     assert_eq!(

@@ -150,7 +150,8 @@ pub enum ApiEvent {
         /// The subscription handle.
         sub: SubscriptionId,
     },
-    /// An [`unsubscribe_start`](ApiClient::unsubscribe_start) completed.
+    /// An [`unsubscribe_start`](ApiClient::unsubscribe_start) completed. One that timed out reports it too, after its
+    /// [`CallDone`](ApiEvent::CallDone), when the server's answer comes late.
     Unsubscribed {
         /// The unsubscribe call.
         call: CallId,
@@ -330,6 +331,7 @@ impl ApiClient {
     /// for minted identities use [`setup_ring`](ApiClient::setup_ring) / [`with_ring`](ApiClient::with_ring) so the
     /// credential broker can inherit the ring at its fork.
     pub fn new(cfg: ApiConfig) -> Result<ApiClient, ApiError> {
+        cfg.validate()?;
         let client = Client::new(cfg.client_config(), ws::ws_frame as Framer).map_err(ros_err)?;
         Ok(Self::assemble(client, cfg))
     }
@@ -343,6 +345,7 @@ impl ApiClient {
     /// A client on a ring from [`setup_ring`](ApiClient::setup_ring) - after the broker forked over it, on the thread
     /// that will pump it.
     pub fn with_ring(cfg: ApiConfig, ring: RingFd) -> Result<ApiClient, ApiError> {
+        cfg.validate()?;
         let client = Client::with_ring(cfg.client_config(), ws::ws_frame as Framer, ring).map_err(ros_err)?;
         Ok(Self::assemble(client, cfg))
     }
@@ -377,7 +380,8 @@ impl ApiClient {
     /// Open a session and pump until it is ready - the blocking convenience over
     /// [`connect_start`](ApiClient::connect_start), bounded by [`ApiConfig::connect_timeout`], or by
     /// [`ApiConfig::pinned_connect_timeout`] on an endpoint that pins an API version. On a timeout the half-open
-    /// session is closed before returning.
+    /// session is closed before returning. A session that closes before it is ready fails the open with
+    /// [`ApiError::Closed`] and the reason.
     pub fn connect(&mut self, opts: SessionOpts) -> Result<SessionId, ApiError> {
         let sid = self.connect_start(opts)?;
         let deadline = deadline_in(self.core.config().open_timeout());
@@ -385,12 +389,14 @@ impl ApiClient {
             matches!(ev, ApiEvent::SessionReady(s) if *s == sid)
                 || matches!(
                     ev,
-                    ApiEvent::SessionFailed { session, .. } if *session == sid
+                    ApiEvent::SessionFailed { session, .. } | ApiEvent::SessionClosed { session, .. }
+                        if *session == sid
                 )
         });
         match got {
             Ok(ApiEvent::SessionReady(_)) => Ok(sid),
             Ok(ApiEvent::SessionFailed { error, .. }) => Err(error),
+            Ok(ApiEvent::SessionClosed { reason, .. }) => Err(ApiError::Closed { reason }),
             Ok(_) => unreachable!("wait_for returns only matched events"),
             Err(e) => {
                 self.close(sid);
@@ -414,13 +420,16 @@ impl ApiClient {
 
     /// Subscribe to `collection` (`core.subscribe`); completion arrives as [`ApiEvent::SubscriptionReady`], the events
     /// themselves as [`ApiEvent::CollectionUpdate`]. `"*"` subscribes to everything.
+    ///
+    /// Avoid two subscriptions to one collection on one session. They share one subscription on the server, which
+    /// sends each update once. The later one misses the first state that some event sources send a new subscription.
     pub fn subscribe_start(&mut self, session: SessionId, collection: &str) -> Result<CallId, ApiError> {
         self.core
             .subscribe_start(&mut self.client, &mut self.out, session, collection)
     }
 
-    /// Tear down a subscription (`core.unsubscribe` with the ident the server issued); completion arrives as
-    /// [`ApiEvent::Unsubscribed`].
+    /// Tear down a subscription. Completion arrives as [`ApiEvent::Unsubscribed`]. The last one of its session to its
+    /// collection ends the server's with `core.unsubscribe`.
     pub fn unsubscribe_start(&mut self, session: SessionId, sub: SubscriptionId) -> Result<CallId, ApiError> {
         self.core
             .unsubscribe_start(&mut self.client, &mut self.out, session, sub)

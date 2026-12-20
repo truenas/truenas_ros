@@ -23,6 +23,11 @@ pub const MIDDLEWARE_MSG_CAP: usize = 65_536;
 /// Applied per method, because that is how the server applies it - see [`SessionOpts::max_outbound_bytes`].
 pub const MIDDLEWARE_MSG_CAP_EXTENDED: usize = 2_097_152;
 
+/// The send backlog of one session's connection: a frame of [`MIDDLEWARE_MSG_CAP_EXTENDED`] for each call of its
+/// budget ([`CALL_BUDGET`](crate::CALL_BUDGET)), with a 14-byte frame header each, and room for control frames. A
+/// smaller backlog refuses a burst of uploads, and a refused send ends the session.
+const MAX_SEND_BACKLOG: usize = crate::CALL_BUDGET * (MIDDLEWARE_MSG_CAP_EXTENDED + 14) + 64 * 1024;
+
 /// The methods middlewared exempts from [`MIDDLEWARE_MSG_CAP`], allowing them [`MIDDLEWARE_MSG_CAP_EXTENDED`] instead
 /// (`MSG_SIZE_EXTENDED_METHODS` in `middlewared/utils/limits.py`).
 pub const MSG_SIZE_EXTENDED_METHODS: [&str; 2] = ["filesystem.file_receive", "failover.datastore.sql"];
@@ -178,13 +183,35 @@ impl ApiConfig {
         }
     }
 
+    /// Refuse a configuration under which no session could open, one with no sessions at all or with an open bound of
+    /// zero.
+    pub(crate) fn validate(&self) -> Result<(), ApiError> {
+        let invalid = |what: &str| {
+            Err(ApiError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                what.to_owned(),
+            )))
+        };
+        if self.max_sessions == 0 {
+            return invalid("max_sessions must be at least 1");
+        }
+        if self.connect_timeout.is_some_and(|t| t.is_zero()) {
+            return invalid("connect_timeout must be non-zero");
+        }
+        if self.pinned_connect_timeout.is_some_and(|t| t.is_zero()) {
+            return invalid("pinned_connect_timeout must be non-zero");
+        }
+        Ok(())
+    }
+
     /// The `net::client` tuning this projects to.
     ///
     /// Every frame goes out one-way, so no inbound frame answers a request on the transport. `expect_server_push` is
     /// unconditional because the transport would otherwise close the connection over the first frame that arrives.
     /// `max_in_flight` bounds nothing for the same reason, and it stays above 1 so that the ring is sized for a send
     /// and a receive in flight on every connection at once. The idle and response clocks stay off, as a subscribed
-    /// session may be silent for hours.
+    /// session may be silent for hours. `max_send_backlog` holds a full call budget of the largest uploads, since a
+    /// send refused for want of room ends its session.
     ///
     /// A ring for a client of this configuration comes from `truenas_ros::net::client::setup_ring` over this value,
     /// which is what [`ApiClient::setup_ring`](crate::ApiClient::setup_ring) does.
@@ -195,6 +222,7 @@ impl ApiConfig {
             max_in_flight: 1024,
             connect_timeout: self.connect_timeout,
             expect_server_push: true,
+            max_send_backlog: MAX_SEND_BACKLOG,
             ..ClientConfig::default()
         }
     }
@@ -271,6 +299,42 @@ mod tests {
         }
         for endpoint in ["/api/current", "/ws"] {
             assert_eq!(cfg(endpoint).open_timeout(), Some(ordinary), "{endpoint}");
+        }
+    }
+
+    /// A configuration under which no session could open is refused, and the default one is not. This catches a client
+    /// built with no session to open, or with an open bound of zero, which fails every open as it starts.
+    #[test]
+    fn a_config_that_can_open_no_session_is_refused() {
+        assert!(
+            ApiConfig::default().validate().is_ok(),
+            "the default config was refused"
+        );
+        let zero = Some(Duration::ZERO);
+        for (what, cfg) in [
+            (
+                "max_sessions",
+                ApiConfig {
+                    max_sessions: 0,
+                    ..ApiConfig::default()
+                },
+            ),
+            (
+                "connect_timeout",
+                ApiConfig {
+                    connect_timeout: zero,
+                    ..ApiConfig::default()
+                },
+            ),
+            (
+                "pinned_connect_timeout",
+                ApiConfig {
+                    pinned_connect_timeout: zero,
+                    ..ApiConfig::default()
+                },
+            ),
+        ] {
+            assert!(cfg.validate().is_err(), "{what} of zero was accepted");
         }
     }
 

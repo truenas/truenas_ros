@@ -136,8 +136,8 @@ where
     // call early with `None`.
     deadline_inflight: bool,
     // The timespec of the loop's ring timer (`Op::Deadline` on slot `RING_TIMER_SLOT`), which an embedded loop arms
-    // for its earliest timer so that the ring fd reads ready when the timer is due. Boxed for the reason `deadline_pad`
-    // is: the submission copies it, and that may come after the call that staged it.
+    // for its earliest timer so that the ring fd reads ready when the timer is due. It is boxed for the reason that
+    // `deadline_pad` is. The submission copies it, and that may come after the call that staged it.
     #[cfg(feature = "net-client-async")]
     ring_timer_pad: Box<KernelTimespec>,
     // When the ring timer in flight is due, or `None` while none is.
@@ -266,16 +266,18 @@ where
     }
 
     /// A wake poke was heard (a handshake worker handed back an outcome): drain the outcomes, then re-arm the wake READ
-    /// if any handshake is still parked (else leave it disarmed - the just-completed READ is not renewed).
+    /// if any handshake is still parked (else leave it disarmed - the just-completed READ is not renewed). A loop that
+    /// other threads wake re-arms before the drain, which runs the framer, so a drain that fails or panics leaves the
+    /// READ in flight.
     pub(super) fn on_wake(&mut self) -> crate::errno::Result<()> {
         self.wake_armed = false;
-        self.drain_handshake_outcomes()?;
-        let keep = self.parked_handshakes > 0;
         #[cfg(feature = "net-client-async")]
-        let keep = keep || self.wake_pinned;
-        if keep {
-            self.core.arm_wake()?;
-            self.wake_armed = true;
+        if self.wake_pinned {
+            self.ensure_wake_armed()?;
+        }
+        self.drain_handshake_outcomes()?;
+        if self.parked_handshakes > 0 {
+            self.ensure_wake_armed()?;
         }
         Ok(())
     }
@@ -287,9 +289,9 @@ where
         self.ensure_wake_armed()
     }
 
-    /// Arm a `TIMEOUT` that completes at `due`, only so that the ring fd reads ready then, for a loop that a host drives
-    /// by polling it. It cancels the one in flight, so the kernel holds one at most. Each counts as in flight until it
-    /// completes, and teardown cancels it.
+    /// Arm a `TIMEOUT` that completes at `due`, only so that the ring fd reads ready then, for a loop that a host
+    /// drives by polling it. It cancels the one in flight, so the kernel holds one at most. Each counts as in flight
+    /// until it completes, and teardown cancels it.
     #[cfg(feature = "net-client-async")]
     pub(super) fn arm_ring_timer(&mut self, due: std::time::Instant) -> crate::errno::Result<()> {
         use crate::net::core::conn::pack;
@@ -307,8 +309,8 @@ where
         Ok(())
     }
 
-    /// Cancel the ring timer in flight, if there is one. The cancelled timer still completes, so the ring fd reads ready
-    /// once more.
+    /// Cancel the ring timer in flight, if there is one. The cancelled timer still completes, so the ring fd reads
+    /// ready once more.
     #[cfg(feature = "net-client-async")]
     pub(super) fn cancel_ring_timer(&mut self) -> crate::errno::Result<()> {
         use crate::net::core::conn::pack;
@@ -322,6 +324,12 @@ where
             self.ring_timer = None;
         }
         Ok(())
+    }
+
+    /// Stage a `NOP`, whose completion makes the ring fd read ready and which dispatch ignores.
+    #[cfg(feature = "net-client-async")]
+    pub(super) fn stage_nop(&mut self) -> crate::errno::Result<()> {
+        self.core.stage(crate::net::core::conn::pack(Op::Cancel, 0, 0), |_| {})
     }
 
     /// When the ring timer in flight is due, or `None` while none is.

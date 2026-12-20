@@ -262,14 +262,11 @@ jobs:
         .github/workflows/scripts/counted-cargo-test.sh "$MIRI_HTTP_TESTS" "miri http band" -- \
           cargo +nightly miri test --lib --no-default-features \
           --features http http::protocol::
-    # The seed sweep, over the WHOLE executor rather than one probe: its
-    # core in `uring::task` and the fs layer over it in `uring_fs::task`.
-    # Seeding one test explores that test's interleavings; seeding the
-    # modules explores every wake-protocol test's, and the defect this lane
-    # exists for was found by a seed, not by a name. Measured: 16 seeds
-    # across the module is 37s, against 8s for 16 seeds on one probe and
-    # 29s for 64 on one probe - the module-wide sweep is the better buy at
-    # nearly the same price.
+    # The seed sweep runs over the WHOLE executor rather than one probe. That
+    # is its core in `uring::task` and the fs layer over it in
+    # `uring_fs::task`. Seeding one test explores that test's interleavings.
+    # Seeding the modules explores every wake-protocol test's, and the defect
+    # this lane exists for was found by a seed, not by a name.
     #
     # No count is asserted here on purpose: the seeds run as parallel
     # interpreters and their libtest lines interleave, so no line-shaped

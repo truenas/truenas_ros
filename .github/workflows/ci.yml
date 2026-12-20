@@ -305,7 +305,7 @@ jobs:
           -- -D warnings
     - name: loom (concurrency models)
       env:
-        MODELS: "43"
+        MODELS: "44"
       run: |
         .github/workflows/scripts/counted-cargo-test.sh "$MODELS" "loom" -- \
           env RUSTFLAGS="--cfg loom" \

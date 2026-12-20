@@ -1,10 +1,10 @@
 //! An HTTP server on the reactor whose handlers await middlewared calls.
 //!
 //! The API client's loop runs on the server's own thread. The server watches the loop's ring with
-//! [`Server::add_reader`] and turns the loop there, so the loop's callbacks and tasks run between requests. Each request
-//! becomes a task on the loop ([`ClientLoop::spawn`]), which awaits its call and answers the deferred request, so
-//! nothing blocks the server's thread and no other thread takes part. `server_callbacks` is the same server written with
-//! callbacks.
+//! [`Server::add_reader`] and turns the loop there, so the loop's callbacks and tasks run between requests. Each
+//! request becomes a task on the loop ([`ClientLoop::spawn`]), which awaits its call and answers the deferred request,
+//! so nothing blocks the server's thread and no other thread takes part. `server_callbacks` is the same server written
+//! with callbacks.
 //!
 //!   cargo run --example server_await --features loop
 //!
@@ -44,7 +44,10 @@ async fn keep_session(api: TaskLoop<WsState, ApiFramer>, session: Rc<Cell<Option
             }
             Err(err) => eprintln!("cannot open a session: {err}"),
         }
-        api.sleep(Duration::from_secs(1)).await;
+        let Ok(pause) = api.sleep(Duration::from_secs(1)) else {
+            return;
+        };
+        pause.await;
     }
 }
 
@@ -100,7 +103,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // The API loop's callbacks and tasks run on this thread whenever its ring has something for them.
     let turned = Rc::clone(&api);
     server.add_reader(api.borrow().as_fd(), move || {
-        turned.borrow_mut().turn_ready().expect("the API loop's ring failed");
+        let mut api = turned.borrow_mut();
+        api.turn_ready().expect("the API loop's ring failed");
+        !api.is_stopped()
     })?;
     println!("listening on {:?}", server.local_addrs());
     server.serve_forever()?;

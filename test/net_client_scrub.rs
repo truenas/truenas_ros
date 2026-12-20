@@ -436,3 +436,56 @@ fn push_the_loop_drops(scrub: bool) -> Option<u8> {
 fn a_push_the_loop_drops_is_scrubbed() {
     on_and_off(push_the_loop_drops);
 }
+
+/// Send a request whose future the caller drops at once, and report what the reply's body held when the loop freed
+/// it.
+#[cfg(feature = "net-client-async")]
+fn reply_to_a_dropped_future(scrub: bool) -> Option<u8> {
+    let config = ClientConfig {
+        scrub_buffers: scrub,
+        body_placement_threshold: Some(64),
+        ..ClientConfig::default()
+    };
+    let mut event_loop = match ClientLoop::new(config, framer as Frame) {
+        Ok(event_loop) => event_loop,
+        Err(err) if unavailable(&err) => return None,
+        Err(err) => panic!("loop: {err}"),
+    };
+    let (listener, v4) = listen();
+    let server = std::thread::spawn(move || {
+        let (mut sock, _) = listener.accept().expect("accept");
+        let mut request = [0u8; 8];
+        sock.read_exact(&mut request).expect("the request");
+        let mut out = (MARKED as u32).to_be_bytes().to_vec();
+        out.extend_from_slice(&[0x5a; MARKED]);
+        sock.write_all(&out).expect("write reply");
+        let mut sink = [0u8; 16];
+        let _ = sock.read(&mut sink);
+    });
+    let conn = event_loop
+        .connect(ServerAddr::Tcp(v4), ConnectOpts::default(), (), |_, up| {
+            up.expect("the connect");
+        })
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !event_loop.is_open(conn) && Instant::now() < deadline {
+        event_loop.turn(Some(Duration::from_millis(10))).unwrap();
+    }
+    FREED.store(0, Ordering::SeqCst);
+    drop(event_loop.request_fut(conn, b"request!".to_vec()).unwrap());
+    while FREED.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+        event_loop.turn(Some(Duration::from_millis(10))).unwrap();
+    }
+    let held = FREED.load(Ordering::SeqCst);
+    drop(event_loop);
+    server.join().expect("server thread");
+    Some(held)
+}
+
+/// A reply whose future was dropped before it came is scrubbed. This catches a reply that reaches nobody who could
+/// scrub it and is freed with its bytes in it.
+#[cfg(feature = "net-client-async")]
+#[test]
+fn a_reply_to_a_dropped_future_is_scrubbed() {
+    on_and_off(reply_to_a_dropped_future);
+}

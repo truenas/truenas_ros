@@ -118,6 +118,31 @@ fn bad_accept_fails_connect() {
     mock.join();
 }
 
+/// A session that the server closes during its setup fails the blocking connect at once, with the server's reason.
+/// This catches a connect that waits out its whole bound and then reports a timeout.
+#[test]
+fn a_close_during_setup_fails_connect_at_once() {
+    let mock = serve_one(|mut w: Wire| {
+        w.accept_upgrade("/api/current");
+        let _ = w.expect_call("core.set_options");
+        w.send_close(1001, "going away");
+        w.expect_close();
+    });
+    let Some(mut api) = client_or_skip(&mock) else {
+        return;
+    };
+    let started = Instant::now();
+    match api.connect(SessionOpts::default()) {
+        Err(ApiError::Closed { reason }) => assert!(reason.contains("going away"), "{reason}"),
+        other => panic!("expected Closed, got {other:?}"),
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "the connect waited out its bound"
+    );
+    mock.join();
+}
+
 /// middlewared's -32001 payload decodes into the typed CallError, and a -32000 is its own retryable variant.
 ///
 /// A `-32000` is reissued rather than reported, so the caller only hears about it once the reissues are spent - which

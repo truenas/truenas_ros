@@ -35,12 +35,22 @@ where
                 Gate::Stop => return Ok(()),
                 Gate::Proceed => {}
             }
-            let verdict = {
+            let framed = {
                 // `self.core.table` and `self.framer` are disjoint fields, so the framer can run while the connection
                 // is borrowed.
                 let conn = self.core.table.conn_mut(slot);
                 let (buf, state) = conn.frame_parts();
-                (self.framer)(buf, state)
+                let framer = &mut self.framer;
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| framer(buf, state)))
+            };
+            // A framer that panics leaves its connection with no read in flight. It is closed before the panic goes
+            // on, so that its requests and its close are still answered.
+            let verdict = match framed {
+                Ok(verdict) => verdict,
+                Err(panic) => {
+                    let _ = self.core.close_conn(slot, generation, CloseReason::Malformed);
+                    std::panic::resume_unwind(panic);
+                }
             };
             match self.core.enact_frame_step(slot, generation, verdict)? {
                 Enacted::Done => return Ok(()),
