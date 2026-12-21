@@ -88,9 +88,11 @@ impl fmt::Display for CallError {
 pub enum ApiError {
     /// The method ran and failed: middlewared's `-32001` with its payload decoded.
     Call(Box<CallError>),
-    /// The parameters did not validate: middlewared's `-32602` with the same payload decoded. Held apart from
-    /// [`ApiError::Call`] because the method never ran - nothing was attempted, so nothing needs undoing - and because
-    /// this is the code whose [`CallError::extra`] carries the per-attribute failures.
+    /// Validation failed: middlewared's `-32602`, with the same payload decoded. Held apart from [`ApiError::Call`]
+    /// because this is the code whose [`CallError::extra`] carries the per-attribute failures.
+    ///
+    /// Work may have begun before validation failed, as in a job. With `legacy_jobs` off, middlewared answers a job
+    /// call with the job's own exception (`api/base/server/method.py`).
     InvalidParams(Box<CallError>),
     /// middlewared refused the call at its per-connection concurrency hard limit (`-32000`). Retryable once earlier
     /// calls finish.
@@ -157,7 +159,48 @@ pub enum ApiError {
     UnknownSession,
     /// The JSON-RPC frame could not be built (a params serializer failed).
     Build(String),
+    /// The loop driver refused to attach to a host loop whose `ClientConfig` cannot carry this client, or that carries
+    /// one already.
+    Attach(AttachError),
 }
+
+/// The rule of `on_loop::attach`, under the `loop` feature, that a host loop breaks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AttachError {
+    /// The loop's `ClientConfig` sets `match_replies` without `expect_server_push`, so the upgrade's response closes
+    /// the connection.
+    MatchReplies,
+    /// The loop's `ClientConfig::max_reply_bytes` is below [`ApiConfig::max_message_bytes`](crate::ApiConfig).
+    MaxReplyBytes,
+    /// The loop's `ClientConfig::idle_timeout` is set, and a subscribed session may be silent for hours.
+    IdleTimeout,
+    /// The loop's `ClientConfig::response_timeout` is set, and a long message may take longer.
+    ResponseTimeout,
+    /// An API client is attached to the loop already.
+    AlreadyAttached,
+}
+
+impl fmt::Display for AttachError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::MatchReplies => {
+                "the loop's ClientConfig must set expect_server_push or clear match_replies, or the upgrade's response \
+                 closes the connection"
+            }
+            Self::MaxReplyBytes => "the loop's ClientConfig::max_reply_bytes is below ApiConfig::max_message_bytes",
+            Self::IdleTimeout => {
+                "the loop's ClientConfig::idle_timeout must be None, since a subscribed session may be silent for hours"
+            }
+            Self::ResponseTimeout => {
+                "the loop's ClientConfig::response_timeout must be None, since a long message may take longer"
+            }
+            Self::AlreadyAttached => "an API client is attached to this loop already",
+        })
+    }
+}
+
+impl std::error::Error for AttachError {}
 
 impl fmt::Display for ApiError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -193,6 +236,7 @@ impl fmt::Display for ApiError {
             ),
             Self::UnknownSession => f.write_str("no such session"),
             Self::Build(e) => write!(f, "building the call failed: {e}"),
+            Self::Attach(rule) => write!(f, "cannot attach to this loop: {rule}"),
         }
     }
 }
@@ -252,9 +296,21 @@ fn member<T: DeserializeOwned>(data: Option<&Value>, name: &str) -> Option<T> {
 ///
 /// Shared by `-32001` and `-32602`. Decoding per member means a drifted `extra` does not also lose `errname`.
 fn call_error(e: &truenas_jsonrpc::ErrorObject) -> CallError {
-    let data = e.data();
+    call_error_from(e.message().to_owned(), e.data())
+}
+
+/// The error that middlewared ends a subscription with (`notify_unsubscribed`), which carries the payload of a
+/// `-32001` error.
+pub(crate) fn ended_subscription(data: &Value) -> ApiError {
+    ApiError::Call(Box::new(call_error_from(
+        "the server ended the subscription".to_owned(),
+        Some(data),
+    )))
+}
+
+fn call_error_from(message: String, data: Option<&Value>) -> CallError {
     CallError {
-        message: e.message().to_owned(),
+        message,
         errno: member(data, "error"),
         errname: member(data, "errname"),
         reason: member(data, "reason"),

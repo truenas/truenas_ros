@@ -47,6 +47,8 @@ pub(crate) mod bufring;
 pub(crate) mod engine;
 pub(crate) mod force_async;
 #[cfg(any(feature = "uring-fs", feature = "net-client-async"))]
+pub(crate) mod join;
+#[cfg(any(feature = "uring-fs", feature = "net-client-async"))]
 pub(crate) mod offload_pool;
 pub(crate) mod personality;
 pub(crate) mod probe;

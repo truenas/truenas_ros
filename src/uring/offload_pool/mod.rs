@@ -24,11 +24,26 @@ use std::time::{Duration, Instant};
 #[non_exhaustive]
 pub struct OffloadBounds {
     /// Warm workers, spawned on first use and never retired below. Resident, so this is a standing per-ring cost. At
-    /// least 1.
+    /// least 1, except on a `ClientLoop`, where 0 spawns one worker on first use and lets every worker retire once
+    /// idle.
     pub floor: usize,
     /// Growth limit under saturation: how many concurrently stalled jobs one ring absorbs before they queue behind each
-    /// other. Raised to `floor` if smaller.
+    /// other. Raised to `floor` if smaller, and to 1.
     pub ceiling: usize,
+}
+
+impl OffloadBounds {
+    /// Refuse bounds past [`MAX_OFFLOAD_THREADS`], since each worker is an OS thread. `owner` names the bounds in the
+    /// refusal.
+    pub(crate) fn check_cap(&self, owner: &str) -> crate::Result<()> {
+        let widest = self.floor.max(self.ceiling);
+        if widest > MAX_OFFLOAD_THREADS {
+            return Err(crate::Error::Validation(format!(
+                "{owner} asks for {widest} worker threads; the pool is bounded at {MAX_OFFLOAD_THREADS}"
+            )));
+        }
+        Ok(())
+    }
 }
 
 impl Default for OffloadBounds {
@@ -72,9 +87,9 @@ const OFFLOAD_BLOCKED_AFTER: Duration = Duration::from_micros(50);
 /// exit from a deep CPU idle state; a shorter deadline wakes the loop before the worker runs.
 const OFFLOAD_WAKE_ALLOWANCE: Duration = Duration::from_micros(150);
 
-/// Ceiling on the pool's own thread count, a sanity bound since each is a real OS thread. It lives here so **both**
-/// hosts screen against the same number (`net`'s `ServerConfig::validate` and `UringFs::check`).
-#[cfg(feature = "uring-fs")]
+/// Ceiling on the pool's own thread count, a sanity bound since each is a real OS thread. It lives here so **every**
+/// host screens against the same number (`net`'s `ServerConfig::validate`, `UringFs::check` and
+/// `ClientLoop::with_options`).
 pub(crate) const MAX_OFFLOAD_THREADS: usize = 1024;
 
 /// Default warm floor of a pool's workers. The pool is spawned on first use and grows to [`OFFLOAD_CEILING`] under
@@ -160,6 +175,9 @@ struct PoolInner {
     closed: bool,
     /// Micros since [`PoolShared::epoch`] of the last spawn, throttling growth.
     last_spawn_us: u64,
+    /// Micros since [`PoolShared::epoch`] before a pool with no worker tries to spawn one again, or `0` when no such
+    /// spawn has failed. It backs off as [`SharedPool::ready`] does after a failed first spawn.
+    retry_spawn_us: u64,
     /// Start time of each running job, in micros since [`PoolShared::epoch`]. The stall rule reads it to tell a worker
     /// making progress from a blocked one ([`OFFLOAD_BLOCKED_AFTER`]).
     running: Vec<u64>,
@@ -210,8 +228,8 @@ pub(crate) struct WorkerPool {
 }
 
 impl WorkerPool {
-    /// An elastic pool: `floor` (at least 1) warm threads growing to `ceiling` under saturation, using the default
-    /// cooldown and idle timeout. Returns the spawn error rather than panicking.
+    /// An elastic pool with the default timings.
+    #[cfg(test)]
     pub(crate) fn try_elastic(name: &'static str, bounds: OffloadBounds) -> std::io::Result<WorkerPool> {
         Self::try_elastic_tuned(
             name,
@@ -222,8 +240,9 @@ impl WorkerPool {
         )
     }
 
-    /// [`try_elastic`](Self::try_elastic) with explicit timings (for tests). On a partial spawn failure the workers
-    /// already started are shut down and waited for before returning, so none is orphaned.
+    /// An elastic pool: `floor` warm threads, or one for a floor of 0, growing to `ceiling` under saturation. Returns
+    /// the spawn error rather than panicking. On a partial spawn failure the workers already started are shut down and
+    /// waited for before returning, so none is orphaned.
     pub(crate) fn try_elastic_tuned(
         name: &'static str,
         bounds: OffloadBounds,
@@ -231,8 +250,8 @@ impl WorkerPool {
         idle_timeout: Duration,
         blocked_after: Duration,
     ) -> std::io::Result<WorkerPool> {
-        let floor = bounds.floor.max(1);
-        let ceiling = bounds.ceiling.max(floor);
+        let floor = bounds.floor;
+        let ceiling = bounds.ceiling.max(floor).max(1);
         let shared = Arc::new(PoolShared {
             inner: Mutex::new(PoolInner {
                 queue: VecDeque::new(),
@@ -241,6 +260,7 @@ impl WorkerPool {
                 notify: 0,
                 closed: false,
                 last_spawn_us: 0,
+                retry_spawn_us: 0,
                 running: Vec::new(),
                 #[cfg(test)]
                 last_flush_wakes: 0,
@@ -264,7 +284,7 @@ impl WorkerPool {
         let pool = WorkerPool {
             shared: Arc::clone(&shared),
         };
-        for _ in 0..floor {
+        for _ in 0..floor.max(1) {
             // Spawn under the lock and count only on success, as `flush` explains.
             let spawned = {
                 let mut g = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -285,14 +305,37 @@ impl WorkerPool {
         let _ = self.flush(1);
     }
 
-    /// Queue `job` without waking anyone. The caller must [`flush`](Self::flush) before it blocks, or the job waits for
-    /// a running worker to reach it.
+    /// [`try_enqueue`](Self::try_enqueue), which the test expects to queue the job.
+    #[cfg(test)]
     pub(crate) fn enqueue(&self, job: Job) {
+        assert!(self.try_enqueue(job).is_ok(), "no worker could spawn for the job");
+    }
+
+    /// Queue `job` without waking anyone. The caller must [`flush`](Self::flush) before it blocks, or the job waits for
+    /// a running worker to reach it. A pool that has retired every worker, which only a floor of 0 allows, spawns one
+    /// for the job, and hands the job back if it cannot, or while it backs off from a spawn that failed
+    /// ([`SPAWN_RETRY_BACKOFF`]).
+    pub(crate) fn try_enqueue(&self, job: Job) -> Result<(), Job> {
         let mut g = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
         if g.closed {
-            return;
+            return Ok(());
+        }
+        // A worker retires only with the queue empty, and the push shares this hold of the lock, so no job is left on a
+        // pool with no worker. The cooldown throttles growth, and here it would only make the job wait.
+        if g.total == 0 {
+            let now = self.shared.now_us();
+            if now < g.retry_spawn_us {
+                return Err(job);
+            }
+            if spawn_worker(&self.shared).is_err() {
+                g.retry_spawn_us = now.saturating_add(SPAWN_RETRY_BACKOFF.as_micros() as u64);
+                return Err(job);
+            }
+            g.total += 1;
+            g.last_spawn_us = now;
         }
         g.queue.push_back(job);
+        Ok(())
     }
 
     /// Wake the pool for what is queued, and return how long the caller may sleep before calling this again.
@@ -572,6 +615,8 @@ pub(crate) struct SharedPool {
     /// The name of the pool's threads.
     name: &'static str,
     bounds: OffloadBounds,
+    /// How long an idle worker waits before it retires, [`OFFLOAD_IDLE_TIMEOUT`] unless a test sets its own.
+    idle_timeout: Duration,
     /// Epoch for [`retry_spawn_us`](Self::retry_spawn_us).
     epoch: Instant,
     /// Micros since `epoch` before the lazy spawn is attempted again, or `0` when none has failed.
@@ -598,14 +643,14 @@ impl SharedPool {
     /// A shared pool sized by `bounds`, whose threads are called `name`. No threads spawn until the first
     /// [`submit`](Self::submit).
     pub(crate) fn new(name: &'static str, bounds: OffloadBounds) -> Arc<SharedPool> {
-        let floor = bounds.floor.max(1);
         Arc::new(SharedPool {
             pool: OnceCell::new(),
             name,
             bounds: OffloadBounds {
-                floor,
-                ceiling: bounds.ceiling.max(floor),
+                floor: bounds.floor,
+                ceiling: bounds.ceiling.max(bounds.floor).max(1),
             },
+            idle_timeout: OFFLOAD_IDLE_TIMEOUT,
             epoch: Instant::now(),
             retry_spawn_us: AtomicU64::new(0),
         })
@@ -619,6 +664,15 @@ impl SharedPool {
     pub(crate) fn submit(&self, job: Job, loop_wake: &WakeHandle) {
         self.enqueue(job);
         self.pool.with(|pool| pool.flush_off_loop(loop_wake));
+    }
+
+    /// [`submit`](Self::submit), but a job that no thread can take is handed back as
+    /// [`try_enqueue`](Self::try_enqueue) hands it back.
+    #[cfg(feature = "net-client-async")]
+    pub(crate) fn try_submit(&self, job: Job, loop_wake: &WakeHandle) -> Result<(), Job> {
+        self.try_enqueue(job)?;
+        self.pool.with(|pool| pool.flush_off_loop(loop_wake));
+        Ok(())
     }
 
     /// When the stall rule is next due ([`WorkerPool::recheck_owed`]), or `None` if nothing is due or no pool exists
@@ -640,6 +694,20 @@ impl SharedPool {
     pub(crate) fn parked(&self) -> Option<usize> {
         self.pool
             .with(|pool| pool.shared.inner.lock().unwrap_or_else(|e| e.into_inner()).idle)
+    }
+
+    /// Live workers, or `None` before the pool exists.
+    #[cfg(all(test, not(loom)))]
+    pub(crate) fn workers(&self) -> Option<usize> {
+        self.pool
+            .with(|pool| pool.shared.inner.lock().unwrap_or_else(|e| e.into_inner()).total)
+    }
+
+    /// Let workers retire after `idle_timeout` rather than [`OFFLOAD_IDLE_TIMEOUT`], for a test that waits for them
+    /// to. It applies to the pool that the first job spawns.
+    #[cfg(all(test, not(loom)))]
+    pub(crate) fn set_idle_timeout(&mut self, idle_timeout: Duration) {
+        self.idle_timeout = idle_timeout;
     }
 
     /// The bounds the pool was made with, for a test of where they came from.
@@ -669,13 +737,13 @@ impl SharedPool {
         if !self.ready() {
             return Err(job);
         }
-        self.pool.with(|pool| pool.enqueue(job));
-        Ok(())
+        self.pool.with(|pool| pool.try_enqueue(job)).unwrap_or(Ok(()))
     }
 
     /// Whether the pool has a thread to take a job, spawning it on first use. Not when its first spawn fails, nor for
-    /// [`SPAWN_RETRY_BACKOFF`] after, and always once it has spawned, since its floor never retires. So a caller can
-    /// ask before it moves into a job a payload it would want back.
+    /// [`SPAWN_RETRY_BACKOFF`] after, and always once it has spawned with a floor of at least 1, since that floor never
+    /// retires. So a caller can ask before it moves into a job a payload it would want back. A pool with no floor can
+    /// retire every worker, and [`try_enqueue`](Self::try_enqueue) then hands back a job for which none can spawn.
     pub(crate) fn ready(&self) -> bool {
         if self.pool.is_set() {
             return true;
@@ -685,7 +753,13 @@ impl SharedPool {
             // Backing off a recent failure, so no spawn is tried per job.
             return false;
         }
-        match WorkerPool::try_elastic(self.name, self.bounds) {
+        match WorkerPool::try_elastic_tuned(
+            self.name,
+            self.bounds,
+            clocked(OFFLOAD_SPAWN_COOLDOWN),
+            self.idle_timeout,
+            clocked(OFFLOAD_BLOCKED_AFTER),
+        ) {
             Ok(pool) => {
                 // A lost race just drops the surplus pool here; its `Drop` joins the workers it started before they can
                 // touch anything.

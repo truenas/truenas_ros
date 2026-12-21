@@ -26,10 +26,15 @@ enum State<R> {
     Dropped,
     /// The caller took the answer.
     Taken,
+    /// The caller dropped its [`Pending`] before the answer came.
+    Abandoned,
 }
 
+/// What takes an answer that the caller drops untaken, from [`Pending::reclaim_with`].
+type Reclaim<R> = Box<dyn FnOnce(R) + Send>;
+
 struct Shared<R> {
-    state: Mutex<State<R>>,
+    state: Mutex<(State<R>, Option<Reclaim<R>>)>,
     answered: Condvar,
 }
 
@@ -43,28 +48,40 @@ pub struct Pending<R>(Arc<Shared<R>>);
 /// A fresh call's two halves.
 pub(super) fn pair<R>() -> (Reply<R>, Pending<R>) {
     let shared = Arc::new(Shared {
-        state: Mutex::new(State::Waiting(None)),
+        state: Mutex::new((State::Waiting(None), None)),
         answered: Condvar::new(),
     });
     (Reply(Some(Arc::clone(&shared))), Pending(shared))
 }
 
-/// Settle the call and wake its caller. The waker runs after the lock is released, since it may poll at once.
+/// Settle the call and wake its caller, or hand the answer to the reclaim when the caller has gone. The waker and the
+/// reclaim run after the lock is released, since the waker may poll at once.
 fn settle<R>(shared: &Shared<R>, answer: State<R>) {
-    let waker = {
-        let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        match std::mem::replace(&mut *state, answer) {
-            State::Waiting(waker) => waker,
-            // A `Reply` settles its call once, so this does not happen.
-            other => {
-                *state = other;
-                None
+    let (waker, reclaim) = {
+        let mut guard = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        let (state, reclaim) = &mut *guard;
+        if matches!(state, State::Abandoned) {
+            match answer {
+                State::Answered(value) => (None, reclaim.take().map(|reclaim| (reclaim, value))),
+                _ => (None, None),
+            }
+        } else {
+            match std::mem::replace(state, answer) {
+                State::Waiting(waker) => (waker, None),
+                // A `Reply` settles its call once, so this does not happen.
+                other => {
+                    *state = other;
+                    (None, None)
+                }
             }
         }
     };
     shared.answered.notify_all();
     if let Some(waker) = waker {
         waker.wake();
+    }
+    if let Some((reclaim, value)) = reclaim {
+        reclaim(value);
     }
 }
 
@@ -95,16 +112,44 @@ impl<R> Pending<R> {
     /// Block the calling thread until the loop answers. Never call it on the loop's own thread, which would then wait
     /// for itself.
     pub fn wait(self) -> Result<R, Dropped> {
-        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
         loop {
-            match std::mem::replace(&mut *state, State::Taken) {
+            match std::mem::replace(&mut guard.0, State::Taken) {
                 State::Answered(value) => return Ok(value),
-                State::Dropped | State::Taken => return Err(Dropped),
+                State::Dropped | State::Taken | State::Abandoned => return Err(Dropped),
                 waiting @ State::Waiting(_) => {
-                    *state = waiting;
-                    state = self.0.answered.wait(state).unwrap_or_else(|e| e.into_inner());
+                    guard.0 = waiting;
+                    guard = self.0.answered.wait(guard).unwrap_or_else(|e| e.into_inner());
                 }
             }
+        }
+    }
+
+    /// Hand the answer to `reclaim` if the caller drops this `Pending` without taking it, whether the answer comes
+    /// before the drop or after. It runs on the thread that drops the `Pending`, or on the loop thread as the loop
+    /// answers, so an answer that holds something open can be closed.
+    pub fn reclaim_with(self, reclaim: impl FnOnce(R) + Send + 'static) -> Self {
+        self.0.state.lock().unwrap_or_else(|e| e.into_inner()).1 = Some(Box::new(reclaim));
+        self
+    }
+}
+
+impl<R> Drop for Pending<R> {
+    fn drop(&mut self) {
+        let reclaim = {
+            let mut guard = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+            let (state, reclaim) = &mut *guard;
+            match std::mem::replace(state, State::Taken) {
+                State::Waiting(_) => {
+                    *state = State::Abandoned;
+                    None
+                }
+                State::Answered(value) => reclaim.take().map(|reclaim| (reclaim, value)),
+                State::Dropped | State::Taken | State::Abandoned => None,
+            }
+        };
+        if let Some((reclaim, value)) = reclaim {
+            reclaim(value);
         }
     }
 }
@@ -114,12 +159,12 @@ impl<R> Future for Pending<R> {
 
     /// A poll after the answer was taken answers [`Dropped`], since the answer went to the first.
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
-        match std::mem::replace(&mut *state, State::Taken) {
+        let mut guard = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        match std::mem::replace(&mut guard.0, State::Taken) {
             State::Answered(value) => Poll::Ready(Ok(value)),
-            State::Dropped | State::Taken => Poll::Ready(Err(Dropped)),
+            State::Dropped | State::Taken | State::Abandoned => Poll::Ready(Err(Dropped)),
             State::Waiting(_) => {
-                *state = State::Waiting(Some(cx.waker().clone()));
+                guard.0 = State::Waiting(Some(cx.waker().clone()));
                 Poll::Pending
             }
         }

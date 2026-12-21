@@ -6,7 +6,7 @@ use crate::net::core::config::CoreConfig;
 use std::time::Duration;
 
 /// The largest usable pool slot (the `user_data` codec reserves 24 bits).
-const MAX_POOL: u32 = 0x00ff_ffff;
+pub(super) const MAX_POOL: u32 = 0x00ff_ffff;
 /// Upper bound on `max_in_flight` (bounds per-connection pipelining).
 const MAX_IN_FLIGHT: usize = 4096;
 /// Upper bound on `max_send_coalesce` (the kernel's `UIO_MAXIOV`).

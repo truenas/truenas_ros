@@ -228,33 +228,7 @@ impl<T> Future for OffloadFuture<T> {
     }
 }
 
-/// Why a task produced no output.
-#[derive(Debug)]
-pub enum JoinError {
-    /// The task panicked. The payload is what the poll unwound with, as [`catch_unwind`](std::panic::catch_unwind)
-    /// yields it.
-    ///
-    /// **Keep panic-on-drop guards out of task state.** The poll's unwind drops the future's state, and a `Drop` that
-    /// panics during an unwind aborts the process before any guard in this crate can run.
-    Panic(Box<dyn std::any::Any + Send>),
-    /// The task produced no output and never will, since it was dropped at teardown, or a release-build
-    /// [`TaskFs::spawn`] called out of turn never ran its body.
-    Dropped,
-    /// This handle already yielded the task's output, so the caller polled a resolved handle.
-    Consumed,
-}
-
-impl std::fmt::Display for JoinError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            JoinError::Panic(_) => f.write_str("the task panicked"),
-            JoinError::Dropped => f.write_str("the task produced no output and never will"),
-            JoinError::Consumed => f.write_str("this join handle was already consumed"),
-        }
-    }
-}
-
-impl std::error::Error for JoinError {}
+pub use crate::uring::join::JoinError;
 
 /// A spawned task's output, as a future.
 ///

@@ -9,7 +9,7 @@
 mod support;
 
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use support::{Mock, Wire, serve, serve_one};
 use truenas_api_client::{
     ApiClient, ApiConfig, ApiError, ApiEvent, CALL_BUDGET, HandshakeError, MAX_CALL_RETRIES, MIN_API_VERSION,
@@ -115,6 +115,31 @@ fn bad_accept_fails_connect() {
         Err(ApiError::Handshake(HandshakeError::BadAccept)) => {}
         other => panic!("expected BadAccept, got {other:?}"),
     }
+    mock.join();
+}
+
+/// A session that the server closes during its setup fails the blocking connect at once, with the server's reason.
+/// This catches a connect that waits out its whole bound and then reports a timeout.
+#[test]
+fn a_close_during_setup_fails_connect_at_once() {
+    let mock = serve_one(|mut w: Wire| {
+        w.accept_upgrade("/api/current");
+        let _ = w.expect_call("core.set_options");
+        w.send_close(1001, "going away");
+        w.expect_close();
+    });
+    let Some(mut api) = client_or_skip(&mock) else {
+        return;
+    };
+    let started = Instant::now();
+    match api.connect(SessionOpts::default()) {
+        Err(ApiError::Closed { reason }) => assert!(reason.contains("going away"), "{reason}"),
+        other => panic!("expected Closed, got {other:?}"),
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "the connect waited out its bound"
+    );
     mock.join();
 }
 
@@ -1170,9 +1195,156 @@ fn a_refused_endpoint_never_dials() {
         }
     }
     // What must still pass: `current`, the floor, and a later pin.
-    for ep in ["/api/current", "/api/v26.0.0", "/api/v27.0.0", "/ws"] {
+    for ep in ["/api/current", "/api/v25.10.0", "/api/v27.0.0", "/ws"] {
         assert!(validate_endpoint(ep).is_ok(), "{ep} must be accepted");
     }
+    mock.join();
+}
+
+/// The CPU time that the calling thread has used.
+fn thread_cpu_time() -> Duration {
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
+    // SAFETY: `usage` is a valid out-pointer for getrusage.
+    let rc = unsafe { libc::getrusage(libc::RUSAGE_THREAD, usage.as_mut_ptr()) };
+    assert_eq!(rc, 0, "getrusage: {}", std::io::Error::last_os_error());
+    // SAFETY: getrusage succeeded, so `usage` is initialized.
+    let usage = unsafe { usage.assume_init() };
+    let time = |t: libc::timeval| Duration::new(t.tv_sec as u64, t.tv_usec as u32 * 1000);
+    time(usage.ru_utime) + time(usage.ru_stime)
+}
+
+/// A pump with no session sleeps until its timeout rather than spending it on the CPU, since the transport answers at
+/// once when nothing is live.
+#[test]
+fn a_pump_with_nothing_live_sleeps_until_its_timeout() {
+    let Some(mut api) = client_or_skip_cfg(ApiConfig::default()) else {
+        return;
+    };
+    let timeout = Duration::from_millis(300);
+    let cpu = thread_cpu_time();
+    let started = Instant::now();
+    assert!(api.pump(Some(timeout)).expect("pump").is_none(), "nothing could happen");
+    let wall = started.elapsed();
+    let cpu = thread_cpu_time() - cpu;
+    assert!(wall >= timeout, "the pump returned after {wall:?}, before its timeout");
+    assert!(cpu < timeout / 10, "the pump used {cpu:?} of CPU in {wall:?}");
+}
+
+/// A session closed while its dial is in flight is gone before the dial completes, so the connection that the dial
+/// opens has no session to serve it and must be closed rather than held open. A `connect` whose timeout expires
+/// mid-dial closes its session the same way.
+#[test]
+fn a_dial_that_completes_after_its_session_closed_is_closed() {
+    let mock = serve_one(|mut w: Wire| {
+        assert!(
+            w.closed_within(Duration::from_secs(5)),
+            "the client held open a connection that no session serves"
+        );
+    });
+    let Some(mut api) = client_or_skip(&mock) else {
+        return;
+    };
+    let sid = api.connect_start(SessionOpts::default()).expect("dial");
+    // Before any pump, so the dial is not even submitted yet.
+    api.close(sid);
+    while api.pump(Some(Duration::from_millis(200))).expect("pump").is_some() {}
+    mock.join();
+    // Dropped after the join, since dropping the client closes every connection and would hide one left open.
+    drop(api);
+}
+
+/// A `connect` whose upgrade is never answered fails at its timeout, reports its session closed once, and ends the
+/// connection with nothing sent after the upgrade request (RFC 6455 §4.1). This catches a connection left open behind
+/// a failed `connect`, and a close frame sent ahead of the `101`.
+#[test]
+fn a_connect_whose_upgrade_goes_unanswered_ends_its_connection() {
+    let mock = serve_one(|mut w: Wire| {
+        w.refuse_upgrade("");
+        assert!(
+            w.closed_within(Duration::from_secs(10)),
+            "the client held open a connection whose upgrade it gave up on"
+        );
+    });
+    let limit = Duration::from_millis(300);
+    let Some(mut api) = client_or_skip_cfg(ApiConfig {
+        connect_timeout: Some(limit),
+        ..config(&mock)
+    }) else {
+        return;
+    };
+    let started = Instant::now();
+    match api.connect(SessionOpts::default()) {
+        Err(ApiError::Timeout) => {}
+        other => panic!("expected the connect to time out, got {other:?}"),
+    }
+    assert!(started.elapsed() >= limit, "the connect gave up before its timeout");
+    match api.pump(Some(Duration::from_secs(10))).expect("pump") {
+        Some(ApiEvent::SessionClosed { reason, .. }) => {
+            assert_eq!(reason, "closed before the upgrade was answered");
+        }
+        other => panic!("expected SessionClosed, got {other:?}"),
+    }
+    let after = api.pump(Some(Duration::from_millis(200))).expect("pump");
+    assert!(after.is_none(), "an event after the session closed: {after:?}");
+    mock.join();
+    drop(api);
+}
+
+/// A dial with no server at the socket path fails `connect` with the dial's own error at once, not at its timeout,
+/// and leaves nothing behind. This catches a refused dial that waits out the connect timeout.
+#[test]
+fn a_dial_with_no_server_fails_at_once() {
+    let Some(mut api) = client_or_skip_cfg(ApiConfig {
+        socket_path: "/nonexistent/truenas_api_client/middlewared.sock".into(),
+        connect_timeout: Some(Duration::from_secs(10)),
+        ..ApiConfig::default()
+    }) else {
+        return;
+    };
+    let started = Instant::now();
+    match api.connect(SessionOpts::default()) {
+        Err(ApiError::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "{e}"),
+        other => panic!("expected the dial's error, got {other:?}"),
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "the refused dial waited {:?}",
+        started.elapsed()
+    );
+    let after = api.pump(Some(Duration::from_millis(200))).expect("pump");
+    assert!(after.is_none(), "an event after the dial failed: {after:?}");
+}
+
+/// A `connect` on an endpoint that pins an API version waits out a setup slower than `connect_timeout`, since
+/// middlewared loads an older version on its first call. This catches a pinned open bounded by `connect_timeout`.
+#[test]
+fn a_pinned_endpoint_waits_out_a_slow_setup() {
+    let mock = serve_one(|mut w: Wire| {
+        w.accept_upgrade("/api/v27.0.0");
+        let (id, _) = w.expect_call("core.set_options");
+        std::thread::sleep(Duration::from_secs(1));
+        w.respond_ok(
+            &id,
+            json!({ "legacy_jobs": false, "private_methods": false, "py_exceptions": false }),
+        );
+        let (id, _) = w.expect_call("core.ping");
+        w.respond_ok(&id, json!("pong"));
+        w.expect_close();
+    });
+    let Some(mut api) = client_or_skip_cfg(ApiConfig {
+        endpoint: "/api/v27.0.0".into(),
+        connect_timeout: Some(Duration::from_millis(100)),
+        pinned_connect_timeout: Some(Duration::from_secs(10)),
+        ..config(&mock)
+    }) else {
+        return;
+    };
+    let sid = api
+        .connect(SessionOpts::default())
+        .expect("the open waits out the slow setup");
+    let pong: String = api.call(sid, "core.ping", &params!()).expect("ping");
+    assert_eq!(pong, "pong");
+    shutdown(&mut api, sid);
     mock.join();
 }
 

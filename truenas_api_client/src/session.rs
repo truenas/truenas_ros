@@ -2,11 +2,11 @@
 //!
 //! Everything protocol-stateful lives here - handshake validation, the response/notification split, fragment
 //! reassembly, the ping and close disciplines, call correlation, and the outbound budget against middlewared's
-//! per-connection semaphore - as a pure machine: bytes and parsed frames in, [`Act`]s out. The driver (`ApiClient`)
-//! owns the ring and performs the sends; this module can be unit-tested without a socket anywhere.
+//! per-connection semaphore - as a pure machine: bytes and parsed frames in, [`Act`]s out. `ApiCore` carries out the
+//! acts through its driver's transport. This module can be unit-tested without a socket anywhere.
 
-use crate::error::{ApiError, from_rpc_error};
-use crate::{CallId, SubscriptionId};
+use crate::error::{ApiError, ended_subscription, from_rpc_error};
+use crate::{CallId, SubscriptionId, array_params};
 use serde::Deserialize;
 use serde_json::Value;
 use serde_json::value::RawValue;
@@ -32,18 +32,71 @@ pub(crate) enum Kind {
     SetOptions,
     /// A caller's own method call.
     User,
-    /// A `core.subscribe`; the result is the server's subscription ident.
+    /// A `core.subscribe`. Its result is the server's subscription ident, which every local subscription to the
+    /// collection shares.
     Subscribe {
         /// The event/collection name subscribed to.
         collection: String,
         /// The local id the caller will use to unsubscribe.
         sub: SubscriptionId,
+        /// The later local subscriptions to the collection, which wait for this answer too.
+        riders: Vec<Waiting>,
+        /// Whether the server ended the collection before it answered, so that its ident serves nobody.
+        refused: bool,
     },
-    /// A `core.unsubscribe` for `sub`.
+    /// A `core.unsubscribe` for `sub`, the last local subscription to its collection.
     Unsubscribe {
         /// The subscription being torn down.
         sub: SubscriptionId,
+        collection: String,
+        /// The subscriptions to the collection made since, which wait for this answer. The server reports the end of
+        /// a subscription by its collection alone, so a new one started before it answers could hear that end as its
+        /// own.
+        then: Vec<Waiting>,
     },
+    /// A `core.unsubscribe` of a server subscription that no local one holds, since the server accepted it after its
+    /// caller had given up. Its answer is nobody's.
+    Release {
+        collection: String,
+        /// The subscriptions to the collection made since, which wait for this answer as they wait for an
+        /// [`Unsubscribe`](Kind::Unsubscribe).
+        then: Vec<Waiting>,
+    },
+}
+
+/// The call of a [`Kind::Release`], which no caller made. The core numbers its calls from 1.
+const RELEASE: CallId = CallId(0);
+
+impl Kind {
+    /// The local subscriptions that wait for this call's answer.
+    fn waiting(&self) -> &[Waiting] {
+        match self {
+            Kind::Subscribe { riders, .. } => riders,
+            Kind::Unsubscribe { then, .. } | Kind::Release { then, .. } => then,
+            Kind::SetOptions | Kind::User => &[],
+        }
+    }
+
+    /// Whether a caller waits for this call's answer. The setup and a release are the session's own.
+    fn has_caller(&self) -> bool {
+        !matches!(self, Kind::SetOptions | Kind::Release { .. })
+    }
+
+    fn waiting_mut(&mut self) -> Option<&mut Vec<Waiting>> {
+        match self {
+            Kind::Subscribe { riders, .. } => Some(riders),
+            Kind::Unsubscribe { then, .. } | Kind::Release { then, .. } => Some(then),
+            Kind::SetOptions | Kind::User => None,
+        }
+    }
+}
+
+/// A local subscription that waits for the answer to a call of another.
+pub(crate) struct Waiting {
+    call: CallId,
+    sub: SubscriptionId,
+    /// When it times out on its own, as its call would have.
+    deadline: Option<Instant>,
 }
 
 /// One outstanding call.
@@ -139,6 +192,10 @@ pub struct CollectionUpdate {
     /// Anything else the emitter attached.
     #[serde(default)]
     pub extra: Option<Value>,
+    /// Whether it came while the server subscription to its collection was ending. A subscription that waits for that
+    /// end does not hear it.
+    #[serde(skip)]
+    pub(crate) ending: bool,
 }
 
 impl std::fmt::Debug for CollectionUpdate {
@@ -170,11 +227,13 @@ struct Probe {
     method: Option<String>,
 }
 
-/// One live subscription.
+/// One live local subscription.
 struct SubEntry {
     collection: String,
-    /// The server-issued ident, present once the subscribe completed.
-    ident: Option<String>,
+    /// The ident of the server subscription, which every local subscription to the collection shares.
+    ident: String,
+    /// Whether the `core.unsubscribe` that ends it is in flight.
+    closing: bool,
 }
 
 pub(crate) struct Session {
@@ -319,8 +378,9 @@ impl Session {
         // A running backoff holds new calls too. A `-32000` frees a slot as it arrives, so a call submitted next would
         // find `budget > 0` and walk into the same refusal.
         let sending = self.budget > 0 && !self.backing_off();
-        // Refuse before `pending.insert`, so a refused call leaves no tombstone to be answered.
-        if !sending {
+        // Refuse before `pending.insert`, so a refused call leaves no tombstone to be answered. An unsubscribe or a
+        // release is not refused, since it frees what the server holds and a session sends at most one per collection.
+        if !sending && !matches!(kind, Kind::Unsubscribe { .. } | Kind::Release { .. }) {
             // The count bounds pipelining depth and the bytes bound memory, since an upload method's frame may be 32
             // times an ordinary one.
             if self.backlog.len() >= self.max_queued {
@@ -357,6 +417,111 @@ impl Session {
             self.backlog.push_back((id, frame));
             Ok(Vec::new())
         }
+    }
+
+    /// Subscribe `sub` to `collection`. The session holds one server subscription per collection, which every local
+    /// subscription to it shares, since middlewared sends an event source's updates once per subscription and ends one
+    /// by its collection alone. A later local subscription is told at once when the server's is live, and otherwise
+    /// waits for the call in flight.
+    pub(crate) fn subscribe(
+        &mut self,
+        call: CallId,
+        sub: SubscriptionId,
+        collection: &str,
+        deadline: Option<Instant>,
+    ) -> Result<Vec<Act>, ApiError> {
+        let live = self.subs.values().find(|e| e.collection == collection && !e.closing);
+        if let Some(ident) = live.map(|e| e.ident.clone()) {
+            self.subs.insert(
+                sub,
+                SubEntry {
+                    collection: collection.to_owned(),
+                    ident,
+                    closing: false,
+                },
+            );
+            return Ok(vec![Act::Subscribed { call, sub }]);
+        }
+        let in_flight = self.pending.values_mut().find_map(|p| match &mut p.kind {
+            Kind::Subscribe {
+                collection: c, riders, ..
+            } if c == collection => Some(riders),
+            Kind::Unsubscribe {
+                collection: c, then, ..
+            }
+            | Kind::Release { collection: c, then }
+                if c == collection =>
+            {
+                Some(then)
+            }
+            _ => None,
+        });
+        if let Some(waiting) = in_flight {
+            waiting.push(Waiting { call, sub, deadline });
+            return Ok(Vec::new());
+        }
+        let kind = Kind::Subscribe {
+            collection: collection.to_owned(),
+            sub,
+            riders: Vec::new(),
+            refused: false,
+        };
+        self.submit(call, kind, "core.subscribe", &array_params(&[collection])?, deadline)
+    }
+
+    /// End `sub`. One that shares its server subscription with another ends at once, and the last one ends the
+    /// server's with `core.unsubscribe`.
+    pub(crate) fn unsubscribe(
+        &mut self,
+        call: CallId,
+        sub: SubscriptionId,
+        deadline: Option<Instant>,
+    ) -> Result<Vec<Act>, ApiError> {
+        let Some(entry) = self.subs.get(&sub).filter(|e| !e.closing) else {
+            return Err(ApiError::UnknownSession);
+        };
+        let collection = entry.collection.clone();
+        let params = array_params(&[&entry.ident])?;
+        if self
+            .subs
+            .iter()
+            .any(|(other, e)| *other != sub && e.collection == collection)
+        {
+            self.subs.remove(&sub);
+            return Ok(vec![Act::Unsubscribed { call, sub }]);
+        }
+        let kind = Kind::Unsubscribe {
+            sub,
+            collection,
+            then: Vec::new(),
+        };
+        let acts = self.submit(call, kind, "core.unsubscribe", &params, deadline)?;
+        if let Some(entry) = self.subs.get_mut(&sub) {
+            entry.closing = true;
+        }
+        Ok(acts)
+    }
+
+    /// Start the server subscription to `collection` again for the subscriptions that waited for the last one to end.
+    fn resubscribe(&mut self, collection: &str, waiting: Vec<Waiting>) -> Vec<Act> {
+        let mut acts = Vec::new();
+        for w in waiting {
+            let started = if matches!(self.phase, Phase::Closing) {
+                Err(ApiError::Closed {
+                    reason: "session is not open".into(),
+                })
+            } else {
+                self.subscribe(w.call, w.sub, collection, w.deadline)
+            };
+            match started {
+                Ok(more) => acts.extend(more),
+                Err(e) => acts.push(Act::CallDone {
+                    call: w.call,
+                    result: Err(e),
+                }),
+            }
+        }
+        acts
     }
 
     /// One completed inbound WebSocket frame.
@@ -455,7 +620,8 @@ impl Session {
         ]
     }
 
-    /// Begin a local close: the 1000 (normal closure) frame. The driver flushes it and closes the transport.
+    /// Begin the local close of an upgraded session: the 1000 (normal closure) frame. The driver flushes it and closes
+    /// the transport.
     pub(crate) fn start_close(&mut self) -> Vec<Act> {
         if matches!(self.phase, Phase::Closing) {
             return Vec::new();
@@ -495,7 +661,15 @@ impl Session {
                     return vec![Act::Fault("collection_update without params")];
                 };
                 match serde_json::from_str::<CollectionUpdate>(raw.get()) {
-                    Ok(update) => vec![Act::Update(update)],
+                    Ok(mut update) => {
+                        update.ending = self.pending.values().any(|p| match &p.kind {
+                            Kind::Unsubscribe { collection, .. } | Kind::Release { collection, .. } => {
+                                *collection == update.collection
+                            }
+                            _ => false,
+                        });
+                        vec![Act::Update(update)]
+                    }
                     // Shape drift is surfaced, not fatal and not dropped.
                     Err(_) => vec![Act::Notification {
                         method: "collection_update".into(),
@@ -506,13 +680,7 @@ impl Session {
             "notify_unsubscribed" => {
                 let decoded = params.and_then(|raw| serde_json::from_str::<NotifyUnsubscribed>(raw.get()).ok());
                 match decoded {
-                    Some(n) => {
-                        self.subs.retain(|_, e| e.collection != n.collection);
-                        vec![Act::SubscriptionEnded {
-                            collection: n.collection,
-                            error: n.error,
-                        }]
-                    }
+                    Some(n) => self.on_ended(n.collection, n.error),
                     None => vec![Act::Notification {
                         method: "notify_unsubscribed".into(),
                         params: None,
@@ -524,6 +692,51 @@ impl Session {
                 params: params.and_then(|r| serde_json::from_str(r.get()).ok()),
             }],
         }
+    }
+
+    /// The server ended its subscription to `collection`, and with it every local subscription that shares it. A
+    /// subscribe still in flight for the collection is refused, though the server still answers it with an ident, so
+    /// the subscriptions that wait for it fail before the end is reported.
+    fn on_ended(&mut self, collection: String, error: Option<Value>) -> Vec<Act> {
+        // Nothing else of the collection is live while a release of it runs, so the end is the release's own.
+        let releasing = |p: &Pending| matches!(&p.kind, Kind::Release { collection: c, .. } if *c == collection);
+        if self.pending.values().any(releasing) {
+            return Vec::new();
+        }
+        let mut acts = Vec::new();
+        let refusal = || ended_subscription(error.as_ref().unwrap_or(&Value::Null));
+        for p in self.pending.values_mut() {
+            let Kind::Subscribe {
+                collection: c,
+                riders,
+                refused,
+                ..
+            } = &mut p.kind
+            else {
+                continue;
+            };
+            // One still queued has not reached the server, so the end is not its refusal.
+            if *c != collection || !p.sent {
+                continue;
+            }
+            *refused = true;
+            if !p.abandoned {
+                p.abandoned = true;
+                acts.push(Act::CallDone {
+                    call: p.call,
+                    result: Err(refusal()),
+                });
+            }
+            for w in riders.drain(..) {
+                acts.push(Act::CallDone {
+                    call: w.call,
+                    result: Err(refusal()),
+                });
+            }
+        }
+        self.subs.retain(|_, e| e.collection != collection);
+        acts.push(Act::SubscriptionEnded { collection, error });
+        acts
     }
 
     fn on_answer(&mut self, text: &[u8]) -> Vec<Act> {
@@ -604,16 +817,16 @@ impl Session {
             self.backoff_step = 0;
         }
         let mut acts = self.drain_backlog();
-        if p.abandoned {
-            // Timed out locally; the late answer is dropped by design.
-            return acts;
-        }
-        let outcome = match reply.outcome() {
+        let outcome = || match reply.outcome() {
             Outcome::Result(raw) => Ok(raw.to_owned()),
             Outcome::Failure(e) => Err(from_rpc_error(e)),
         };
         match p.kind {
-            Kind::SetOptions => match outcome {
+            // Timed out locally; the late answer is dropped by design.
+            Kind::SetOptions | Kind::User if p.abandoned => {}
+            // A close that began during setup holds, so the session never serves, whatever the answer says.
+            Kind::SetOptions if matches!(self.phase, Phase::Closing) => {}
+            Kind::SetOptions => match outcome() {
                 // The echo is the authority, not the request (see `legacy_jobs_in_force`).
                 Ok(raw) => match legacy_jobs_in_force(&raw) {
                     Some(false) => {
@@ -637,42 +850,137 @@ impl Session {
             },
             Kind::User => acts.push(Act::CallDone {
                 call: p.call,
-                result: outcome,
+                result: outcome(),
             }),
-            Kind::Subscribe { collection, sub } => match outcome {
-                Ok(raw) => match serde_json::from_str::<String>(raw.get()) {
-                    Ok(ident) => {
-                        self.subs.insert(
-                            sub,
-                            SubEntry {
-                                collection,
-                                ident: Some(ident),
-                            },
-                        );
-                        acts.push(Act::Subscribed { call: p.call, sub });
-                    }
-                    Err(e) => acts.push(Act::CallDone {
-                        call: p.call,
-                        result: Err(ApiError::Decode(e)),
-                    }),
-                },
-                Err(e) => acts.push(Act::CallDone {
-                    call: p.call,
-                    result: Err(e),
-                }),
-            },
-            Kind::Unsubscribe { sub } => match outcome {
-                Ok(_) => {
-                    self.subs.remove(&sub);
-                    acts.push(Act::Unsubscribed { call: p.call, sub });
+            // The server never registered the ident, so the subscriptions made since the refusal subscribe again.
+            Kind::Subscribe {
+                collection,
+                riders,
+                refused: true,
+                ..
+            } => acts.extend(self.resubscribe(&collection, riders)),
+            // A caller that timed out was told so, and the subscriptions that wait still take the answer.
+            Kind::Subscribe {
+                collection,
+                sub,
+                riders,
+                refused: false,
+            } => {
+                let carrier = (!p.abandoned).then_some((p.call, sub));
+                let locals: Vec<(CallId, SubscriptionId)> = carrier
+                    .into_iter()
+                    .chain(riders.into_iter().map(|w| (w.call, w.sub)))
+                    .collect();
+                // Accepted after its caller gave up, so nobody but the session can end it.
+                if locals.is_empty()
+                    && let Outcome::Result(raw) = reply.outcome()
+                    && let Ok(ident) = serde_json::from_str::<String>(raw.get())
+                {
+                    acts.extend(self.release(collection.clone(), &ident));
                 }
-                Err(e) => acts.push(Act::CallDone {
-                    call: p.call,
-                    result: Err(e),
-                }),
-            },
+                for (call, sub) in locals {
+                    match outcome().and_then(|raw| serde_json::from_str::<String>(raw.get()).map_err(ApiError::Decode))
+                    {
+                        Ok(ident) => {
+                            self.subs.insert(
+                                sub,
+                                SubEntry {
+                                    collection: collection.clone(),
+                                    ident,
+                                    closing: false,
+                                },
+                            );
+                            acts.push(Act::Subscribed { call, sub });
+                        }
+                        Err(e) => acts.push(Act::CallDone { call, result: Err(e) }),
+                    }
+                }
+            }
+            Kind::Release { collection, then } => acts.extend(self.resubscribe(&collection, then)),
+            Kind::Unsubscribe { sub, collection, then } => {
+                let failed = outcome().err();
+                match (failed, self.subs.contains_key(&sub)) {
+                    // Still subscribed, and the subscriptions made since share it.
+                    (Some(e), true) => {
+                        if !p.abandoned {
+                            acts.push(Act::CallDone {
+                                call: p.call,
+                                result: Err(e),
+                            });
+                        }
+                        acts.extend(self.reopen(sub, &collection, then));
+                    }
+                    // Ended, by this answer or by the server's notice of the end before it.
+                    (failed, _) => {
+                        let held = self.subs.remove(&sub).is_some();
+                        match (failed, p.abandoned) {
+                            (None, false) => acts.push(Act::Unsubscribed { call: p.call, sub }),
+                            (Some(e), false) => acts.push(Act::CallDone {
+                                call: p.call,
+                                result: Err(e),
+                            }),
+                            // Its caller heard that it timed out, and its handler still runs until this end is
+                            // reported.
+                            (None, true) if held => acts.push(Act::Unsubscribed { call: p.call, sub }),
+                            _ => {}
+                        }
+                        acts.extend(self.resubscribe(&collection, then));
+                    }
+                }
+            }
         }
         acts
+    }
+
+    /// End the server subscription `ident` to `collection`, which no local subscription holds. A session that is
+    /// closing sends nothing more, and the server ends it with the connection.
+    fn release(&mut self, collection: String, ident: &str) -> Vec<Act> {
+        if matches!(self.phase, Phase::Closing) {
+            return Vec::new();
+        }
+        let Ok(params) = array_params(&[ident]) else {
+            return Vec::new();
+        };
+        let kind = Kind::Release {
+            collection,
+            then: Vec::new(),
+        };
+        self.submit(RELEASE, kind, "core.unsubscribe", &params, None)
+            .unwrap_or_default()
+    }
+
+    /// Add the `waiting` subscriptions to the server subscription `ident` to `collection`, which stays live.
+    fn join(&mut self, collection: &str, ident: &str, waiting: Vec<Waiting>) -> Vec<Act> {
+        waiting
+            .into_iter()
+            .map(|w| {
+                self.subs.insert(
+                    w.sub,
+                    SubEntry {
+                        collection: collection.to_owned(),
+                        ident: ident.to_owned(),
+                        closing: false,
+                    },
+                );
+                Act::Subscribed {
+                    call: w.call,
+                    sub: w.sub,
+                }
+            })
+            .collect()
+    }
+
+    /// Keep `sub` live after its unsubscribe failed or never went, and let the `waiting` subscriptions share it. When
+    /// the server ended the subscription meanwhile, they subscribe again.
+    fn reopen(&mut self, sub: SubscriptionId, collection: &str, waiting: Vec<Waiting>) -> Vec<Act> {
+        match self.subs.get_mut(&sub) {
+            Some(entry) => {
+                entry.closing = false;
+                let ident = entry.ident.clone();
+                self.join(collection, &ident, waiting)
+            }
+            None => self.resubscribe(collection, waiting),
+        }
     }
 
     /// Send whatever the refilled budget admits.
@@ -694,9 +1002,19 @@ impl Session {
             };
             self.queued_bytes = self.queued_bytes.saturating_sub(frame.len());
             // A queued call that timed out before it ever reached the wire: drop it here, and free its tombstone - no
-            // answer can exist for a call that was never sent.
-            if self.pending.get(&id).is_some_and(|p| p.abandoned) {
-                self.pending.remove(&id);
+            // answer can exist for a call that was never sent. A subscribe that others wait for still goes.
+            let dropped = self.pending.get(&id).is_some_and(|p| {
+                p.abandoned && !matches!(p.kind, Kind::Subscribe { ref riders, .. } if !riders.is_empty())
+            });
+            if dropped {
+                // An unsubscribe that never went leaves its subscription live.
+                if let Some(Pending {
+                    kind: Kind::Unsubscribe { sub, collection, then },
+                    ..
+                }) = self.pending.remove(&id)
+                {
+                    acts.extend(self.reopen(sub, &collection, then));
+                }
                 continue;
             }
             // A queued frame whose `pending` entry has gone is not sendable: nothing would correlate its answer. Drop
@@ -720,11 +1038,6 @@ impl Session {
         self.backoff_armed || self.backoff_until.is_some()
     }
 
-    /// The server-issued ident for `sub`, once subscribed.
-    pub(crate) fn sub_ident(&self, sub: SubscriptionId) -> Option<&str> {
-        self.subs.get(&sub).and_then(|e| e.ident.as_deref())
-    }
-
     /// This session's *ordinary* outbound cap, for sizing a `core.bulk` flush chunk. `core.bulk` is not one of the
     /// methods middlewared exempts, so the ordinary cap is the one that binds it.
     pub(crate) fn max_outbound(&self) -> usize {
@@ -736,8 +1049,11 @@ impl Session {
     pub(crate) fn next_deadline(&self) -> Option<Instant> {
         self.pending
             .values()
-            .filter(|p| !p.abandoned)
-            .filter_map(|p| p.deadline)
+            .flat_map(|p| {
+                let own = p.deadline.filter(|_| !p.abandoned);
+                own.into_iter()
+                    .chain(p.kind.waiting().iter().filter_map(|w| w.deadline))
+            })
             .chain(self.backoff_until)
             .min()
     }
@@ -755,14 +1071,28 @@ impl Session {
                 p.abandoned = true;
                 // The setup call has no caller-visible id; its timeout surfaces through the blocking connect's own
                 // deadline.
-                if !matches!(p.kind, Kind::SetOptions) {
+                if p.kind.has_caller() {
                     acts.push(Act::CallDone {
                         call: p.call,
                         result: Err(ApiError::Timeout),
                     });
                 }
             }
+            // The subscriptions that wait for this call time out by their own deadlines.
+            if let Some(waiting) = p.kind.waiting_mut() {
+                waiting.retain(|w| {
+                    let due = w.deadline.is_some_and(|d| d <= now);
+                    if due {
+                        acts.push(Act::CallDone {
+                            call: w.call,
+                            result: Err(ApiError::Timeout),
+                        });
+                    }
+                    !due
+                });
+            }
         }
+        in_call_order(&mut acts);
         // The backoff's clock. `on_answer` armed it without one; give it an instant here, and retire it once that
         // instant has passed so the drain below can run.
         if self.backoff_armed {
@@ -790,27 +1120,37 @@ impl Session {
     /// it has no caller-visible id, and `connect_timeout` covers a setup that never completes.
     pub(crate) fn fail_outstanding(&mut self, why: &'static str) -> Vec<Act> {
         let mut acts = Vec::new();
+        let mut reopened = Vec::new();
         self.pending.retain(|_, p| {
-            if p.sent {
-                if !p.abandoned && !matches!(p.kind, Kind::SetOptions) {
-                    acts.push(Act::CallDone {
-                        call: p.call,
-                        result: Err(ApiError::Protocol(why)),
-                    });
-                    p.abandoned = true;
-                }
-                return true;
+            if let Some(waiting) = p.kind.waiting_mut() {
+                acts.extend(waiting.drain(..).map(|w| Act::CallDone {
+                    call: w.call,
+                    result: Err(ApiError::Protocol(why)),
+                }));
             }
-            // Never reached the wire, so nothing is owed for it and it holds no slot. Its frame is in the backlog being
-            // cleared just below.
-            if !p.abandoned && !matches!(p.kind, Kind::SetOptions) {
+            if !p.abandoned && p.kind.has_caller() {
                 acts.push(Act::CallDone {
                     call: p.call,
                     result: Err(ApiError::Protocol(why)),
                 });
+                p.abandoned = true;
+            }
+            if p.sent {
+                return true;
+            }
+            // Never reached the wire, so nothing is owed for it and it holds no slot. Its frame is in the backlog being
+            // cleared just below, and an unsubscribe among them leaves its subscription live.
+            if let Kind::Unsubscribe { sub, .. } = p.kind {
+                reopened.push(sub);
             }
             false
         });
+        for sub in reopened {
+            if let Some(entry) = self.subs.get_mut(&sub) {
+                entry.closing = false;
+            }
+        }
+        in_call_order(&mut acts);
         self.backlog.clear();
         self.queued_bytes = 0;
         acts
@@ -821,17 +1161,31 @@ impl Session {
         self.frag = None;
         let mut acts = Vec::new();
         for (_, p) in self.pending.drain() {
-            if !p.abandoned && !matches!(p.kind, Kind::SetOptions) {
+            if !p.abandoned && p.kind.has_caller() {
                 acts.push(Act::CallDone {
                     call: p.call,
                     result: Err(ApiError::Closed { reason: why.to_owned() }),
                 });
             }
+            acts.extend(p.kind.waiting().iter().map(|w| Act::CallDone {
+                call: w.call,
+                result: Err(ApiError::Closed { reason: why.to_owned() }),
+            }));
         }
+        in_call_order(&mut acts);
         self.backlog.clear();
         self.queued_bytes = 0;
         acts
     }
+}
+
+/// Sort the failures of calls taken from the pending table, which a `HashMap` yields in no fixed order, into the order
+/// the calls were made in, so their callbacks run in that order.
+fn in_call_order(acts: &mut [Act]) {
+    acts.sort_by_key(|act| match act {
+        Act::CallDone { call, .. } => Some(*call),
+        _ => None,
+    });
 }
 
 /// What `core.set_options` reports it put in force, or `None` if it reports nothing.
@@ -839,7 +1193,7 @@ impl Session {
 /// The echo, not the request, is the authority, as in the reference Python client (`truenas_api_client/__init__.py`).
 ///
 /// **`None` is a refusal.** Every API version that honours the option echoes `legacy_jobs`
-/// (`middlewared/api/v26_0_0/core.py`), and older ones drop it and echo `null` (`api/v25_04_1/core.py`,
+/// (`middlewared/api/v25_10_0/core.py`), and older ones drop it and echo `null` (`api/v25_04_1/core.py`,
 /// `CoreSetOptionsResult.to_previous` in `api/v25_10_0/core.py`), leaving legacy answering in force.
 /// [`validate_endpoint`] refuses those versions up front, and this check does not depend on the endpoint.
 fn legacy_jobs_in_force(raw: &RawValue) -> Option<bool> {

@@ -77,6 +77,8 @@ mod handles;
 mod io;
 mod listen;
 mod protocol;
+#[cfg(feature = "net-server-readers")]
+mod readers;
 pub(crate) mod spread;
 mod wake;
 
@@ -92,6 +94,8 @@ pub use handles::{
     ControlHandle, DeferPermit, Deferred, PushHandle, Responder, ServerStats, ShutdownHandle, StatsHandle,
 };
 pub use protocol::{Incoming, Protocol, Request, Response, length_prefixed};
+#[cfg(feature = "net-server-readers")]
+pub use readers::ReaderId;
 pub use spread::{Spread, physical_cores};
 
 /// Adopt a registered buffer ring, counting a `RLIMIT_MEMLOCK` refusal (`ENOMEM`) in
@@ -237,6 +241,9 @@ pub struct Server<U, AcceptFn, HeaderFn, BodyFn> {
     core: Reactor<U>,
     // The consumer's closures and hooks.
     handlers: Handlers<U, AcceptFn, HeaderFn, BodyFn>,
+    // The descriptors watched with `add_reader`, and their callbacks.
+    #[cfg(feature = "net-server-readers")]
+    readers: readers::Readers,
     listeners: Vec<Listener>,
     // Cross-thread work, delivered by a wake poke and drained in `on_wake`.
     mailbox: Mailbox<U>,
@@ -515,6 +522,8 @@ where
             #[cfg(feature = "uring-fs")]
             parked_tails: std::collections::VecDeque::new(),
             core,
+            #[cfg(feature = "net-server-readers")]
+            readers: readers::Readers::default(),
             handlers: Handlers {
                 accept: protocol.accept,
                 header: protocol.header,
@@ -656,6 +665,14 @@ where
         // Retire the CQE before its handler runs. The arms below `?`-propagate, and a skipped decrement would leave
         // `cancel_and_reap_all` waiting forever, a hang in `serve_forever` and `Drop`.
         self.core.engine.retire(&cqe);
+        // A reader's completions are tagged outside the stream vocabulary, which the stream `match` would swallow.
+        #[cfg(feature = "net-server-readers")]
+        if matches!(
+            cqe.user_data as u8,
+            crate::uring::user_data::TAG_READER | crate::uring::user_data::TAG_READER_CANCEL
+        ) {
+            return self.readers.on_cqe(&mut self.core.engine, &cqe);
+        }
         // fs-domain completions belong to the embedded fs reactor. Route them before the stream `match`, whose
         // unknown-tag arm would swallow them.
         #[cfg(feature = "uring-fs")]
@@ -812,6 +829,35 @@ impl<U, AcceptFn, HeaderFn, BodyFn> Server<U, AcceptFn, HeaderFn, BodyFn> {
         spread.join(place, self.core.engine.ring.raw_fd(), self.local_addrs(), taken)?;
         self.core.spread = Some(spread::Joined::new(spread.clone(), place, taken));
         Ok(())
+    }
+
+    /// Run `on_ready` on this server's thread whenever `fd` reads ready, until it answers `false`, until
+    /// [`remove_reader`](Self::remove_reader), or until the server drops. Another loop runs on the server's thread this
+    /// way. The host watches a client loop's ring ([`as_fd`](std::os::fd::AsFd::as_fd)) and calls its
+    /// `ClientLoop::turn_ready` here, and a handler that starts operations on that loop calls its `ClientLoop::flush`.
+    ///
+    /// The server watches a duplicate of `fd`, which it closes when the reader goes, so `fd` itself may close while it
+    /// is watched. Until then the reader keeps open what `fd` refers to. `on_ready` drains what made `fd` ready, since
+    /// a wake comes only when the descriptor's state changes. It has no access to the server. A panic in `on_ready`
+    /// unwinds out of [`serve_forever`](Self::serve_forever), as one in any of the server's callbacks does, so a host
+    /// that keeps serving catches it inside `on_ready`.
+    ///
+    /// # Errors
+    ///
+    /// A failure to duplicate `fd`, and a failure of the ring to take the poll.
+    #[cfg(feature = "net-server-readers")]
+    pub fn add_reader(
+        &mut self,
+        fd: std::os::fd::BorrowedFd<'_>,
+        on_ready: impl FnMut() -> bool + 'static,
+    ) -> crate::Result<ReaderId> {
+        Ok(self.readers.add(&mut self.core.engine, fd, Box::new(on_ready))?)
+    }
+
+    /// Stop watching `id`. Its callback drops at once and runs no more. Answers whether `id` was being watched.
+    #[cfg(feature = "net-server-readers")]
+    pub fn remove_reader(&mut self, id: ReaderId) -> bool {
+        self.readers.remove(&mut self.core.engine, id)
     }
 
     /// A `Send + Sync` handle that stops [`Server::serve_forever`] from another thread. Obtain it before calling
