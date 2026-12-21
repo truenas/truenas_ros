@@ -1343,3 +1343,48 @@ fn datagrams_reach_their_handler() {
         ]
     );
 }
+
+/// A bound socket's handler gets each datagram with its sender, and each failed send with its destination. This
+/// catches a loop that hands a bound socket's datagram on without its sender, or its failure without the destination.
+#[cfg(feature = "net-client-udp")]
+#[test]
+fn a_bound_socket_hears_senders_and_failed_destinations() {
+    use std::net::SocketAddr;
+    use truenas_ros::net::client::DatagramError;
+
+    let Some(mut event_loop) = new_loop(ClientConfig::default()) else {
+        return;
+    };
+    let _watchdog = watchdog(&mut event_loop);
+    let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    // The kernel refuses a broadcast address with `EACCES` on a socket without `SO_BROADCAST`.
+    let everyone: SocketAddr = "255.255.255.255:9".parse().unwrap();
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let log = Rc::clone(&seen);
+    let (sock, bound) = event_loop
+        .bind_udp("127.0.0.1:0".parse().unwrap(), move |event_loop, outcome| {
+            log.borrow_mut().push(outcome);
+            if log.borrow().len() == 2 {
+                event_loop.stop();
+            }
+        })
+        .unwrap();
+    peer.send_to(b"hello", bound).unwrap();
+    event_loop
+        .send_datagram_to(sock, everyone, b"anyone?".to_vec())
+        .unwrap();
+    event_loop.run().unwrap();
+    // The receive and the refused send complete in either order.
+    let seen = seen.borrow();
+    assert!(
+        seen.contains(&Ok((peer.local_addr().unwrap(), b"hello".to_vec()))),
+        "{seen:?}"
+    );
+    assert!(
+        seen.contains(&Err(DatagramError {
+            to: Some(everyone),
+            err: Errno::EACCES,
+        })),
+        "{seen:?}"
+    );
+}

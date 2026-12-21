@@ -7,8 +7,9 @@
 #![cfg_attr(feature = "net-client-udp", doc = "")]
 #![cfg_attr(
     feature = "net-client-udp",
-    doc = "Under `net-client-udp` it also opens UDP sockets ([`Client::open_udp`]), each connected to one peer, \
-           whose datagrams arrive as [`Event::Datagram`]."
+    doc = "Under `net-client-udp` it also opens UDP sockets, each connected to one peer ([`Client::open_udp`]) or \
+           bound to a local address and open to any sender ([`Client::bind_udp`]), whose datagrams arrive as \
+           [`Event::Datagram`]."
 )]
 #![cfg_attr(feature = "net-client-async", doc = "")]
 #![cfg_attr(
@@ -35,6 +36,8 @@ pub use config::ClientConfig;
 #[cfg(feature = "net-client-udp")]
 pub use event::SockId;
 pub use event::{ConnId, ConnectOpts, Event, RequestId};
+#[cfg(all(feature = "net-client-async", feature = "net-client-udp"))]
+pub use event_loop::DatagramError;
 #[cfg(feature = "net-client-async")]
 pub use event_loop::{
     ClientLoop, Dropped, JoinError, LoopHandle, LoopOptions, Message, Pending, Reply, Stopped, TimerId,

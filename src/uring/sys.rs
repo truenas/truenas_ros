@@ -242,6 +242,10 @@ pub(crate) const IORING_OP_WRITE: u8 = 23;
 /// into the registered table (CQE `res` = 0 on an explicit-index install). `open_how` must not carry `O_CLOEXEC` when
 /// `file_index` is set (kernel `-EINVAL`).
 pub(crate) const IORING_OP_OPENAT2: u8 = 28;
+/// `send(2)` as a ring op: `fd` = the socket, `addr`/`len` = the bytes, `op_flags` = `MSG_*`. A destination makes it a
+/// `sendto`: `addr2`@8 (`off_addr2`) = the sockaddr, and its length goes in `addr_len`@44, the low `u16` of `file_index`
+/// on LE, whose high half (`__pad3`) must be 0 (`io_send_setup`, `io_uring/net.c`, rejects it otherwise). The kernel
+/// copies the sockaddr at prep, so it need only live until submission.
 pub(crate) const IORING_OP_SEND: u8 = 26;
 pub(crate) const IORING_OP_RECV: u8 = 27;
 pub(crate) const IORING_OP_SHUTDOWN: u8 = 34;

@@ -75,7 +75,8 @@ fn next(client: &mut Udp) -> Event {
 }
 
 /// A datagram goes to the peer and the peer's answer comes back as one event. This catches a send or a receive that
-/// is not armed, and a datagram delivered with the wrong bytes or on the wrong socket.
+/// is not armed, and a datagram delivered with the wrong bytes, on the wrong socket or from a sender other than the
+/// peer.
 #[test]
 fn a_datagram_goes_and_comes_back() {
     let Some(mut client) = client(ClientConfig::default()) else {
@@ -85,8 +86,9 @@ fn a_datagram_goes_and_comes_back() {
     let sock = client.open_udp(addr).unwrap();
     client.send_datagram(sock, b"hello".to_vec()).unwrap();
     match next(&mut client) {
-        Event::Datagram { sock: from, data } => {
-            assert_eq!(from, sock);
+        Event::Datagram { sock: on, from, data } => {
+            assert_eq!(on, sock);
+            assert_eq!(from, addr);
             assert_eq!(data, b"hello");
         }
         other => panic!("{other:?}"),
@@ -131,8 +133,9 @@ fn a_long_datagram_is_refused() {
     let sock = client.open_udp(addr).unwrap();
     client.send_datagram(sock, b"sixteen bytes!!!".to_vec()).unwrap();
     match next(&mut client) {
-        Event::DatagramFailed { sock: from, err } => {
-            assert_eq!(from, sock);
+        Event::DatagramFailed { sock: on, to, err } => {
+            assert_eq!(on, sock);
+            assert_eq!(to, None, "a receive failure has no destination");
             assert_eq!(err, Errno::EMSGSIZE);
         }
         other => panic!("{other:?}"),
@@ -156,8 +159,8 @@ fn a_closed_port_refuses() {
     let sock = client.open_udp(closed).unwrap();
     client.send_datagram(sock, b"anyone?".to_vec()).unwrap();
     match next(&mut client) {
-        Event::DatagramFailed { sock: from, err } => {
-            assert_eq!(from, sock);
+        Event::DatagramFailed { sock: on, err, .. } => {
+            assert_eq!(on, sock);
             assert_eq!(err, Errno::ECONNREFUSED);
         }
         other => panic!("{other:?}"),
@@ -217,7 +220,7 @@ fn a_closed_socket_frees_its_slot() {
     assert_eq!(err.kind(), ErrorKind::NotConnected);
     client.send_datagram(second, b"fresh".to_vec()).unwrap();
     match next(&mut client) {
-        Event::Datagram { sock, data } => {
+        Event::Datagram { sock, data, .. } => {
             assert_eq!(sock, second);
             assert_eq!(data, b"fresh");
         }
@@ -339,10 +342,226 @@ fn a_closed_socket_hands_out_no_queued_datagram() {
     };
     client.close_udp(closed);
     match client.next_event_timeout(Duration::from_millis(200)).unwrap() {
-        Some(Event::Datagram { sock, data }) if sock == closed => {
+        Some(Event::Datagram { sock, data, .. }) if sock == closed => {
             panic!("a datagram arrived from a closed socket: {data:?}")
         }
         Some(other) => panic!("{other:?}"),
         None => {}
+    }
+}
+
+/// Turn the ring until `peer` receives a datagram, and answer the datagram and its sender.
+fn received(client: &mut Udp, peer: &UdpSocket) -> (Vec<u8>, SocketAddr) {
+    peer.set_read_timeout(Some(Duration::from_millis(5))).unwrap();
+    let deadline = Instant::now() + PATIENCE;
+    let mut buf = [0u8; 64];
+    loop {
+        let _ = client.next_event_timeout(Duration::from_millis(5)).unwrap();
+        match peer.recv_from(&mut buf) {
+            Ok((n, from)) => return (buf[..n].to_vec(), from),
+            Err(err)
+                if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) && Instant::now() < deadline => {}
+            Err(err) => panic!("the peer received nothing: {err}"),
+        }
+    }
+}
+
+/// A bound socket takes datagrams from any sender and names the sender of each. This catches a receive that names no
+/// sender, the wrong one, or the one before.
+#[test]
+fn a_bound_socket_names_each_sender() {
+    let Some(mut client) = client(ClientConfig::default()) else {
+        return;
+    };
+    let (sock, bound) = client.bind_udp("127.0.0.1:0".parse().unwrap()).unwrap();
+    let one = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let two = UdpSocket::bind("127.0.0.1:0").unwrap();
+    for (peer, word) in [
+        (&one, b"one".as_slice()),
+        (&two, b"two".as_slice()),
+        (&one, b"three".as_slice()),
+    ] {
+        peer.send_to(word, bound).unwrap();
+        match next(&mut client) {
+            Event::Datagram { sock: on, from, data } => {
+                assert_eq!(on, sock);
+                assert_eq!(from, peer.local_addr().unwrap());
+                assert_eq!(data, word);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+/// A bound socket sends to any destination from its one port, so each peer sees the address that `bind_udp` answered
+/// as the sender. This catches a send that drops its destination, and an answered address other than the one bound,
+/// such as the port 0 asked for.
+#[test]
+fn a_bound_socket_sends_from_its_one_port() {
+    let Some(mut client) = client(ClientConfig::default()) else {
+        return;
+    };
+    let (sock, bound) = client.bind_udp("127.0.0.1:0".parse().unwrap()).unwrap();
+    let one = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let two = UdpSocket::bind("127.0.0.1:0").unwrap();
+    client
+        .send_datagram_to(sock, one.local_addr().unwrap(), b"to one".to_vec())
+        .unwrap();
+    client
+        .send_datagram_to(sock, two.local_addr().unwrap(), b"to two".to_vec())
+        .unwrap();
+    assert_eq!(received(&mut client, &one), (b"to one".to_vec(), bound));
+    assert_eq!(received(&mut client, &two), (b"to two".to_vec(), bound));
+}
+
+/// A send that the kernel refuses is reported with its destination, so the caller can tell which peer it could not
+/// reach. The kernel refuses a broadcast address with `EACCES` on a socket without `SO_BROADCAST`. This catches a
+/// failure reported without its destination.
+#[test]
+fn a_refused_send_names_its_destination() {
+    let Some(mut client) = client(ClientConfig::default()) else {
+        return;
+    };
+    let (sock, _) = client.bind_udp("127.0.0.1:0".parse().unwrap()).unwrap();
+    let everyone: SocketAddr = "255.255.255.255:9".parse().unwrap();
+    client.send_datagram_to(sock, everyone, b"anyone?".to_vec()).unwrap();
+    match next(&mut client) {
+        Event::DatagramFailed { sock: on, to, err } => {
+            assert_eq!(on, sock);
+            assert_eq!(to, Some(everyone));
+            assert_eq!(err, Errno::EACCES);
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A send that the socket cannot make is refused before it is queued: a datagram with no destination on a bound
+/// socket, one with a destination on a connected socket, and a destination of the other address family. This catches
+/// each check missing. The kernel would fail the first and the third only after the call had answered, and would send
+/// the second to the connected peer rather than to the destination named.
+#[test]
+fn a_send_the_socket_cannot_make_is_refused() {
+    let Some(mut client) = client(ClientConfig::default()) else {
+        return;
+    };
+    let (bound, _) = client.bind_udp("127.0.0.1:0".parse().unwrap()).unwrap();
+    let err = client.send_datagram(bound, b"where to?".to_vec()).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput, "{err}");
+    let err = client
+        .send_datagram_to(bound, "[::1]:9".parse().unwrap(), b"over IPv6?".to_vec())
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput, "{err}");
+    let connected = client.open_udp("127.0.0.1:9".parse().unwrap()).unwrap();
+    let err = client
+        .send_datagram_to(connected, "127.0.0.1:10".parse().unwrap(), b"elsewhere".to_vec())
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput, "{err}");
+}
+
+/// A std socket on IPv6 loopback, or `None` on a host with IPv6 compiled out or `::1` absent, which skips the IPv6
+/// cases as the server's IPv6 case does. std decides it, so a client socket that fails to bind is still a failure.
+fn ipv6_peer() -> Option<UdpSocket> {
+    let peer = UdpSocket::bind("[::1]:0");
+    if peer.is_err() {
+        eprintln!("skipping: no IPv6 on loopback");
+    }
+    peer.ok()
+}
+
+/// A bound IPv6 socket names its senders and reaches its destinations as an IPv4 one does. This catches an IPv6
+/// socket that cannot be bound, and IPv6 addresses mangled on the way in or out.
+#[test]
+fn a_bound_ipv6_socket_exchanges_datagrams() {
+    let Some(mut client) = client(ClientConfig::default()) else {
+        return;
+    };
+    let Some(peer) = ipv6_peer() else {
+        return;
+    };
+    let (sock, bound) = client.bind_udp("[::1]:0".parse().unwrap()).unwrap();
+    peer.send_to(b"over IPv6", bound).unwrap();
+    match next(&mut client) {
+        Event::Datagram { sock: on, from, data } => {
+            assert_eq!(on, sock);
+            assert_eq!(from, peer.local_addr().unwrap());
+            assert_eq!(data, b"over IPv6");
+        }
+        other => panic!("{other:?}"),
+    }
+    client
+        .send_datagram_to(sock, peer.local_addr().unwrap(), b"and back".to_vec())
+        .unwrap();
+    assert_eq!(received(&mut client, &peer), (b"and back".to_vec(), bound));
+}
+
+/// An IPv6 socket takes IPv6 alone, so the family of a socket is the family of every sender it names and every
+/// destination it takes. Bound to the wildcard while an IPv4 socket holds the same port, it binds only because it
+/// leaves IPv4 alone. This catches a dual-stack socket, which would claim the IPv4 port as well and hand IPv4 senders
+/// on as IPv4-mapped IPv6 addresses.
+#[test]
+fn an_ipv6_socket_leaves_ipv4_alone() {
+    let Some(mut client) = client(ClientConfig::default()) else {
+        return;
+    };
+    if ipv6_peer().is_none() {
+        return;
+    }
+    let v4 = UdpSocket::bind("0.0.0.0:0").unwrap();
+    let port = v4.local_addr().unwrap().port();
+    let wildcard = SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, port));
+    let (_, bound) = client
+        .bind_udp(wildcard)
+        .expect("the IPv4 socket's port was taken, so the socket is dual-stack");
+    assert_eq!(bound, wildcard);
+}
+
+/// A bound socket's receive takes a datagram of exactly `max_datagram` bytes whole, and refuses a longer one as
+/// `EMSGSIZE`. This catches a receive header that gives the kernel less room than the receive buffer holds, which
+/// delivers the last bytes of a full datagram as whatever the buffer held before.
+#[test]
+fn a_bound_socket_receives_up_to_max_datagram() {
+    let Some(mut client) = client(ClientConfig {
+        max_datagram: 8,
+        ..ClientConfig::default()
+    }) else {
+        return;
+    };
+    let (sock, bound) = client.bind_udp("127.0.0.1:0".parse().unwrap()).unwrap();
+    let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+    peer.send_to(b"nine!!!!!", bound).unwrap();
+    match next(&mut client) {
+        Event::DatagramFailed { sock: on, to, err } => {
+            assert_eq!(on, sock);
+            assert_eq!(to, None);
+            assert_eq!(err, Errno::EMSGSIZE);
+        }
+        other => panic!("{other:?}"),
+    }
+    peer.send_to(b"eight!!!", bound).unwrap();
+    match next(&mut client) {
+        Event::Datagram { data, .. } => assert_eq!(data, b"eight!!!"),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A send that the kernel refuses on a connected socket is reported with the peer as its destination. An IPv4 datagram
+/// one byte longer than an IPv4 packet holds is within what a UDP length field holds, so the kernel alone refuses it.
+#[test]
+fn a_connected_socket_names_its_peer_in_a_failed_send() {
+    const IPV4_MAX_PAYLOAD: usize = 65_535 - 20 - 8;
+    let Some(mut client) = client(ClientConfig::default()) else {
+        return;
+    };
+    let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr = peer.local_addr().unwrap();
+    let sock = client.open_udp(addr).unwrap();
+    client.send_datagram(sock, vec![0; IPV4_MAX_PAYLOAD + 1]).unwrap();
+    match next(&mut client) {
+        Event::DatagramFailed { sock: on, to, err } => {
+            assert_eq!(on, sock);
+            assert_eq!(to, Some(addr));
+            assert_eq!(err, Errno::EMSGSIZE);
+        }
+        other => panic!("{other:?}"),
     }
 }

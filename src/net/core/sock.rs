@@ -25,11 +25,46 @@ fn sun_path_offset() -> usize {
 
 /// Build a kernel `sockaddr` for `addr`.
 pub(crate) fn build_sockaddr(addr: &ServerAddr) -> crate::Result<SockAddr> {
+    let path = match addr {
+        ServerAddr::Tcp(v4) => return Ok(inet_sockaddr(SocketAddr::V4(*v4))),
+        ServerAddr::Tcp6(v6) => return Ok(inet_sockaddr(SocketAddr::V6(*v6))),
+        ServerAddr::Unix(path) => path,
+    };
+    // SAFETY: `sockaddr_storage` is plain data; all-zero is a valid value.
+    let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let bytes = path.as_os_str().as_bytes();
+    let base = sun_path_offset();
+    if bytes.len() + 1 > 108 {
+        return Err(Error::Validation(format!(
+            "unix socket path too long: {} bytes (max {})",
+            bytes.len(),
+            107
+        )));
+    }
+    if bytes.contains(&0) {
+        return Err(Error::Validation("unix socket path contains an interior NUL".into()));
+    }
+    // storage is zeroed, so sun_path is already NUL-filled.
+    let su = (&mut storage as *mut libc::sockaddr_storage).cast::<libc::sockaddr_un>();
+    // SAFETY: storage is >= sizeof(sockaddr_un) and correctly aligned;
+    // `bytes.len() < 108` leaves room for the trailing NUL.
+    unsafe {
+        (*su).sun_family = libc::AF_UNIX as libc::sa_family_t;
+        ptr::copy_nonoverlapping(bytes.as_ptr(), (*su).sun_path.as_mut_ptr().cast::<u8>(), bytes.len());
+    }
+    Ok(SockAddr {
+        storage,
+        len: (base + bytes.len() + 1) as libc::socklen_t,
+    })
+}
+
+/// Build the kernel `sockaddr` of an IPv4 or IPv6 address, which cannot fail.
+pub(crate) fn inet_sockaddr(addr: SocketAddr) -> SockAddr {
     // SAFETY: `sockaddr_storage` is plain data; all-zero is a valid value.
     let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
 
     let len = match addr {
-        ServerAddr::Tcp(v4) => {
+        SocketAddr::V4(v4) => {
             let sin = libc::sockaddr_in {
                 sin_family: libc::AF_INET as libc::sa_family_t,
                 sin_port: v4.port().to_be(),
@@ -48,7 +83,7 @@ pub(crate) fn build_sockaddr(addr: &ServerAddr) -> crate::Result<SockAddr> {
             }
             size_of::<libc::sockaddr_in>() as libc::socklen_t
         }
-        ServerAddr::Tcp6(v6) => {
+        SocketAddr::V6(v6) => {
             let sin6 = libc::sockaddr_in6 {
                 sin6_family: libc::AF_INET6 as libc::sa_family_t,
                 sin6_port: v6.port().to_be(),
@@ -71,32 +106,9 @@ pub(crate) fn build_sockaddr(addr: &ServerAddr) -> crate::Result<SockAddr> {
             }
             size_of::<libc::sockaddr_in6>() as libc::socklen_t
         }
-        ServerAddr::Unix(path) => {
-            let bytes = path.as_os_str().as_bytes();
-            let base = sun_path_offset();
-            if bytes.len() + 1 > 108 {
-                return Err(Error::Validation(format!(
-                    "unix socket path too long: {} bytes (max {})",
-                    bytes.len(),
-                    107
-                )));
-            }
-            if bytes.contains(&0) {
-                return Err(Error::Validation("unix socket path contains an interior NUL".into()));
-            }
-            // storage is zeroed, so sun_path is already NUL-filled.
-            let su = (&mut storage as *mut libc::sockaddr_storage).cast::<libc::sockaddr_un>();
-            // SAFETY: storage is >= sizeof(sockaddr_un) and correctly aligned;
-            // `bytes.len() < 108` leaves room for the trailing NUL.
-            unsafe {
-                (*su).sun_family = libc::AF_UNIX as libc::sa_family_t;
-                ptr::copy_nonoverlapping(bytes.as_ptr(), (*su).sun_path.as_mut_ptr().cast::<u8>(), bytes.len());
-            }
-            (base + bytes.len() + 1) as libc::socklen_t
-        }
     };
 
-    Ok(SockAddr { storage, len })
+    SockAddr { storage, len }
 }
 
 /// Decode an `AF_INET`/`AF_INET6` `sockaddr_storage` - dispatched on its own `ss_family` - into a `SocketAddr`. `None`
@@ -173,8 +185,8 @@ pub(crate) fn set_opt(fd: &OwnedFd, level: libc::c_int, opt: libc::c_int, val: l
     Ok(())
 }
 
-/// Resolve the actual bound address of `fd` (e.g. an ephemeral `:0` TCP port).
-pub(crate) fn local_addr(fd: RawFd, kind: &ServerAddr) -> crate::Result<ServerAddr> {
+/// The IPv4 or IPv6 address that `fd` is bound to, or `None` for a socket of another family.
+pub(crate) fn local_inet(fd: RawFd) -> crate::Result<Option<SocketAddr>> {
     // SAFETY: sockaddr_storage is plain data; all-zero is valid.
     let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
     let mut len = size_of::<libc::sockaddr_storage>() as libc::socklen_t;
@@ -186,7 +198,12 @@ pub(crate) fn local_addr(fd: RawFd, kind: &ServerAddr) -> crate::Result<ServerAd
             &mut len,
         )
     })?;
-    Ok(match (kind, parse_inet(&storage)) {
+    Ok(parse_inet(&storage))
+}
+
+/// Resolve the actual bound address of `fd` (e.g. an ephemeral `:0` TCP port).
+pub(crate) fn local_addr(fd: RawFd, kind: &ServerAddr) -> crate::Result<ServerAddr> {
+    Ok(match (kind, local_inet(fd)?) {
         (ServerAddr::Tcp(_), Some(SocketAddr::V4(v4))) => ServerAddr::Tcp(v4),
         (ServerAddr::Tcp6(_), Some(SocketAddr::V6(v6))) => ServerAddr::Tcp6(v6),
         (ServerAddr::Unix(p), _) => ServerAddr::Unix(p.clone()),
