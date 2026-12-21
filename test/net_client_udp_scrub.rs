@@ -189,7 +189,7 @@ fn an_undelivered_datagram_is_scrubbed_at_close() {
         std::thread::sleep(Duration::from_millis(100));
         // One pump reaps both receives, so the one the caller does not take is still in the queue at the close.
         let taken = match client.next_event_timeout(Duration::from_secs(10)).unwrap() {
-            Some(Event::Datagram { sock, data }) => {
+            Some(Event::Datagram { sock, data, .. }) => {
                 assert_eq!(data.len(), MARKED);
                 drop(data);
                 sock

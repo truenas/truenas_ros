@@ -17,6 +17,8 @@ use std::any::{Any, TypeId};
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io;
+#[cfg(feature = "net-client-udp")]
+use std::net::SocketAddr;
 use std::os::fd::OwnedFd;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -56,6 +58,30 @@ impl std::fmt::Display for Stopped {
 
 impl std::error::Error for Stopped {}
 
+/// A failure on a socket from [`bind_udp`](ClientLoop::bind_udp), as the loop hands it to the socket's handler: the
+/// fields of an [`Event::DatagramFailed`].
+#[cfg(feature = "net-client-udp")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DatagramError {
+    /// The destination of the datagram whose send failed. `None` for a receive.
+    pub to: Option<SocketAddr>,
+    /// Why it failed.
+    pub err: Errno,
+}
+
+#[cfg(feature = "net-client-udp")]
+impl std::fmt::Display for DatagramError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.to {
+            Some(to) => write!(f, "a datagram to {to} failed: {}", self.err),
+            None => write!(f, "a datagram receive failed: {}", self.err),
+        }
+    }
+}
+
+#[cfg(feature = "net-client-udp")]
+impl std::error::Error for DatagramError {}
+
 /// How [`ClientLoop::with_options`] builds a loop. The default builds what [`ClientLoop::new`] builds.
 ///
 /// `#[non_exhaustive]`, so build one by mutating [`LoopOptions::default`].
@@ -77,7 +103,7 @@ type OnClose<U, F> = Box<dyn FnOnce(&mut ClientLoop<U, F>, CloseReason)>;
 #[cfg(feature = "net-client-starttls")]
 type OnTls<U, F> = Box<dyn FnOnce(&mut ClientLoop<U, F>, Result<(), CloseReason>)>;
 #[cfg(feature = "net-client-udp")]
-type OnDatagram<U, F> = Box<dyn FnMut(&mut ClientLoop<U, F>, Result<Vec<u8>, Errno>)>;
+type OnDatagram<U, F> = Box<dyn FnMut(&mut ClientLoop<U, F>, Result<(SocketAddr, Vec<u8>), DatagramError>)>;
 type OnTimer<U, F> = Box<dyn FnOnce(&mut ClientLoop<U, F>)>;
 type OnJob<U, F> = Box<dyn FnOnce(&mut ClientLoop<U, F>, Box<dyn Any + Send>)>;
 type Work<U, F> = Box<dyn FnOnce(&mut ClientLoop<U, F>) + Send>;
@@ -457,12 +483,34 @@ where
     #[cfg(feature = "net-client-udp")]
     pub fn open_udp(
         &mut self,
-        peer: std::net::SocketAddr,
-        handler: impl FnMut(&mut Self, Result<Vec<u8>, Errno>) + 'static,
+        peer: SocketAddr,
+        mut handler: impl FnMut(&mut Self, Result<Vec<u8>, Errno>) + 'static,
     ) -> io::Result<SockId> {
         let sock = self.client.open_udp(peer)?;
-        self.datagrams.insert(sock, Box::new(handler));
+        // The peer sends every datagram and gets every send, so the handler takes the datagram or the errno alone.
+        self.datagrams.insert(
+            sock,
+            Box::new(move |lp, outcome| handler(lp, outcome.map(|(_, data)| data).map_err(|failed| failed.err))),
+        );
         Ok(sock)
+    }
+
+    /// Bind a UDP socket to `local`, as [`Client::bind_udp`] does, and run `handler` with each datagram that arrives
+    /// on it and its sender, or with each failure the socket reports, until the socket closes. Answers the socket and
+    /// the address it is bound to.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Client::bind_udp`].
+    #[cfg(feature = "net-client-udp")]
+    pub fn bind_udp(
+        &mut self,
+        local: SocketAddr,
+        handler: impl FnMut(&mut Self, Result<(SocketAddr, Vec<u8>), DatagramError>) + 'static,
+    ) -> io::Result<(SockId, SocketAddr)> {
+        let (sock, bound) = self.client.bind_udp(local)?;
+        self.datagrams.insert(sock, Box::new(handler));
+        Ok((sock, bound))
     }
 
     /// Send a datagram on `sock`, as [`Client::send_datagram`] does.
@@ -473,6 +521,16 @@ where
     #[cfg(feature = "net-client-udp")]
     pub fn send_datagram(&mut self, sock: SockId, datagram: Vec<u8>) -> io::Result<()> {
         self.client.send_datagram(sock, datagram)
+    }
+
+    /// Send a datagram to `to` on `sock`, as [`Client::send_datagram_to`] does.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Client::send_datagram_to`].
+    #[cfg(feature = "net-client-udp")]
+    pub fn send_datagram_to(&mut self, sock: SockId, to: SocketAddr, datagram: Vec<u8>) -> io::Result<()> {
+        self.client.send_datagram_to(sock, to, datagram)
     }
 
     /// Close `sock`, as [`Client::close_udp`] does. Its handler runs no more.
@@ -679,9 +737,9 @@ where
                 }
             }
             #[cfg(feature = "net-client-udp")]
-            Event::Datagram { sock, data } => self.deliver_datagram(sock, Ok(data)),
+            Event::Datagram { sock, from, data } => self.deliver_datagram(sock, Ok((from, data))),
             #[cfg(feature = "net-client-udp")]
-            Event::DatagramFailed { sock, err } => self.deliver_datagram(sock, Err(err)),
+            Event::DatagramFailed { sock, to, err } => self.deliver_datagram(sock, Err(DatagramError { to, err })),
         }
     }
 
@@ -708,7 +766,7 @@ where
     /// Run the handler of `sock`, which goes back unless the call replaced it or closed the socket. It goes back when
     /// it panics too.
     #[cfg(feature = "net-client-udp")]
-    fn deliver_datagram(&mut self, sock: SockId, outcome: Result<Vec<u8>, Errno>) {
+    fn deliver_datagram(&mut self, sock: SockId, outcome: Result<(SocketAddr, Vec<u8>), DatagramError>) {
         let Some(mut handler) = self.datagrams.remove(&sock) else {
             return;
         };

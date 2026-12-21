@@ -149,8 +149,9 @@ net-client = ["net-core"]
 # of its paths: the hooks on the client's read, send, close and handshake
 # paths, the core's read retirement, and its close reason.
 net-client-starttls = ["net-client"]
-# UDP sockets on the client (`Client::open_udp`), each connected to one peer,
-# where every datagram is one message. Opt-in and kept out of `full` like
+# UDP sockets on the client, each connected to one peer (`Client::open_udp`) or
+# bound to a local address and open to any sender (`Client::bind_udp`), where
+# every datagram is one message. Opt-in and kept out of `full` like
 # StartTLS, so a build that does not ask for it carries none of its paths: its
 # ops, its socket table and its share of the ring.
 net-client-udp = ["net-client"]

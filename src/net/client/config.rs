@@ -104,7 +104,8 @@ pub struct ClientConfig {
                [`Event::Datagram`](super::Event::Datagram) is the caller's."
     )]
     pub scrub_buffers: bool,
-    /// The most datagram sockets open at once, each from [`open_udp`](super::Client::open_udp). Default 64.
+    /// The most datagram sockets open at once, each from [`open_udp`](super::Client::open_udp) or
+    /// [`bind_udp`](super::Client::bind_udp). Default 64.
     #[cfg(feature = "net-client-udp")]
     pub udp_sockets: u32,
     /// The longest datagram a socket receives, in bytes. Each open socket keeps a receive buffer of this size, and a

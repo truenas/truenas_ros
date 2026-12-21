@@ -30,9 +30,9 @@ impl ConnId {
     }
 }
 
-/// A stale-safe handle to one datagram socket of a client, from [`open_udp`](super::Client::open_udp). It packs the
-/// socket's slot and the slot's generation as a [`ConnId`] does, so a handle kept past the socket's close names
-/// nothing.
+/// A stale-safe handle to one datagram socket of a client, from [`open_udp`](super::Client::open_udp) or
+/// [`bind_udp`](super::Client::bind_udp). It packs the socket's slot and the slot's generation as a [`ConnId`] does, so
+/// a handle kept past the socket's close names nothing.
 #[cfg(feature = "net-client-udp")]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct SockId(u64);
@@ -106,11 +106,14 @@ pub enum Event {
         /// The connection now under TLS.
         conn: ConnId,
     },
-    /// A datagram arrived on a socket from [`open_udp`](super::Client::open_udp).
+    /// A datagram arrived on a socket from [`open_udp`](super::Client::open_udp) or
+    /// [`bind_udp`](super::Client::bind_udp).
     #[cfg(feature = "net-client-udp")]
     Datagram {
         /// The socket it arrived on.
         sock: SockId,
+        /// Who sent it: the peer of a connected socket, or whichever sender a bound socket received it from.
+        from: SocketAddr,
         /// The datagram, which may be empty.
         data: Vec<u8>,
     },
@@ -120,9 +123,13 @@ pub enum Event {
     DatagramFailed {
         /// The socket.
         sock: SockId,
+        /// The destination of the datagram whose send failed, which on a connected socket is its peer. `None` for a
+        /// receive.
+        to: Option<SocketAddr>,
         /// Why it failed. `EMSGSIZE` is a received datagram longer than
-        /// [`max_datagram`](super::ClientConfig::max_datagram), which is dropped, and `ECONNREFUSED` is a peer that
-        /// answered with an ICMP port unreachable.
+        /// [`max_datagram`](super::ClientConfig::max_datagram), which is dropped. `ECONNREFUSED` is the peer of a
+        /// connected socket answering with an ICMP port unreachable, which a bound socket never hears. `EAFNOSUPPORT`
+        /// is a datagram on a bound socket whose sender is neither IPv4 nor IPv6, which is dropped.
         err: Errno,
     },
 }
