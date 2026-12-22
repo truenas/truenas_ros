@@ -1,7 +1,7 @@
 //! Datagram sockets where the ring refuses a send, which only a test can arrange.
 
 use super::*;
-use crate::net::client::ClientConfig;
+use crate::net::client::{ClientConfig, UdpOpts};
 use std::net::UdpSocket;
 use std::time::Duration;
 
@@ -21,7 +21,7 @@ fn a_datagram_the_ring_refuses_is_not_queued() {
     };
     let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
     peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    let sock = client.open_udp(peer.local_addr().unwrap()).unwrap();
+    let sock = client.open_udp(peer.local_addr().unwrap(), UdpOpts::default()).unwrap();
     client.core.engine.stage_seam.refuse_next = true;
     let refused = client.send_datagram(sock, b"refused".to_vec()).unwrap_err();
     assert_eq!(refused.raw_os_error(), Some(libc::EBUSY), "{refused}");

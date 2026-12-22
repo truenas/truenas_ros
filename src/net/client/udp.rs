@@ -10,7 +10,7 @@
 
 use super::Client;
 use super::config::MAX_DATAGRAM;
-use super::event::{Event, SockId};
+use super::event::{Event, SockId, UdpOpts};
 use crate::errno::{self, Errno};
 use crate::fd::owned_from_raw;
 use crate::net::core::conn::{Op, pack};
@@ -259,19 +259,35 @@ fn table_full() -> io::Error {
     io::Error::new(io::ErrorKind::WouldBlock, "every datagram socket is open")
 }
 
+fn check(opts: UdpOpts) -> io::Result<()> {
+    if opts.rcvbuf == Some(0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "a receive buffer of no bytes",
+        ));
+    }
+    Ok(())
+}
+
 /// A non-blocking UDP socket of the address family of `addr`.
-fn udp_socket(addr: SocketAddr) -> crate::Result<OwnedFd> {
+fn udp_socket(addr: SocketAddr, opts: UdpOpts) -> crate::Result<OwnedFd> {
     let domain = if addr.is_ipv4() { libc::AF_INET } else { libc::AF_INET6 };
     // SAFETY: standard socket() call; result checked against the -1 sentinel.
     let raw =
         Errno::result(unsafe { libc::socket(domain, libc::SOCK_DGRAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC, 0) })?;
     // SAFETY: socket() returned a fresh owned fd.
-    Ok(unsafe { owned_from_raw(raw) })
+    let fd = unsafe { owned_from_raw(raw) };
+    if let Some(size) = opts.rcvbuf {
+        // The kernel caps any size at `net.core.rmem_max`.
+        let size = libc::c_int::try_from(size).unwrap_or(libc::c_int::MAX);
+        set_opt(&fd, libc::SOL_SOCKET, libc::SO_RCVBUF, size)?;
+    }
+    Ok(fd)
 }
 
 /// A non-blocking UDP socket connected to `peer`. A UDP connect only records the peer, so it returns at once.
-fn connected_socket(peer: SocketAddr) -> crate::Result<OwnedFd> {
-    let fd = udp_socket(peer)?;
+fn connected_socket(peer: SocketAddr, opts: UdpOpts) -> crate::Result<OwnedFd> {
+    let fd = udp_socket(peer, opts)?;
     let sa = inet_sockaddr(peer);
     // SAFETY: `sa.storage`/`sa.len` describe a valid sockaddr for `peer`.
     Errno::result(unsafe {
@@ -286,8 +302,8 @@ fn connected_socket(peer: SocketAddr) -> crate::Result<OwnedFd> {
 
 /// A non-blocking UDP socket bound to `local` and connected to no peer, with the address it is bound to. An IPv6
 /// socket takes IPv6 alone, so the socket's family is the family of every peer.
-fn bound_socket(local: SocketAddr) -> crate::Result<(OwnedFd, SocketAddr)> {
-    let fd = udp_socket(local)?;
+fn bound_socket(local: SocketAddr, opts: UdpOpts) -> crate::Result<(OwnedFd, SocketAddr)> {
+    let fd = udp_socket(local, opts)?;
     if local.is_ipv6() {
         set_opt(&fd, libc::IPPROTO_IPV6, libc::IPV6_V6ONLY, 1)?;
     }
@@ -314,13 +330,15 @@ where
     ///
     /// # Errors
     ///
-    /// `WouldBlock` while [`udp_sockets`](super::ClientConfig::udp_sockets) sockets are open, and the error of a failed
-    /// `socket` or `connect`, or of the ring.
-    pub fn open_udp(&mut self, peer: SocketAddr) -> io::Result<SockId> {
+    /// `InvalidInput` for options that [`UdpOpts`] refuses, `WouldBlock` while
+    /// [`udp_sockets`](super::ClientConfig::udp_sockets) sockets are open, and the error of a failed `socket`,
+    /// `setsockopt` or `connect`, or of the ring.
+    pub fn open_udp(&mut self, peer: SocketAddr, opts: UdpOpts) -> io::Result<SockId> {
+        check(opts)?;
         if self.udp.free.is_empty() {
             return Err(table_full());
         }
-        let fd = connected_socket(peer)?;
+        let fd = connected_socket(peer, opts)?;
         self.install_udp(fd, Kind::Connected(peer))
     }
 
@@ -336,13 +354,15 @@ where
     ///
     /// # Errors
     ///
-    /// `WouldBlock` while [`udp_sockets`](super::ClientConfig::udp_sockets) sockets are open, and the error of a failed
-    /// `socket`, `setsockopt`, `bind` or `getsockname`, or of the ring.
-    pub fn bind_udp(&mut self, local: SocketAddr) -> io::Result<(SockId, SocketAddr)> {
+    /// `InvalidInput` for options that [`UdpOpts`] refuses, `WouldBlock` while
+    /// [`udp_sockets`](super::ClientConfig::udp_sockets) sockets are open, and the error of a failed `socket`,
+    /// `setsockopt`, `bind` or `getsockname`, or of the ring.
+    pub fn bind_udp(&mut self, local: SocketAddr, opts: UdpOpts) -> io::Result<(SockId, SocketAddr)> {
+        check(opts)?;
         if self.udp.free.is_empty() {
             return Err(table_full());
         }
-        let (fd, bound) = bound_socket(local)?;
+        let (fd, bound) = bound_socket(local, opts)?;
         let sock = self.install_udp(fd, Kind::Bound(Unconnected::new(bound)))?;
         Ok((sock, bound))
     }
