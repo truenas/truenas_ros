@@ -33,9 +33,9 @@ mod tls;
 mod udp;
 
 pub use config::ClientConfig;
-#[cfg(feature = "net-client-udp")]
-pub use event::SockId;
 pub use event::{ConnId, ConnectOpts, Event, RequestId};
+#[cfg(feature = "net-client-udp")]
+pub use event::{SockId, UdpOpts};
 #[cfg(all(feature = "net-client-async", feature = "net-client-udp"))]
 pub use event_loop::DatagramError;
 #[cfg(feature = "net-client-async")]

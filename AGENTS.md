@@ -212,8 +212,10 @@ reasoning lives.
 - Do not glue separate thoughts into one sentence with commas, colons or
   semicolons.
 - Leave out asides and clauses that the reader does not need.
-- Do not repeat what the code says. Leave out history and figures from a
-  single run.
+- Do not write a comment that only restates the code, such as a doc comment
+  that repeats an item's name, signature or body. Leave a private item or a
+  test without a doc comment when the doc could only restate it.
+- Leave out history and figures from a single run.
 - A `// SAFETY:` comment gives only the reason that the block is sound.
 - Do not name a consumer of the crate.
 - Wrap code and comments at 120 columns and Markdown at 80.

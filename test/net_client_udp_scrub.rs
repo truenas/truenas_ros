@@ -12,7 +12,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 use truenas_ros::net::Framing;
-use truenas_ros::net::client::{Client, ClientConfig, Event};
+use truenas_ros::net::client::{Client, ClientConfig, Event, UdpOpts};
 use truenas_ros::{Errno, Error};
 
 /// The capacity of the blocks the cases watch, which nothing else in this binary allocates.
@@ -97,7 +97,9 @@ fn on_and_off(case: fn(bool) -> Option<u8>) {
 fn a_refused_datagram_is_scrubbed() {
     on_and_off(|scrub| {
         let mut client = client(scrub, 65535)?;
-        let sock = client.open_udp("127.0.0.1:9".parse().unwrap()).unwrap();
+        let sock = client
+            .open_udp("127.0.0.1:9".parse().unwrap(), UdpOpts::default())
+            .unwrap();
         client.close_udp(sock);
         FREED.store(0, Ordering::SeqCst);
         client.send_datagram(sock, marked()).unwrap_err();
@@ -111,7 +113,7 @@ fn a_sent_datagram_is_scrubbed() {
     on_and_off(|scrub| {
         let mut client = client(scrub, 65535)?;
         let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let sock = client.open_udp(peer.local_addr().unwrap()).unwrap();
+        let sock = client.open_udp(peer.local_addr().unwrap(), UdpOpts::default()).unwrap();
         FREED.store(0, Ordering::SeqCst);
         client.send_datagram(sock, marked()).unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -129,7 +131,7 @@ fn a_received_datagram_is_scrubbed() {
     on_and_off(|scrub| {
         let mut client = client(scrub, MARKED)?;
         let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let sock = client.open_udp(peer.local_addr().unwrap()).unwrap();
+        let sock = client.open_udp(peer.local_addr().unwrap(), UdpOpts::default()).unwrap();
         client.send_datagram(sock, b"hello".to_vec()).unwrap();
         let _ = client.next_event_timeout(Duration::from_millis(10)).unwrap();
         let mut buf = [0; 16];
@@ -155,7 +157,9 @@ fn a_received_datagram_is_scrubbed() {
 fn a_queued_datagram_is_scrubbed_at_drop() {
     on_and_off(|scrub| {
         let mut client = client(scrub, 65535)?;
-        let sock = client.open_udp("127.0.0.1:9".parse().unwrap()).unwrap();
+        let sock = client
+            .open_udp("127.0.0.1:9".parse().unwrap(), UdpOpts::default())
+            .unwrap();
         // Nothing turns the ring, so the datagram is still queued when the client drops.
         client.send_datagram(sock, marked()).unwrap();
         FREED.store(0, Ordering::SeqCst);
@@ -175,8 +179,8 @@ fn an_undelivered_datagram_is_scrubbed_at_close() {
         let two = UdpSocket::bind("127.0.0.1:0").unwrap();
         one.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         two.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-        let s1 = client.open_udp(one.local_addr().unwrap()).unwrap();
-        let s2 = client.open_udp(two.local_addr().unwrap()).unwrap();
+        let s1 = client.open_udp(one.local_addr().unwrap(), UdpOpts::default()).unwrap();
+        let s2 = client.open_udp(two.local_addr().unwrap(), UdpOpts::default()).unwrap();
         client.send_datagram(s1, b"hi".to_vec()).unwrap();
         client.send_datagram(s2, b"hi".to_vec()).unwrap();
         let _ = client.next_event_timeout(Duration::from_millis(50)).unwrap();
@@ -213,8 +217,8 @@ fn an_undelivered_datagram_is_scrubbed_at_drop() {
         let two = UdpSocket::bind("127.0.0.1:0").unwrap();
         one.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         two.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-        let s1 = client.open_udp(one.local_addr().unwrap()).unwrap();
-        let s2 = client.open_udp(two.local_addr().unwrap()).unwrap();
+        let s1 = client.open_udp(one.local_addr().unwrap(), UdpOpts::default()).unwrap();
+        let s2 = client.open_udp(two.local_addr().unwrap(), UdpOpts::default()).unwrap();
         client.send_datagram(s1, b"hi".to_vec()).unwrap();
         client.send_datagram(s2, b"hi".to_vec()).unwrap();
         let _ = client.next_event_timeout(Duration::from_millis(50)).unwrap();
@@ -245,7 +249,7 @@ fn a_datagram_queued_at_close_is_scrubbed() {
     on_and_off(|scrub| {
         let mut client = client(scrub, 65535)?;
         let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let sock = client.open_udp(peer.local_addr().unwrap()).unwrap();
+        let sock = client.open_udp(peer.local_addr().unwrap(), UdpOpts::default()).unwrap();
         // The first datagram's send goes in flight, so the second only queues behind it.
         client.send_datagram(sock, b"first".to_vec()).unwrap();
         client.send_datagram(sock, marked()).unwrap();

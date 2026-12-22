@@ -5,9 +5,9 @@ mod reply;
 pub use crate::uring::join::JoinError;
 pub use reply::{Dropped, Pending, Reply};
 
-#[cfg(feature = "net-client-udp")]
-use super::SockId;
 use super::{Client, ConnId, ConnectOpts, Event, RequestId, RingFd};
+#[cfg(feature = "net-client-udp")]
+use super::{SockId, UdpOpts};
 use crate::errno::Errno;
 use crate::net::core::protocol::{Body, CloseReason, Framing, ServerAddr};
 use crate::sync::{Arc, Mutex};
@@ -484,9 +484,10 @@ where
     pub fn open_udp(
         &mut self,
         peer: SocketAddr,
+        opts: UdpOpts,
         mut handler: impl FnMut(&mut Self, Result<Vec<u8>, Errno>) + 'static,
     ) -> io::Result<SockId> {
-        let sock = self.client.open_udp(peer)?;
+        let sock = self.client.open_udp(peer, opts)?;
         // The peer sends every datagram and gets every send, so the handler takes the datagram or the errno alone.
         self.datagrams.insert(
             sock,
@@ -506,9 +507,10 @@ where
     pub fn bind_udp(
         &mut self,
         local: SocketAddr,
+        opts: UdpOpts,
         handler: impl FnMut(&mut Self, Result<(SocketAddr, Vec<u8>), DatagramError>) + 'static,
     ) -> io::Result<(SockId, SocketAddr)> {
-        let (sock, bound) = self.client.bind_udp(local)?;
+        let (sock, bound) = self.client.bind_udp(local, opts)?;
         self.datagrams.insert(sock, Box::new(handler));
         Ok((sock, bound))
     }

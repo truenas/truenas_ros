@@ -1293,6 +1293,8 @@ fn a_reader_runs_until_it_is_removed() {
 #[cfg(feature = "net-client-udp")]
 #[test]
 fn datagrams_reach_their_handler() {
+    use truenas_ros::net::client::UdpOpts;
+
     let Some(mut event_loop) = new_loop(ClientConfig::default()) else {
         return;
     };
@@ -1311,7 +1313,7 @@ fn datagrams_reach_their_handler() {
     let seen = Rc::new(RefCell::new(Vec::new()));
     let log = Rc::clone(&seen);
     let sock = event_loop
-        .open_udp(addr, move |event_loop, datagram| {
+        .open_udp(addr, UdpOpts::default(), move |event_loop, datagram| {
             log.borrow_mut().push(format!("{datagram:?}"));
             if log.borrow().len() == 1 {
                 panic!("the handler's own panic");
@@ -1319,7 +1321,7 @@ fn datagrams_reach_their_handler() {
             if log.borrow().len() == 2 {
                 let log = Rc::clone(&log);
                 let refused = event_loop
-                    .open_udp(closed, move |event_loop, outcome| {
+                    .open_udp(closed, UdpOpts::default(), move |event_loop, outcome| {
                         log.borrow_mut().push(format!("{outcome:?}"));
                         event_loop.stop();
                     })
@@ -1350,7 +1352,7 @@ fn datagrams_reach_their_handler() {
 #[test]
 fn a_bound_socket_hears_senders_and_failed_destinations() {
     use std::net::SocketAddr;
-    use truenas_ros::net::client::DatagramError;
+    use truenas_ros::net::client::{DatagramError, UdpOpts};
 
     let Some(mut event_loop) = new_loop(ClientConfig::default()) else {
         return;
@@ -1362,12 +1364,16 @@ fn a_bound_socket_hears_senders_and_failed_destinations() {
     let seen = Rc::new(RefCell::new(Vec::new()));
     let log = Rc::clone(&seen);
     let (sock, bound) = event_loop
-        .bind_udp("127.0.0.1:0".parse().unwrap(), move |event_loop, outcome| {
-            log.borrow_mut().push(outcome);
-            if log.borrow().len() == 2 {
-                event_loop.stop();
-            }
-        })
+        .bind_udp(
+            "127.0.0.1:0".parse().unwrap(),
+            UdpOpts::default(),
+            move |event_loop, outcome| {
+                log.borrow_mut().push(outcome);
+                if log.borrow().len() == 2 {
+                    event_loop.stop();
+                }
+            },
+        )
         .unwrap();
     peer.send_to(b"hello", bound).unwrap();
     event_loop

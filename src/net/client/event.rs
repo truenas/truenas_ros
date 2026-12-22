@@ -49,6 +49,18 @@ impl SockId {
     }
 }
 
+/// Per-socket options for [`open_udp`](super::Client::open_udp) and [`bind_udp`](super::Client::bind_udp).
+#[cfg(feature = "net-client-udp")]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct UdpOpts {
+    /// The size to set with `SO_RCVBUF`. Datagrams wait in that buffer until the socket's one armed receive takes
+    /// them. The kernel drops a datagram that arrives when the buffer is full. It caps the size at `net.core.rmem_max`,
+    /// which is 4 MiB by default, and doubles it. It charges each datagram for its whole allocation, which is more than
+    /// its payload. An empty buffer costs nothing. Any sender can fill the buffer of a bound socket. `None` keeps
+    /// `net.core.rmem_default`. `Some(0)` is refused.
+    pub rcvbuf: Option<usize>,
+}
+
 /// A client-global monotonic request identifier, assigned by [`send`](super::Client::send) and echoed back in the
 /// matching [`Event::Reply`] so a caller can correlate replies (the client itself correlates a connection's replies to
 /// its sent requests in FIFO order).
