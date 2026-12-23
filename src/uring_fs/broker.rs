@@ -1,7 +1,7 @@
 //! The credential broker: a tiny forked process that mints personalities for *other* identities.
 //!
 //! Registering a personality snapshots the **caller's** credentials, so minting one for user X means some task must
-//! first become X. The reactor process never does that itself, since glibc's `setuid` family signals every thread
+//! first become X. The reactor process never does that to mint one, since glibc's `setuid` family signals every thread
 //! (`SIGSETXID`) while io-wq workers, invisible to the broadcast, keep the old identity. A forked broker does it
 //! instead, and its whole job is *three syscalls and a register*.
 //!
@@ -37,6 +37,10 @@
 //! any non-root identity and free any id, so the guarantee is "no forged identity beyond the limits fixed at spawn",
 //! not "no forging". A minted personality's effective set is empty unless [`Caps`] were allowed at spawn and asked for,
 //! so the kernel's own permission checks bind it as they would bind the user.
+//!
+//! [`spawn_keeping_setid`](CredBroker::spawn_keeping_setid) skips the drop and leaves the process both capabilities,
+//! for a server that runs blocking calls as a user ([`FsConn::offload_as`](super::FsConn::offload_as)). Such a process
+//! can take any identity itself, so the limits fixed at spawn bind only the personalities the broker mints.
 
 use super::{Personality, UringFs};
 use crate::errno::{self, Errno, retry_on_eintr};
@@ -201,7 +205,8 @@ impl AsUser {
     }
 
     /// Request capabilities on top of this identity's own authority - see [`Caps`], and note that the broker's
-    /// spawn-time mask is the ceiling.
+    /// spawn-time mask is the ceiling of a personality. [`FsConn::offload_as`](crate::uring_fs::FsConn::offload_as)
+    /// has none.
     pub fn caps(mut self, caps: Caps) -> AsUser {
         self.caps = caps;
         self
@@ -490,6 +495,13 @@ impl BrokerReactor for RingFd {
     }
 }
 
+/// What a spawn does with this process's `CAP_SETUID` and `CAP_SETGID` once the broker holds its own.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Setid {
+    Drop,
+    Keep,
+}
+
 impl CredBroker {
     /// Fork the broker process - which inherits `reactors`' ring descriptors - then permanently drop
     /// `CAP_SETUID`/`CAP_SETGID` from **this** process.
@@ -523,9 +535,10 @@ impl CredBroker {
     ///
     /// **Impersonation is available to the first broker in a process, and only that one.** A broker spawned later
     /// inherits the stripped capability set, so it serves the process's own identity and refuses every other with
-    /// `EPERM`.
+    /// `EPERM`. [`spawn_keeping_setid`](Self::spawn_keeping_setid) strips nothing, so a broker spawned after it can
+    /// impersonate too.
     pub fn spawn_with_caps<R: BrokerReactor + ?Sized>(reactors: &[&R], allowed: Caps) -> crate::Result<CredBroker> {
-        CredBroker::spawn_policy(reactors, allowed, None)
+        CredBroker::spawn_policy(reactors, allowed, None, Setid::Drop)
     }
 
     /// [`spawn_with_caps`](Self::spawn_with_caps), and also permitting a root personality, `uid == 0`, carrying
@@ -546,15 +559,28 @@ impl CredBroker {
         allowed: Caps,
         root: Caps,
     ) -> crate::Result<CredBroker> {
-        CredBroker::spawn_policy(reactors, allowed, Some(root))
+        CredBroker::spawn_policy(reactors, allowed, Some(root), Setid::Drop)
     }
 
-    /// The body of [`spawn_with_caps`](Self::spawn_with_caps) and [`spawn_with_root`](Self::spawn_with_root), with the
-    /// root limit, if any.
+    /// [`spawn_with_root`](Self::spawn_with_root), but this process keeps `CAP_SETUID` and `CAP_SETGID`, which
+    /// [`FsConn::offload_as`](crate::uring_fs::FsConn::offload_as) needs to run a job as a user.
+    ///
+    /// A process that keeps them can take any identity itself. `allowed` and `root` then bind the personalities the
+    /// broker mints, and nothing else the process does. A failed spawn may drop them all the same, since it is fatal.
+    pub fn spawn_keeping_setid<R: BrokerReactor + ?Sized>(
+        reactors: &[&R],
+        allowed: Caps,
+        root: Caps,
+    ) -> crate::Result<CredBroker> {
+        CredBroker::spawn_policy(reactors, allowed, Some(root), Setid::Keep)
+    }
+
+    /// The body of every spawn, with the root limit, if any, and what becomes of `CAP_SETUID` and `CAP_SETGID`.
     fn spawn_policy<R: BrokerReactor + ?Sized>(
         reactors: &[&R],
         allowed: Caps,
         root: Option<Caps>,
+        setid: Setid,
     ) -> crate::Result<CredBroker> {
         if allowed.intersects(Caps::ROOT_ONLY) {
             return Err(crate::Error::Validation(format!(
@@ -625,8 +651,8 @@ impl CredBroker {
         let pid = match fork_ret {
             Ok(pid) => pid,
             Err(e) => {
-                // Shed the mint privilege even on failure: no broker exists, so main has no use for CAP_SETUID/SETGID.
-                // `spawn` failure is fatal (see the doc).
+                // Shed the mint privilege even on failure, and also where the caller asked to keep it, since `spawn`
+                // failure is fatal (see the doc).
                 let _ = drop_setid_caps();
                 return Err(e.into());
             }
@@ -641,7 +667,9 @@ impl CredBroker {
         drop(child_end);
         // If this fails the broker is already running but main still holds the mint caps - an unsafe state. The `?`
         // surfaces it; `spawn` failure is fatal (see the doc), so the caller aborts rather than serves.
-        drop_setid_caps()?;
+        if setid == Setid::Drop {
+            drop_setid_caps()?;
+        }
         let broker = CredBroker {
             inner: Arc::new(BrokerInner {
                 sock: Mutex::new(BrokerSock {
@@ -704,8 +732,8 @@ impl CredBroker {
     /// Whether the broker process is still alive. Race-free against PID reuse, since it polls the pidfd, and a poll
     /// error reads as not-alive. Personalities already registered keep working after the broker dies.
     ///
-    /// **Alive is not the same as able to mint every identity.** A broker spawned after the first in a process holds no
-    /// `CAP_SETUID`, so it serves only the process's own identity
+    /// **Alive is not the same as able to mint every identity.** A broker spawned after one that dropped `CAP_SETUID`
+    /// from the process holds none, so it serves only the process's own identity
     /// ([`UringFs::register_self`](crate::uring_fs::UringFs::register_self)) and answers `EPERM` for the rest.
     /// Recovering impersonation needs a fresh process.
     pub fn is_alive(&self) -> bool {
@@ -1072,6 +1100,6 @@ fn revert() {
 }
 
 #[cfg(all(test, not(loom)))]
-mod tests;
+pub(super) mod tests;
 
 mod child;

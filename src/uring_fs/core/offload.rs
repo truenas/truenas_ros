@@ -94,6 +94,25 @@ impl FsCore {
         self.pending_writes += 1;
     }
 
+    /// Size the caller lane, as [`Self::set_lookup_bounds`] sizes the lookup lane.
+    #[cfg(any(test, feature = "net-server"))]
+    pub(crate) fn set_caller_bounds(&mut self, bounds: OffloadBounds) {
+        self.caller = SharedPool::new(CALLER_WORKER, bounds);
+    }
+
+    /// The caller lane's bounds, for a test of where they came from.
+    #[cfg(all(test, not(loom), feature = "net-server"))]
+    pub(crate) fn caller_bounds(&self) -> OffloadBounds {
+        self.caller.bounds()
+    }
+
+    /// Queue `job` on the caller lane, or hand it back, as [`Self::submit_lookup`] does.
+    pub(super) fn submit_caller(&mut self, job: Job) -> Result<(), Job> {
+        self.caller.try_enqueue(job)?;
+        self.pending_callers += 1;
+        Ok(())
+    }
+
     /// Wake every pool for everything queued since the last flush, and return the soonest of their deadlines
     /// ([`WorkerPool::flush`]).
     ///
@@ -108,10 +127,12 @@ impl FsCore {
         let file = std::mem::take(&mut self.pending_offloads);
         let lookups = std::mem::take(&mut self.pending_lookups);
         let writes = std::mem::take(&mut self.pending_writes);
+        let callers = std::mem::take(&mut self.pending_callers);
         let file = flush_pool(&self.pool, file);
         let lookups = flush_pool(&self.lookup, lookups);
         let writes = flush_pool(&self.write, writes);
-        file.into_iter().chain(lookups).chain(writes).min()
+        let callers = flush_pool(&self.caller, callers);
+        file.into_iter().chain(lookups).chain(writes).chain(callers).min()
     }
 
     /// Remove a **server-owned** extended attribute on the blocking pool, gated on the
@@ -241,5 +262,22 @@ impl WriteSeam {
             return Err(Errno::EPERM);
         }
         crate::uring_fs::broker::drop_effective_fsetid()
+    }
+}
+
+/// What a test makes a thread of the caller lane do. Empty outside tests.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct CallerSeam {
+    #[cfg(test)]
+    pub(crate) unshare_fails: bool,
+}
+
+impl CallerSeam {
+    pub(super) fn unshare_fs(self) -> std::io::Result<()> {
+        #[cfg(test)]
+        if self.unshare_fails {
+            return Err(Errno::ENOMEM.into());
+        }
+        truenas_thread::unshare_fs()
     }
 }

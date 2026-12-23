@@ -1,5 +1,6 @@
 use super::*;
-use offload::WriteSeam;
+use crate::uring_fs::AsUser;
+use offload::{CallerSeam, WriteSeam};
 
 impl FsConn<'_> {
     /// Run `job` on a blocking worker thread, then deliver its result to `on_done` **on the reactor thread** with a
@@ -15,7 +16,8 @@ impl FsConn<'_> {
     ///
     /// - **Jobs take open [`File`]s or descriptors, never names.** The credential-checked step runs first on the ring
     ///   under a personality, and the job then runs at the reactor's **ambient credentials** against the authorized fd
-    ///   (see `FsCore::remove_priv_xattr`).
+    ///   (see `FsCore::remove_priv_xattr`). A job of [`offload_as`](Self::offload_as) runs as a user, so it may take a
+    ///   name.
     /// - **Never mutate thread-wide state from a job** (credentials, umask, signal dispositions), as the workers are
     ///   shared with every consumer of the pool.
     /// - **An offload is never cancelled.** `cancel_owned_by` sweeps ring ops only, so the job runs to completion and
@@ -152,6 +154,52 @@ impl FsConn<'_> {
         T: Send + 'static,
         F: FnOnce(crate::Result<T>, &mut FsConn<'_>) + 'static,
     {
+        self.offload_on_lane(FsCore::submit_lookup, job, on_done);
+    }
+
+    /// Run `job` as `who` on the caller lane, a pool of this ring whose threads each take the credentials of a user for
+    /// one job. It is for a call that io_uring has no opcode for and the kernel must check as `who`, such as `mknodat`.
+    /// `on_done` gets the job's result on the loop, a panicked job as `EIO`.
+    ///
+    /// The thread takes the uid, the gid, the groups and the capabilities of `who` before the job, and takes its own
+    /// back after it, also when the job panics. If it cannot take its own back, the process aborts. A switch that fails
+    /// drops the job unrun and gives `on_done` its errno. A lane that cannot spawn a thread answers `EAGAIN` as
+    /// [`offload_lookup`](Self::offload_lookup) does.
+    ///
+    /// The job contract is [`offload`](Self::offload)'s, with these changes.
+    ///
+    /// - **A job here may take a name**, since the kernel checks `who` at each step of the walk.
+    /// - **The lane checks nothing of `who`.** The limits fixed when the broker was spawned bind the personalities it
+    ///   mints and not this lane, so the caller answers for the identity and for its [`Caps`](crate::uring_fs::Caps).
+    /// - **The process must hold `CAP_SETUID` and `CAP_SETGID`**, which
+    ///   [`CredBroker::spawn_keeping_setid`](crate::uring_fs::CredBroker::spawn_keeping_setid) leaves it. Every other
+    ///   spawn drops them, and each job then answers `EPERM`.
+    /// - **A job starts no thread and uses no [`FsHandle`](crate::uring_fs::FsHandle) or
+    ///   [`QueryPool`](crate::uring_fs::QueryPool)**, which may start one. A new thread keeps the credentials of the
+    ///   thread that made it, so it would stay `who`.
+    ///
+    /// The lane's threads have a umask of 0 of their own, so what a job makes keeps every bit of its mode. The first
+    /// switch leaves the process not dumpable (`PR_SET_DUMPABLE` in `prctl(2)`), so it writes a core only as
+    /// `fs.suid_dumpable` allows. The lane has its own bounds (`ServerConfig::caller_offload_floor` and
+    /// `caller_offload_ceiling`).
+    pub fn offload_as<T, J, F>(&mut self, who: AsUser, job: J, on_done: F)
+    where
+        J: FnOnce() -> crate::Result<T> + Send + 'static,
+        T: Send + 'static,
+        F: FnOnce(crate::Result<T>, &mut FsConn<'_>) + 'static,
+    {
+        let seam = self.fs.caller_seam;
+        self.offload_on_lane(FsCore::submit_caller, move || run_as(&who, seam, job), on_done);
+    }
+
+    /// Hand `job` to a lane through `submit`, which gives it back when the lane has no thread, and `on_done` its result
+    /// on the loop.
+    fn offload_on_lane<T, J, F>(&mut self, submit: fn(&mut FsCore, Job) -> Result<(), Job>, job: J, on_done: F)
+    where
+        J: FnOnce() -> crate::Result<T> + Send + 'static,
+        T: Send + 'static,
+        F: FnOnce(crate::Result<T>, &mut FsConn<'_>) + 'static,
+    {
         let deliver: OffloadDeliver = Box::new(move |any, conn| {
             if let Ok(r) = any.downcast::<thread::Result<crate::Result<T>>>() {
                 on_done((*r).unwrap_or_else(|_| Err(Errno::EIO.into())), conn);
@@ -160,11 +208,11 @@ impl FsConn<'_> {
         let token = self.fs.register_offload(self.owner, deliver);
         let sink = self.fs.completion_sink();
         let wake = Arc::clone(&self.eng.shared);
-        let refused = self.fs.submit_lookup(Box::new(move || {
+        let job: Job = Box::new(move || {
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
             finish_offload(&sink, &wake.wake, token, Box::new(r));
-        }));
-        if refused.is_err() {
+        });
+        if submit(self.fs, job).is_err() {
             let r: thread::Result<crate::Result<T>> = Ok(Err(Errno::EAGAIN.into()));
             let wake = &self.eng.shared.wake;
             finish_offload(&self.fs.completions, wake, token, Box::new(r));
@@ -513,6 +561,22 @@ impl FsConn<'_> {
 thread_local! {
     /// Whether this thread of the write lane has dropped `CAP_FSETID` from its effective set.
     static FSETID_DROPPED: Cell<bool> = const { Cell::new(false) };
+    /// Whether this thread of the caller lane has an `fs_struct` of its own with a umask of 0.
+    static UMASK_CLEARED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Run `job` as `who` on this thread of the caller lane. A thread shares the ring's `fs_struct` until it has one of its
+/// own, so it takes that before it sets a umask. A thread that could not runs nothing and tries again on its next job.
+fn run_as<T>(who: &AsUser, seam: CallerSeam, job: impl FnOnce() -> crate::Result<T>) -> crate::Result<T> {
+    let errno = |e| Errno::try_from(e).unwrap_or(Errno::EIO);
+    if !UMASK_CLEARED.get() {
+        seam.unshare_fs().map_err(errno)?;
+        truenas_thread::umask(0);
+        UMASK_CLEARED.set(true);
+    }
+    let caps = u64::from(who.cap_set().bits());
+    let _acting = truenas_thread::act_as(who.uid, who.gid, who.group_list(), caps).map_err(errno)?;
+    job()
 }
 
 /// One write of the write lane, `src` to `fd` at `off`, once this thread has dropped `CAP_FSETID`. A thread that could

@@ -1,7 +1,7 @@
 //! Extended-attribute I/O on open file descriptors.
 //!
 //! [`fgetxattr`] / [`fsetxattr`] / [`flistxattr`] size their own buffers, retry a value that grows under the reader,
-//! and enforce a 2 MiB per-value cap.
+//! and enforce a 2 MiB per-value cap. [`fsetxattr_proc`] sets a file held `O_PATH`.
 
 use crate::errno::{self, Errno, retry_on_eintr};
 use crate::path::TnPath;
@@ -15,7 +15,7 @@ pub const XATTR_SIZE_MAX: usize = 2 * 1024 * 1024;
 const XATTR_LIST_MAX: usize = 64 * 1024;
 
 tn_bitflags! {
-    /// Flags for [`fsetxattr`] (`XATTR_CREATE` / `XATTR_REPLACE`).
+    /// Flags for [`fsetxattr`] and [`fsetxattr_proc`] (`XATTR_CREATE` / `XATTR_REPLACE`).
     pub struct XattrFlags: libc::c_int {
         /// Fail with `EEXIST` if the attribute already exists.
         XATTR_CREATE;
@@ -125,6 +125,37 @@ pub fn fsetxattr<Fd: AsFd, N: ?Sized + TnPath>(fd: Fd, name: &N, value: &[u8], f
     name.with_tn_path(|name| {
         retry_on_eintr(|| unsafe {
             libc::fsetxattr(raw, name.as_ptr(), value.as_ptr().cast(), value.len(), flags.bits())
+        })
+    })??;
+    Ok(())
+}
+
+/// Set the extended attribute `name` to `value` on `fd` through its path under `/proc/thread-self/fd`, so `fd` may be
+/// opened `O_PATH`, which [`fsetxattr`] refuses with `EBADF`. It is for a file that cannot be opened, such as a
+/// symlink, a FIFO or a socket.
+///
+/// The last step of the path jumps to the file itself (`proc_pid_get_link` in `fs/proc/base.c`), so a symlink opened
+/// `O_PATH` with `O_NOFOLLOW` is set rather than its target. The kernel checks the calling thread as it does for
+/// `fsetxattr`. It needs `/proc` mounted in the process's root.
+pub fn fsetxattr_proc<Fd: AsFd, N: ?Sized + TnPath>(
+    fd: Fd,
+    name: &N,
+    value: &[u8],
+    flags: XattrFlags,
+) -> errno::Result<()> {
+    use std::io::Write as _;
+    // The longest path, of the largest descriptor number, takes 32 bytes with its NUL.
+    let mut path = [0u8; 32];
+    write!(&mut path[..], "/proc/thread-self/fd/{}", fd.as_fd().as_raw_fd()).expect("the path of a descriptor fits");
+    name.with_tn_path(|name| {
+        retry_on_eintr(|| unsafe {
+            libc::setxattr(
+                path.as_ptr().cast(),
+                name.as_ptr(),
+                value.as_ptr().cast(),
+                value.len(),
+                flags.bits(),
+            )
         })
     })??;
     Ok(())

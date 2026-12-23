@@ -29,9 +29,9 @@ httparse = { version = "1.10", optional = true }
 # `openssl::sha::sha1` + `openssl::base64` are the vetted implementations.
 # Already the kTLS tests' dev-dependency (below), so it adds no build
 # requirement libssl-dev was not already imposing; `dep:openssl` is only
-# pulled by `ws`, so a build without that feature keeps the libc+bitflags
-# footprint. (The digest is a protocol tag, not a secret - RFC 6455 §1.3
-# says so - so the choice is about not rolling our own, not about strength.)
+# pulled by `ws`, so a build without that feature links no libcrypto. (The
+# digest is a protocol tag, not a secret - RFC 6455 §1.3 says so - so the
+# choice is about not rolling our own, not about strength.)
 #
 # FIPS caveat (revisit): the accept digest is SHA-1, which RFC 6455
 # mandates and which is non-security here. A hardened OpenSSL that
@@ -43,6 +43,12 @@ httparse = { version = "1.10", optional = true }
 # with a FIPS-agnostic pure-Rust sha1 (it is math, not a secret) rather
 # than through libcrypto - see `ws::accept_for`.
 openssl = { version = "0.10", optional = true }
+# The third charter exception. It gives one thread a user's credentials and
+# takes them back, with the raw system calls, since glibc's wrappers change
+# every thread of the process. The caller lane of `uring-fs` runs its jobs
+# through it. It depends on `libc` alone, and only `uring-fs` pulls it.
+# Branch-tracked like `truenas_ktls` below.
+truenas_thread = { git = "https://github.com/truenas/truenas_ros_utils", branch = "master", optional = true }
 
 # loom (a concurrency permutation checker) backs the `loom_tests` modules: the
 # SQ/CQ ordering model in src/uring/ring.rs, the graceful-drain publication in
@@ -190,7 +196,7 @@ ws = ["net-core", "dep:httparse", "dep:openssl"]
 # rather than something `full` turns on underneath a consumer. Depends on
 # `sync-fs` for the shared OpenHow/ResolveFlag vocabulary; combine with
 # `net-server` for the in-server reactor (`ServerConfig::fs_ops`).
-uring-fs = ["uring", "sync-fs", "xattr"]
+uring-fs = ["uring", "sync-fs", "xattr", "dep:truenas_thread"]
 # Internal: exposes pure decode/framing entry points to the fuzz crate
 # (`fuzz/`) — the net stack's `frame_step`, the `http` codec's
 # framer/head/chunked (`http::fuzz`), `statmount`'s reply parser

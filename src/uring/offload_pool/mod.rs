@@ -124,6 +124,10 @@ pub(crate) const LOOKUP_WORKER: &str = "truenas-lookup";
 #[cfg_attr(not(feature = "uring-fs"), allow(dead_code))]
 pub(crate) const WRITE_WORKER: &str = "truenas-write";
 
+/// The name of the caller lane's threads (`FsConn::offload_as`), short enough that `ps` shows it whole.
+#[cfg_attr(not(feature = "uring-fs"), allow(dead_code))]
+pub(crate) const CALLER_WORKER: &str = "truenas-caller";
+
 /// Hand `item` to the loop by pushing it under the queue's mutex and then poking. The one spelling of that order, for
 /// every result a worker hands back and for a dropped share's buffer id (`LeaseHold`). A poke made first could be
 /// drained ahead of the push and leave the item waiting for the next.
@@ -220,7 +224,7 @@ struct PoolShared {
 /// off-loop `QueryPool` helpers and the on-loop `FsConn::offload` path. It keeps `floor` threads warm and grows to
 /// `ceiling` when every worker is stuck in a job, and burst workers retire after an idle period. Jobs run under the
 /// reactor's ambient credentials, the write lane's less `CAP_FSETID`, so any per-`who` permission check belongs to the
-/// job.
+/// job. A job of the caller lane runs as the user it was given, and the kernel makes that check.
 ///
 /// Dropping the pool closes the queue and waits for every worker to exit, bounded by [`SHUTDOWN_DETACH_AFTER`].
 pub(crate) struct WorkerPool {
@@ -606,10 +610,11 @@ fn spawn_worker(shared: &Arc<PoolShared>) -> std::io::Result<()> {
         .map(|_| ())
 }
 
-/// One lazily-spawned [`WorkerPool`], cheap to clone. A reactor holds three, the file pool (`FsConn::offload` and the
+/// One lazily-spawned [`WorkerPool`], cheap to clone. A reactor holds four, the file pool (`FsConn::offload` and the
 /// off-loop `QueryPool`, one thread budget), the lookup lane (`FsConn::offload_lookup`), whose jobs may wait seconds on
-/// another machine, and the write lane (`FsConn::offload_write_window` and `offload_write_owned`). If a worker cannot
-/// be spawned, [`enqueue`](Self::enqueue) runs the job inline while [`try_enqueue`](Self::try_enqueue) hands it back.
+/// another machine, the write lane (`FsConn::offload_write_window` and `offload_write_owned`) and the caller lane
+/// (`FsConn::offload_as`), whose jobs run as a user. If a worker cannot be spawned, [`enqueue`](Self::enqueue) runs the
+/// job inline while [`try_enqueue`](Self::try_enqueue) hands it back.
 pub(crate) struct SharedPool {
     pool: OnceCell<WorkerPool>,
     /// The name of the pool's threads.

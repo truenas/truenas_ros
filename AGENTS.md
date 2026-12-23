@@ -4,7 +4,7 @@
 
 - The runtime dependencies are `libc` and `bitflags`. The MSRV is 1.100.1.
 - A new runtime dependency is a design decision. `Cargo.toml` justifies the
-  optional `httparse` and `openssl` dependencies.
+  optional `httparse`, `openssl` and `truenas_thread` dependencies.
 - `fuzz/` and `truenas_api_client/` are separate workspaces that do not count
   against these rules and need not hold the MSRV.
 - Every feature must build alone. The gate checks this by running clippy over
@@ -42,13 +42,15 @@ reasoning lives.
   refusal with `fchmodat2(AT_EMPTY_PATH)` or `/proc/self/fd` (`fchmod_fd`).
 - Reads and reopens through `/proc/thread-self/fd` are allowed
   (`FsConn::fgetxattr_proc`, `FsConn::reopen_proc`).
-- A chain may set xattrs through `/proc/thread-self/fd` on a file held
-  `O_PATH` that cannot be opened, such as a symlink, since each set answers
-  for itself and no other metadata rides on it (`Chain::through_proc`).
+- An xattr may be set through `/proc/thread-self/fd` on a file held `O_PATH`
+  that cannot be opened, such as a symlink, since the set answers for itself
+  and no other metadata rides on it (`fsetxattr_proc`).
 - `copytree` refuses the mode of a socket or a device node (`guard`).
 - `query_tree` skips only `EACCES`, `EPERM` and `ENOENT` (`is_subtree_skip`).
 - `CredBroker::spawn` runs before any thread exists. Its forked child never
   allocates.
+- A process keeps `CAP_SETUID` and `CAP_SETGID` past the broker's spawn only
+  where it asked to (`CredBroker::spawn_keeping_setid`).
 - A root personality's effective capabilities are always written and never
   inherited (`set_effective_caps`).
 - `cmp_path_bytes` must stay a total order.
@@ -131,6 +133,10 @@ reasoning lives.
 - A lane with no thread answers `EAGAIN` because no lane runs a job on the
   loop.
 - Write-lane threads drop `CAP_FSETID` before their first write.
+- A job of the caller lane runs as the user it is given, so it may take a
+  name where a job of another pool may not (`FsConn::offload_as`).
+- Only the ring submits to the caller lane, and its jobs start no thread. A
+  thread keeps the credentials of the one that made it.
 - `SingleFlight::get_or_try_init` must take the map lock before its fast
   path.
 

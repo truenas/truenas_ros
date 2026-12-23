@@ -1,7 +1,7 @@
 /// Whether a root-only test may proceed. `false` means the caller returns without asserting;
 /// `TRUENAS_ROS_REQUIRE_ROOT` turns that skip into a failure where CI arms it (the QEMU job, the only place this
 /// module's impersonation paths run at all).
-fn root_or_skip(what: &str) -> bool {
+pub(in crate::uring_fs) fn root_or_skip(what: &str) -> bool {
     if super::raw_geteuid() == 0 {
         return true;
     }
@@ -229,6 +229,55 @@ fn drop_setid_caps_clears_the_bounding_set() {
         "CAP_SETUID/CAP_SETGID must be gone from the bounding set after \
              drop_setid_caps, else a uid-0 execve restores them"
     );
+}
+
+/// Every spawn takes `CAP_SETUID` and `CAP_SETGID` from each set of the thread that makes it, but the one asked to keep
+/// them, which leaves each set as it was. Root-only, and each spawn on a thread of its own, since the drop changes that
+/// thread alone and is irreversible.
+#[test]
+fn only_a_spawn_that_keeps_the_setid_capabilities_leaves_them() {
+    const SETID: u64 = 1 << 6 | 1 << 7;
+    type Spawn = fn(&UringFs) -> crate::Result<CredBroker>;
+    fn setid() -> [u64; 4] {
+        let status = std::fs::read_to_string("/proc/thread-self/status").unwrap();
+        ["CapInh:", "CapPrm:", "CapEff:", "CapBnd:"].map(|set| {
+            let line = status.lines().find_map(|l| l.strip_prefix(set)).unwrap();
+            u64::from_str_radix(line.trim(), 16).unwrap() & SETID
+        })
+    }
+    if !root_or_skip("only_a_spawn_that_keeps_the_setid_capabilities_leaves_them") {
+        return;
+    }
+    let spawns: [(&str, Spawn, bool); 4] = [
+        ("spawn", |r| CredBroker::spawn(&[r]), false),
+        (
+            "spawn_with_caps",
+            |r| CredBroker::spawn_with_caps(&[r], Caps::empty()),
+            false,
+        ),
+        (
+            "spawn_with_root",
+            |r| CredBroker::spawn_with_root(&[r], Caps::empty(), Caps::empty()),
+            false,
+        ),
+        (
+            "spawn_keeping_setid",
+            |r| CredBroker::spawn_keeping_setid(&[r], Caps::empty(), Caps::empty()),
+            true,
+        ),
+    ];
+    for (name, spawn, keeps) in spawns {
+        let (before, after) = std::thread::spawn(move || {
+            let before = setid();
+            let afs = UringFs::new(crate::uring_fs::FsConfig::default()).expect("ring");
+            let _broker = spawn(&afs).expect("spawn");
+            (before, setid())
+        })
+        .join()
+        .unwrap();
+        assert_eq!(before[1..], [SETID; 3], "{name}");
+        assert_eq!(after, if keeps { before } else { [0; 4] }, "{name}");
+    }
 }
 
 /// A root window writes the effective set itself, so it must write both words exactly. Root holds capabilities in
