@@ -367,6 +367,10 @@ mod file_reply;
 #[path = "net_server/write_lane.rs"]
 mod write_lane;
 
+#[cfg(feature = "uring-fs")]
+#[path = "net_server/caller_lane.rs"]
+mod caller_lane;
+
 #[path = "net_server/fs_privilege.rs"]
 mod fs_privilege;
 

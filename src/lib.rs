@@ -2,7 +2,8 @@
 //! plus NFS4/POSIX1E ACLs, a filesystem iterator, idmapped-mount user namespaces, and symlink-safe / atomic file I/O.
 //!
 //! This is the Rust equivalent of the Python `truenas_pyos` library. It targets Linux kernels 6.18 and newer. The base
-//! crate depends only on `libc` and `bitflags`, the `http` and `ws` codecs add `httparse`, and `ws` adds `openssl`.
+//! crate depends only on `libc` and `bitflags`, the `http` and `ws` codecs add `httparse`, `ws` adds `openssl`, and
+//! `uring-fs` adds `truenas_thread`.
 //!
 //! # Error layering
 //!

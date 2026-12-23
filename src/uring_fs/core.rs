@@ -25,7 +25,9 @@ use crate::sync_fs::{
 };
 use crate::uring::engine::Engine;
 use crate::uring::force_async::ForceAsync;
-use crate::uring::offload_pool::{FILE_WORKER, Job, LOOKUP_WORKER, OffloadBounds, SharedPool, WRITE_WORKER};
+use crate::uring::offload_pool::{
+    CALLER_WORKER, FILE_WORKER, Job, LOOKUP_WORKER, OffloadBounds, SharedPool, WRITE_WORKER,
+};
 use crate::uring::slots::SlotEntry;
 use crate::uring::sys::KernelTimespec;
 use crate::uring::sys::{
@@ -75,6 +77,11 @@ pub(crate) const LOOKUP_CEILING: usize = 64;
 pub(crate) const WRITE_FLOOR: usize = 4;
 /// Default ceiling of the write lane, sixteen writes in flight on a ring before the rest queue.
 pub(crate) const WRITE_CEILING: usize = 16;
+/// Default warm floor of the caller lane ([`FsConn::offload_as`]). One, since its jobs are the rare calls that io_uring
+/// has no opcode for.
+pub(crate) const CALLER_FLOOR: usize = 1;
+/// Default ceiling of the caller lane, the write lane's, since its jobs are short calls on this machine too.
+pub(crate) const CALLER_CEILING: usize = 16;
 /// Default size of the room each op slot of a server's ring keeps its callback in, which holds a callback that captures
 /// a few handles and counts. A larger one is boxed, as every callback once was.
 #[cfg(any(test, feature = "net-server"))]
@@ -880,6 +887,13 @@ pub(crate) struct FsCore {
     pending_writes: usize,
     /// What a test makes each write of the lane do.
     pub(crate) write_seam: offload::WriteSeam,
+    /// The caller lane, a pool whose threads run each job as the user it was given ([`FsConn::offload_as`]). Spawned on
+    /// first use.
+    caller: Arc<SharedPool>,
+    /// Jobs queued on the caller lane since the last [`Self::flush_offloads`].
+    pending_callers: usize,
+    /// What a test makes a thread of the caller lane do.
+    pub(crate) caller_seam: offload::CallerSeam,
     /// Where workers push finished jobs; drained on the loop's wake.
     completions: Arc<Mutex<VecDeque<PoolCompletion>>>,
     /// The storage `completions` is swapped with as it is drained, so neither list grows afresh on a warm ring.
@@ -969,6 +983,15 @@ impl FsCore {
             ),
             pending_writes: 0,
             write_seam: offload::WriteSeam::default(),
+            caller: SharedPool::new(
+                CALLER_WORKER,
+                OffloadBounds {
+                    floor: CALLER_FLOOR,
+                    ceiling: CALLER_CEILING,
+                },
+            ),
+            pending_callers: 0,
+            caller_seam: offload::CallerSeam::default(),
             completions: Arc::new(Mutex::new(VecDeque::new())),
             drained: VecDeque::new(),
             deliveries: Vec::new(),

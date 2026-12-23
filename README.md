@@ -10,11 +10,12 @@ identity.
 
 This is the Rust equivalent of the Python `truenas_pyos` library. It is
 targeted only for TrueNAS kernel versions and depends on `libc` and
-`bitflags`, with `httparse` the single exception, optional and reached only by
-the `http` feature's request-head tokenizer. It calls the kernel directly --
-glibc does not wrap most of these syscalls - exposing `bitflags`-typed flag
-sets, an `Errno`-based `Result`, and `OwnedFd` / `BorrowedFd` descriptor
-ownership.
+`bitflags`. Three more dependencies are optional. `http` and `ws` use
+`httparse` to read heads, `ws` uses `openssl` for its handshake digest, and
+`uring-fs` uses `truenas_thread` to run a thread as a user. The crate calls the
+kernel directly, since glibc does not wrap most of these syscalls. It exposes
+`bitflags`-typed flag sets, an `Errno`-based `Result`, and `OwnedFd` /
+`BorrowedFd` descriptor ownership.
 
 ## Features
 
@@ -29,7 +30,7 @@ truenas_ros = { version = "0.1", default-features = false, features = ["sync-fs"
 | Feature | Contents |
 |---|---|
 | `sync-fs` | `statx`, `openat2`, `renameat2`; `safe_open`, `atomic_write` / `atomic_replace` (the `sync_fs` umbrella root; the features below through `shutil` are its submodules) |
-| `xattr` | `fgetxattr` / `fsetxattr` / `flistxattr` / `fremovexattr` |
+| `xattr` | `fgetxattr` / `fsetxattr` / `fsetxattr_proc` / `flistxattr` / `fremovexattr` |
 | `mount` | `statmount`, `listmount`, `iter_mount`, `open_tree`, `move_mount`, `mount_setattr`, `fsopen` / `fsconfig` / `fsmount`, `umount2`; higher-level `statmount_path`, `iter_mountinfo`, `umount` |
 | `acl` | NFS4 (`system.nfs4_acl_xdr`) and POSIX1E ACLs - decode / encode / validate + `fgetacl` / `fsetacl` |
 | `fhandle` | `name_to_handle_at` / `open_by_handle_at` (`FileHandle`) |
@@ -82,24 +83,25 @@ metadata in the `trusted.` namespace, where local users cannot read or alter
 it - and a blocking-offload seam that runs a request's opcode-less metadata
 tail as one pool job, delivered back on the reactor thread. A second lane
 (`offload_lookup`) takes jobs that wait on another machine, such as a name
-service lookup, so they never hold a thread the file work needs. On the
-reactor thread it also takes read leases on files (`file_lease`), whose
-breaks, when another opens the file for writing or truncates it, reach a
-handler the server was given, so a server that caches a file for its
-clients learns when anyone else changes it.
+service lookup, so they never hold a thread the file work needs. A third
+(`offload_as`) runs each job as a user, for a call that io_uring has no opcode
+for and the kernel must check, such as `mknodat`. On the reactor thread it also
+takes read leases on files (`file_lease`), whose breaks, when another opens the
+file for writing or truncates it, reach a handler the server was given, so a
+server that caches a file for its clients learns when anyone else changes it.
 
 ### Identity
 
-Every `uring-fs` operation but a write on the write lane, which
-`FsConn::offload_write_owned` explains, carries a `Personality` - a
-kernel-registered credential snapshot stamped into the SQE, under which the
-kernel itself performs the permission check. There is no ambient-identity
-variant. The daemon's own identity is minted explicitly with
-`UringFs::register_self`, and
-acting as an authenticated peer goes through `CredBroker`, a forked process
-that impersonates a user just long enough to snapshot their credentials, so
-the reactor process never changes identity itself. Wrap it in an
-`IdentityCache` to register once per identity rather than once per connection.
+Every `uring-fs` operation carries a `Personality`, except a write on the write
+lane, which `FsConn::offload_write_owned` explains, and a job of
+`FsConn::offload_as`. A personality is a kernel-registered credential snapshot
+stamped into the SQE, under which the kernel itself performs the permission
+check. There is no ambient-identity variant. The daemon's own identity is
+minted explicitly with `UringFs::register_self`, and acting as an authenticated
+peer goes through `CredBroker`, a forked process that impersonates a user just
+long enough to snapshot their credentials, so no thread of the reactor process
+changes identity for a ring op. Wrap it in an `IdentityCache` to register once
+per identity rather than once per connection.
 The broker mints no root personality unless it is spawned with
 `CredBroker::spawn_with_root`, and then only with capabilities inside a root
 limit fixed at spawn, apart from the limit for every other identity.
@@ -113,6 +115,12 @@ let broker = CredBroker::spawn(&[&afs])?;   // main loses CAP_SETUID here
 let creds = broker.handle(0)?;
 let who = creds.register(&AsUser::new(1000, 1000).groups(vec![4, 27]))?;
 ```
+
+A job of `FsConn::offload_as` takes an `AsUser` instead, and its thread runs as
+that user until the job ends. The process needs `CAP_SETUID` and `CAP_SETGID`
+for that, which every spawn of the broker drops but
+`CredBroker::spawn_keeping_setid`. A process that keeps them can take any
+identity itself, so the broker's limits then bind only what the broker mints.
 
 To run several reactors on several threads behind one broker, create their
 rings first (`UringFs::setup_ring`, `net::server::setup_ring`), spawn the broker

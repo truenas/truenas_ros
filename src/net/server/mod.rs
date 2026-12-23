@@ -454,6 +454,10 @@ where
                 floor: cfg.write_offload_floor,
                 ceiling: cfg.write_offload_ceiling,
             });
+            fs.set_caller_bounds(crate::uring_fs::OffloadBounds {
+                floor: cfg.caller_offload_floor,
+                ceiling: cfg.caller_offload_ceiling,
+            });
             if chain_slots > 0 {
                 fs.enable_chains(cfg.pool_size);
             }

@@ -12,6 +12,8 @@
 //!   checks itself and never hands to a request, the reopen [`FsHandle::reopen_proc_as_root`], for an access a server
 //!   has already decided, and the write allowlist of [`PrivilegedXattrs`]. The few calls that are not ring ops, such as
 //!   [`FsHandle::close`], [`FsHandle::fremovexattr`] and the write lane's ([`FsConn::offload_write_owned`]), take none.
+//!   A job of the caller lane ([`FsConn::offload_as`]) takes an [`AsUser`] in its place, and its thread runs as that
+//!   user.
 //! - **Resolution is anchored.** No call takes an absolute path. [`Anchor`] is a long-lived real directory fd; `open`
 //!   resolves a **relative**, multi-component path against it (confine it in-kernel with
 //!   [`ResolveFlag::RESOLVE_BENEATH`](crate::sync_fs::ResolveFlag)), and every subsequent operation is fd-based on the
@@ -94,7 +96,7 @@
 //!
 //! [`UringFs::register_self`] mints the daemon's own identity. To act as an *authenticated peer*, use the
 //! [`CredBroker`] - a tiny forked process that impersonates a user just long enough to snapshot their credentials, so
-//! the reactor process never changes identity itself:
+//! no thread of the reactor process changes identity for a ring op.
 //!
 //! ```no_run
 //! use truenas_ros::uring_fs::{AsUser, UringFs, CredBroker, FsConfig};
@@ -113,6 +115,10 @@
 //! creds.unregister(who)?;
 //! # Ok::<(), truenas_ros::Error>(())
 //! ```
+//!
+//! A blocking call that io_uring has no opcode for, such as `mknodat`, runs as a user through [`FsConn::offload_as`],
+//! on a thread that takes the user's credentials for that one job. It needs a broker spawned with
+//! [`CredBroker::spawn_keeping_setid`].
 //!
 //! Several reactors on several threads still need one broker, forked before any thread exists with every ring already
 //! created. [`UringFs::setup_ring`] (and `net::server::setup_ring` in the net stack) create the ring without the

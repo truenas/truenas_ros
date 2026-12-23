@@ -94,6 +94,14 @@ pub struct ServerConfig {
     /// ring. Default `uring_fs::core::WRITE_CEILING`.
     #[cfg(feature = "uring-fs")]
     pub write_offload_ceiling: usize,
+    /// Warm floor of the caller lane, each ring's pool for jobs that run as a user (`FsConn::offload_as`). Per ring,
+    /// and resident once the lane is first used. Default `uring_fs::core::CALLER_FLOOR`.
+    #[cfg(feature = "uring-fs")]
+    pub caller_offload_floor: usize,
+    /// Ceiling the caller lane grows to when every one of its workers is busy, past which its jobs queue. Per ring.
+    /// Default `uring_fs::core::CALLER_CEILING`.
+    #[cfg(feature = "uring-fs")]
+    pub caller_offload_ceiling: usize,
     /// Chunk size for file-sourced reply bodies (`Response::ReplyFile`), and the size of each buffer in the file-body
     /// ring ([`fs_body_pool`](ServerConfig::fs_body_pool)). A connection has at most two chunks out, so
     /// `pool_size x 2 x fs_body_chunk` is the ceiling when every connection is mid-body. The count is fixed, since on
@@ -330,6 +338,10 @@ impl Default for ServerConfig {
             #[cfg(feature = "uring-fs")]
             write_offload_ceiling: crate::uring_fs::core::WRITE_CEILING,
             #[cfg(feature = "uring-fs")]
+            caller_offload_floor: crate::uring_fs::core::CALLER_FLOOR,
+            #[cfg(feature = "uring-fs")]
+            caller_offload_ceiling: crate::uring_fs::core::CALLER_CEILING,
+            #[cfg(feature = "uring-fs")]
             fs_body_chunk: 256 * 1024,
             #[cfg(feature = "uring-fs")]
             fs_body_pool: true,
@@ -442,6 +454,16 @@ impl ServerConfig {
             return Err(Error::Validation(format!(
                 "write_offload_floor must be in \
                  1..=write_offload_ceiling..={MAX_OFFLOAD_THREADS}"
+            )));
+        }
+        #[cfg(feature = "uring-fs")]
+        if self.caller_offload_floor == 0
+            || self.caller_offload_floor > self.caller_offload_ceiling
+            || self.caller_offload_ceiling > MAX_OFFLOAD_THREADS
+        {
+            return Err(Error::Validation(format!(
+                "caller_offload_floor must be in \
+                 1..=caller_offload_ceiling..={MAX_OFFLOAD_THREADS}"
             )));
         }
         // A chunk sizes one of two per-connection body buffers, and a read's result rides a CQE's i32 - bound both ends
@@ -659,10 +681,16 @@ mod tests {
                 write_offload_ceiling: ceiling,
                 ..ServerConfig::default()
             };
+            let caller = ServerConfig {
+                caller_offload_floor: floor,
+                caller_offload_ceiling: ceiling,
+                ..ServerConfig::default()
+            };
             let knobs = [
                 (file, "fs_offload_floor"),
                 (lookup, "lookup_offload_floor"),
                 (write, "write_offload_floor"),
+                (caller, "caller_offload_floor"),
             ];
             for (cfg, knob) in knobs {
                 let e = cfg.validate(&a).unwrap_err().to_string();
@@ -697,16 +725,18 @@ mod tests {
         }
     }
 
-    /// A server's write lane takes its bounds from the config.
+    /// A server's write lane and its caller lane each take their own bounds from the config.
     #[cfg(all(feature = "uring-fs", not(loom)))]
     #[test]
-    fn a_servers_write_lane_takes_its_bounds_from_the_config() {
+    fn a_servers_lanes_take_their_bounds_from_the_config() {
         use crate::net::core::protocol::{Endian, PrefixWidth};
         use crate::net::server::{Server, length_prefixed};
         let cfg = ServerConfig {
             fs_ops: 16,
             write_offload_floor: 2,
             write_offload_ceiling: 3,
+            caller_offload_floor: 4,
+            caller_offload_ceiling: 5,
             ..ServerConfig::default()
         };
         let proto = length_prefixed(PrefixWidth::U32, Endian::Big, false, |_h, _b, _p| None);
@@ -720,6 +750,10 @@ mod tests {
         assert_eq!(
             fs.write_bounds(),
             crate::uring_fs::OffloadBounds { floor: 2, ceiling: 3 }
+        );
+        assert_eq!(
+            fs.caller_bounds(),
+            crate::uring_fs::OffloadBounds { floor: 4, ceiling: 5 }
         );
     }
 

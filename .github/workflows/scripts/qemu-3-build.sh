@@ -9,7 +9,7 @@
 # kmod debs (truenas/zfs) are consumed from the rolling <TRAIN>-nightly
 # GitHub releases; the OpenZFS modules are prebuilt against that kernel, so
 # the VM must reboot into it (qemu-3.5-restart.sh) before the tests can load
-# zfs.ko.  truenas_ros itself is pure Rust (libc + bitflags) and needs no
+# zfs.ko.  truenas_ros itself is Rust with no C of its own and needs no
 # ZFS headers to build, so it is compiled in the test step (as root, which
 # the ZFS/privileged cases require) after the reboot.
 ######################################################################
@@ -56,10 +56,10 @@ sudo apt-get update
 #    toolchain transitively — its rustc Depends on gcc, libc-dev and binutils —
 #    but rustup depends on none of that, so name it here.
 #  - fetch + verify the releases: curl, jq, ca-certificates.
-#  - link the kTLS test: pkg-config, libssl-dev. The library is still just
-#    libc + bitflags, but the test profile pulls openssl to put a real TLS
-#    peer opposite the kernel-TLS transport, and openssl-sys locates the
-#    system OpenSSL through pkg-config. Both used to arrive as OpenZFS
+#  - link the `ws` codec and the kTLS test: pkg-config, libssl-dev. The codec
+#    takes its handshake digest from openssl, and the test profile pulls it to
+#    put a real TLS peer opposite the kernel-TLS transport. openssl-sys locates
+#    the system OpenSSL through pkg-config. Both used to arrive as OpenZFS
 #    build dependencies, which is why they outlived the source build here.
 # No ZFS dev packages are needed: the OpenZFS debs below bring the zpool/zfs
 # userland the tests drive.

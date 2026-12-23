@@ -1,6 +1,6 @@
 use std::os::fd::AsFd;
 use truenas_ros::errno::Errno;
-use truenas_ros::sync_fs::xattr::{XattrFlags, fgetxattr, flistxattr, fsetxattr};
+use truenas_ros::sync_fs::xattr::{XattrFlags, fgetxattr, flistxattr, fsetxattr, fsetxattr_proc};
 
 #[test]
 fn set_get_list_roundtrip() {
@@ -36,6 +36,35 @@ fn set_get_list_roundtrip() {
         }
         Err(e) => panic!("fsetxattr failed unexpectedly: {e}"),
     }
+}
+
+/// A file held `O_PATH`, which `fsetxattr` refuses, is set through `/proc`, and the flags reach the kernel, so a second
+/// set that must make the attribute is refused.
+#[test]
+fn a_file_held_o_path_is_set_through_proc() {
+    use std::os::unix::fs::OpenOptionsExt;
+    let dir = truenas_ros::tempdir().unwrap();
+    let path = dir.path().join("file");
+    std::fs::write(&path, b"data").unwrap();
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH)
+        .open(&path)
+        .unwrap();
+    let name = "user.truenas_ros_proc";
+    match fsetxattr_proc(&held, name, b"value", XattrFlags::XATTR_CREATE) {
+        Err(Errno::EOPNOTSUPP) => {
+            super::xattr_probe::refusal_is_allowed("fsetxattr_proc(user.truenas_ros_proc)", Errno::EOPNOTSUPP);
+            return;
+        }
+        set => assert_eq!(set, Ok(())),
+    }
+    assert_eq!(
+        fsetxattr_proc(&held, name, b"other", XattrFlags::XATTR_CREATE),
+        Err(Errno::EEXIST)
+    );
+    let file = std::fs::File::open(&path).unwrap();
+    assert_eq!(fgetxattr(&file, name).unwrap(), b"value");
 }
 
 /// A name list larger than the initial buffer has to come back whole.
