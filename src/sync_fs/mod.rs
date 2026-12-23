@@ -1,10 +1,10 @@
 //! Blocking (synchronous) filesystem bindings - the `sync_fs` umbrella.
 //!
-//! The umbrella root is the base syscall layer (feature `sync-fs`): [`statx`], [`openat2`], [`mkdirat`], [`unlinkat`],
-//! [`fchown`], [`renameat2`], [`safe_open`], atomic writes, whole-directory name reads ([`dir`]), and the shared flag
-//! types ([`AtFlags`], [`OFlag`], [`Mode`]). Each sibling subsystem is a named submodule behind its own feature:
-//! [`xattr`], [`acl`] (NFS4/POSIX1E), [`fhandle`], [`iter`] (feature `fsiter`), and [`shutil`]. Mount topology and
-//! idmapped-mount support live in [`crate::mount`], and the io_uring counterpart is `crate::uring_fs` (feature
+//! The umbrella root is the base syscall layer (feature `sync-fs`): [`statx`], [`openat2`], [`mkdirat`], [`mknodat`],
+//! [`unlinkat`], [`fchown`], [`renameat2`], [`safe_open`], atomic writes, whole-directory name reads ([`dir`]), and the
+//! shared flag types ([`AtFlags`], [`OFlag`], [`Mode`]). Each sibling subsystem is a named submodule behind its own
+//! feature: [`xattr`], [`acl`] (NFS4/POSIX1E), [`fhandle`], [`iter`] (feature `fsiter`), and [`shutil`]. Mount topology
+//! and idmapped-mount support live in [`crate::mount`], and the io_uring counterpart is `crate::uring_fs` (feature
 //! `uring-fs`).
 
 #[cfg(feature = "sync-fs")]
@@ -17,6 +17,8 @@ pub mod dir;
 mod linkat;
 #[cfg(feature = "sync-fs")]
 mod mkdirat;
+#[cfg(feature = "sync-fs")]
+mod mknodat;
 #[cfg(feature = "sync-fs")]
 pub(crate) mod openat2;
 #[cfg(feature = "sync-fs")]
@@ -57,6 +59,8 @@ pub use chown::fchown;
 pub use linkat::linkat;
 #[cfg(feature = "sync-fs")]
 pub use mkdirat::mkdirat;
+#[cfg(feature = "sync-fs")]
+pub use mknodat::{NodeKind, mknodat};
 #[cfg(feature = "sync-fs")]
 pub use openat2::{OpenHow, ResolveFlag, openat2};
 #[cfg(feature = "sync-fs")]
