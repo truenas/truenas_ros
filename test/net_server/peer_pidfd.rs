@@ -33,10 +33,11 @@ fn peerpidfd_unsupported(e: &Error) -> bool {
     unsupported
 }
 
-/// Held by each test whose peers are this process, since one of them counts the pidfds of this process.
-fn own_peers() -> MutexGuard<'static, ()> {
-    static OWN_PEERS: Mutex<()> = Mutex::new(());
-    OWN_PEERS.lock().unwrap_or_else(PoisonError::into_inner)
+/// Held by each test while it builds and runs a server, since one test counts the pidfds of this process. A server
+/// holds one while it probes the kernel, and one for each peer of this process whose fetch is under way.
+fn serving_alone() -> MutexGuard<'static, ()> {
+    static SERVING: Mutex<()> = Mutex::new(());
+    SERVING.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// How many pidfds of this process are open in this process (`pidfd_show_fdinfo` in `fs/pidfs.c`).
@@ -165,7 +166,7 @@ fn assert_own_cgroup(read: Result<u64, Errno>) {
 /// them, in the cgroup whose directory has the id for its inode number, and under the number of a pidfd of it.
 #[test]
 fn a_peer_of_this_process_runs_where_the_server_runs() {
-    let _own = own_peers();
+    let _alone = serving_alone();
     let served = serve(fetching(true, PeerProcessMask::all()), queued, |stream| {
         framed_roundtrips(stream, &[b"beside"]).unwrap()
     });
@@ -209,7 +210,7 @@ fn a_peer_of_this_process_runs_where_the_server_runs() {
 /// the process by its number and marks its namespaces as the server's, which the first read did not ask for.
 #[test]
 fn a_field_is_read_where_its_mask_asks_for_it() {
-    let _own = own_peers();
+    let _alone = serving_alone();
     let asked = PeerProcessMask::ID | PeerProcessMask::CGROUP | PeerProcessMask::MNT_NS;
     let served = serve(fetching(false, asked), queued, |stream| {
         framed_roundtrips(stream, &[b"asked"]).unwrap()
@@ -259,7 +260,7 @@ fn a_field_is_read_where_its_mask_asks_for_it() {
 #[test]
 fn a_burst_holds_a_bounded_number_of_pidfds() {
     const PEERS: usize = 80;
-    let _own = own_peers();
+    let _alone = serving_alone();
     let served = serve(
         fetching(false, PeerProcessMask::USER_NS),
         |path| (0..PEERS).map(|_| queued(path)).collect::<Vec<_>>(),
@@ -324,7 +325,7 @@ fn connect_raw(socket: RawFd, addr: &libc::sockaddr_un) -> bool {
 ///
 /// # Safety
 ///
-/// The child must make system calls alone before it `_exit`s.
+/// The child must call only what is async-signal-safe before it `_exit`s.
 unsafe fn fork_raw(flags: libc::c_int) -> libc::pid_t {
     // SAFETY: clone_args is plain data; zeroed asks for a child that shares nothing.
     let mut args: libc::clone_args = unsafe { std::mem::zeroed() };
@@ -358,6 +359,7 @@ fn wait_for(pid: libc::pid_t) -> libc::c_int {
 /// gives the number of the process, which finds no process again (`pidfs_ino_get_pid`).
 #[test]
 fn a_peer_whose_process_exited_is_served_and_reads_as_gone() {
+    let _alone = serving_alone();
     let asked = PeerProcessMask::ID | PeerProcessMask::CGROUP | PeerProcessMask::USER_NS | PeerProcessMask::PID_NS;
     let served = serve(
         fetching(true, asked),
@@ -415,53 +417,61 @@ const REPORTED: [&std::ffi::CStr; 5] = [
     c"/proc/self/ns/time_for_children",
 ];
 
-/// What that child does, which is system calls alone. It keeps its socket alone of the descriptors that it was made
-/// with. It takes a PID namespace and a time namespace for the children that it makes, and makes one, since `/proc`
-/// shows a PID namespace for children once it holds a process (`pidns_for_children_get` in
-/// `kernel/pid_namespace.c`). It sends the inode numbers that `/proc` gives the namespaces in `REPORTED` as one frame
-/// and waits for the reply, which follows the body handler, so that the server reads it while it lives. Returns 0, or
-/// the number of the step that failed.
+/// The length of that child's report, which is the `errno` of its `unshare(2)` or 0 and then the inode number of each
+/// namespace in `REPORTED`, in eight bytes each.
+const REPORT: usize = 8 * (1 + REPORTED.len());
+
+/// What that child does, which is system calls and a read of `errno` alone. It keeps its socket alone of the
+/// descriptors that it was made with. It asks for a PID namespace and a time namespace for the children that it
+/// makes. Where it gets them it makes a child, since `/proc` shows a PID namespace for children once it holds a
+/// process (`pidns_for_children_get` in `kernel/pid_namespace.c`). It sends its report as one frame and waits for the
+/// reply, which follows the body handler, so that the server reads it while it lives. Returns 0, or the number of the
+/// step that failed.
 fn report_own_namespaces(socket: RawFd, addr: &libc::sockaddr_un) -> i32 {
     if !keep_only(socket) {
         return 1;
     }
     // SAFETY: unshare takes flags alone.
-    if unsafe { libc::unshare(libc::CLONE_NEWPID | libc::CLONE_NEWTIME) } != 0 {
-        return 2;
-    }
-    // SAFETY: the child only waits for the signal that ends it.
-    let child = unsafe { fork_raw(0) };
-    if child < 0 {
-        return 3;
-    }
-    if child == 0 {
-        loop {
-            // SAFETY: pause touches no memory.
-            unsafe { libc::pause() };
+    let refused = match unsafe { libc::unshare(libc::CLONE_NEWPID | libc::CLONE_NEWTIME) } {
+        0 => 0,
+        _ => Errno::last_raw(),
+    };
+    if refused == 0 {
+        // SAFETY: the child only waits for the signal that ends it.
+        let child = unsafe { fork_raw(0) };
+        if child < 0 {
+            return 2;
+        }
+        if child == 0 {
+            loop {
+                // SAFETY: pause touches no memory.
+                unsafe { libc::pause() };
+            }
         }
     }
-    let mut frame = [0u8; 4 + 8 * REPORTED.len()];
-    frame[..4].copy_from_slice(&(8 * REPORTED.len() as u32).to_be_bytes());
+    let mut frame = [0u8; 4 + REPORT];
+    frame[..4].copy_from_slice(&(REPORT as u32).to_be_bytes());
+    frame[4..12].copy_from_slice(&(refused as u64).to_be_bytes());
     for (at, link) in REPORTED.iter().enumerate() {
         // SAFETY: stat is plain data; zeroed is a valid initial value.
         let mut stat: libc::stat = unsafe { std::mem::zeroed() };
         // SAFETY: a NUL-ended path and storage for one `stat`.
         if unsafe { libc::stat(link.as_ptr(), &mut stat) } != 0 {
-            return 4;
+            return 3;
         }
-        frame[4 + 8 * at..][..8].copy_from_slice(&stat.st_ino.to_be_bytes());
+        frame[12 + 8 * at..][..8].copy_from_slice(&stat.st_ino.to_be_bytes());
     }
     if !connect_raw(socket, addr) {
-        return 5;
+        return 4;
     }
     // SAFETY: the call reads the whole of `frame`.
     if unsafe { libc::write(socket, frame.as_ptr().cast(), frame.len()) } != frame.len() as isize {
-        return 6;
+        return 5;
     }
-    let mut reply = [0u8; 4 + 8 * REPORTED.len()];
+    let mut reply = [0u8; 4 + REPORT];
     // SAFETY: the call writes no more than the whole of `reply`.
     if unsafe { libc::read(socket, reply.as_mut_ptr().cast(), reply.len()) } <= 0 {
-        return 7;
+        return 6;
     }
     0
 }
@@ -470,8 +480,14 @@ fn report_own_namespaces(socket: RawFd, addr: &libc::sockaddr_un) -> i32 {
 /// namespaces alone tell it apart. The server reads them under the numbers that the peer reads of itself in `/proc`,
 /// at accept and again while the peer lives. The namespaces that the peer took for its children read apart from its
 /// own, and its time namespace reads as the server's.
+///
+/// `unshare(2)` answers `EPERM` to a peer without `CAP_SYS_ADMIN` in its user namespace (`unshare_nsproxy_namespaces`
+/// in `kernel/nsproxy.c`), which a security module can keep from a process in a user namespace that an unprivileged
+/// process made. Such a peer takes no namespace for its children, and theirs read as its own. The test fails there
+/// under `TRUENAS_ROS_REQUIRE_ROOT`, which says that a root run must reach the namespaces for children.
 #[test]
 fn a_peer_in_namespaces_of_its_own_is_told_from_one_beside_the_server() {
+    let _alone = serving_alone();
     let asked = PeerProcessMask::ID
         | PeerProcessMask::USER_NS
         | PeerProcessMask::PID_NS
@@ -482,7 +498,7 @@ fn a_peer_in_namespaces_of_its_own_is_told_from_one_beside_the_server() {
         fetching(true, asked),
         |path| {
             let (socket, addr) = unconnected(path);
-            // SAFETY: the child makes system calls alone before it `_exit`s.
+            // SAFETY: the child makes system calls and reads `errno` alone, which are async-signal-safe.
             let pid = unsafe { fork_raw(libc::CLONE_NEWUSER | libc::CLONE_NEWPID) };
             if pid < 0 {
                 return Err(io::Error::last_os_error());
@@ -518,19 +534,38 @@ fn a_peer_in_namespaces_of_its_own_is_told_from_one_beside_the_server() {
     let [seen] = &seen[..] else {
         panic!("the server saw {seen:?} of one request");
     };
-    let [user, pid, pid_for_children, time, time_for_children] =
+    assert_eq!(seen.request.len(), REPORT, "the peer's report");
+    let [refused, user, pid, pid_for_children, time, time_for_children] =
         std::array::from_fn(|at| u64::from_be_bytes(seen.request[8 * at..][..8].try_into().unwrap()));
+    let took = match refused as i32 {
+        0 => true,
+        libc::EPERM => {
+            let why = "unshare gave the peer no namespace for its children: EPERM";
+            assert!(
+                std::env::var_os("TRUENAS_ROS_REQUIRE_ROOT").is_none(),
+                "TRUENAS_ROS_REQUIRE_ROOT set but {why}"
+            );
+            eprintln!("SKIP the namespaces that a peer takes for its children, since {why}");
+            false
+        }
+        errno => panic!("the peer's unshare failed: {}", Errno::from_raw(errno)),
+    };
     assert_ne!(user, own_ns("user"), "the peer has a user namespace of its own");
     assert_ne!(pid, own_ns("pid"), "the peer has a PID namespace of its own");
-    assert_ne!(
-        pid_for_children, pid,
-        "the peer's children have a PID namespace of their own"
-    );
     assert_eq!(time, own_ns("time"), "the peer keeps the server's time namespace");
-    assert_ne!(
-        time_for_children, time,
-        "the peer's children have a time namespace of their own"
-    );
+    if took {
+        assert_ne!(
+            pid_for_children, pid,
+            "the peer's children have a PID namespace of their own"
+        );
+        assert_ne!(
+            time_for_children, time,
+            "the peer's children have a time namespace of their own"
+        );
+    } else {
+        assert_eq!(pid_for_children, pid, "the peer's children have its PID namespace");
+        assert_eq!(time_for_children, time, "the peer's children have its time namespace");
+    }
     let other = |inode| Ok::<_, Errno>(PeerNamespace { inode, own: false });
     let process = seen
         .process
@@ -541,7 +576,11 @@ fn a_peer_in_namespaces_of_its_own_is_told_from_one_beside_the_server() {
     assert_eq!(process.pid_for_children_ns(), other(pid_for_children));
     let own = PeerNamespace { inode: time, own: true };
     assert_eq!(process.time_ns(), Ok(own));
-    assert_eq!(process.time_for_children_ns(), other(time_for_children));
+    let for_children = PeerNamespace {
+        inode: time_for_children,
+        own: !took,
+    };
+    assert_eq!(process.time_for_children_ns(), Ok(for_children));
     let again = seen.again.as_ref().expect("a process to read again");
     let again = again.as_ref().expect("a process that lives is read again");
     assert_eq!(again.id(), process.id());
@@ -587,6 +626,7 @@ fn a_refused_fetch_sheds_its_connection() {
         assert!(status.success(), "the child failed: {status}");
         return;
     }
+    let _alone = serving_alone();
     let open = nofile();
     let served = serve(
         fetching(true, PeerProcessMask::USER_NS),
