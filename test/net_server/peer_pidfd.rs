@@ -16,6 +16,9 @@ struct Seen {
     process: Option<PeerProcess>,
     /// What the body handler read of the process again, of the fields in `AGAIN`.
     again: Option<Result<PeerProcess, Errno>>,
+    /// The inode numbers that `/proc` gave this process for the namespaces in `IN_PROC` of the peer's process while
+    /// the body handler ran, where `unix_peercred` gave its pid.
+    in_proc: Option<[io::Result<u64>; 5]>,
     /// The pidfds of this process that were open in this process while the accept handler ran.
     own_pidfds: usize,
     request: Vec<u8>,
@@ -53,6 +56,15 @@ fn own_pidfds() -> usize {
 /// The inode number of a namespace of this process.
 fn own_ns(kind: &str) -> u64 {
     std::fs::metadata(format!("/proc/self/ns/{kind}")).unwrap().ino()
+}
+
+/// The namespaces that the body handler of `serve` reads of each peer's process in `/proc`, as `/proc` names them.
+const IN_PROC: [&str; 5] = ["user", "pid", "pid_for_children", "time", "time_for_children"];
+
+/// The inode number of a namespace of the process `pid`, which `/proc` gives to a process that may read `pid`
+/// (`proc_ns_get_link` in `fs/proc/namespaces.c`).
+fn ns_of(pid: libc::pid_t, kind: &str) -> io::Result<u64> {
+    Ok(std::fs::metadata(format!("/proc/{pid}/ns/{kind}"))?.ino())
 }
 
 /// The number that pidfs gives `pid`, which is the inode number of a pidfd of it on a 64-bit kernel (`pidfs_add_pid` in
@@ -120,6 +132,7 @@ where
                     cred: *cred,
                     process: process.as_deref().cloned(),
                     again: process.as_deref().map(|process| process.reread(AGAIN)),
+                    in_proc: cred.map(|cred| IN_PROC.map(|kind| ns_of(cred.pid, kind))),
                     own_pidfds: *state,
                     request: body.to_vec(),
                 });
@@ -407,29 +420,47 @@ fn a_peer_whose_process_exited_is_served_and_reads_as_gone() {
     assert_eq!(again.as_ref().err(), Some(&Errno::ESTALE));
 }
 
-/// The namespaces whose numbers the child of `a_peer_in_namespaces_of_its_own_is_told_from_one_beside_the_server`
-/// reports, as `/proc` names them.
-const REPORTED: [&std::ffi::CStr; 5] = [
-    c"/proc/self/ns/user",
-    c"/proc/self/ns/pid",
-    c"/proc/self/ns/pid_for_children",
-    c"/proc/self/ns/time",
-    c"/proc/self/ns/time_for_children",
-];
+/// The length of the request of the child of `a_peer_in_namespaces_of_its_own_is_told_from_one_beside_the_server`,
+/// which is the `errno` of its `unshare(2)` or 0 in eight bytes.
+const UNSHARED: usize = 8;
 
-/// The length of that child's report, which is the `errno` of its `unshare(2)` or 0 and then the inode number of each
-/// namespace in `REPORTED`, in eight bytes each.
-const REPORT: usize = 8 * (1 + REPORTED.len());
+/// Set in the exit status of that child where its request was sent and its reply is what failed. The other seven bits
+/// hold the `errno` of the step that failed, which is 0 where the server closed the connection.
+const NO_REPLY: i32 = 0x80;
+
+/// The `errno` of a system call of that child that just failed, as its exit status holds it.
+fn failed() -> i32 {
+    match Errno::last_raw() {
+        errno @ 1..NO_REPLY => errno,
+        _ => libc::EIO,
+    }
+}
+
+/// Whether `errno` is how the kernel refuses a process what it may not do.
+fn refusal(errno: i32) -> bool {
+    matches!(errno, libc::EPERM | libc::EACCES)
+}
+
+/// Says what that test leaves out and why. It fails instead under `TRUENAS_ROS_REQUIRE_ROOT`, which says that a root
+/// run must reach all of the test.
+#[track_caller]
+fn left_out(what: &str, why: &str) {
+    assert!(
+        std::env::var_os("TRUENAS_ROS_REQUIRE_ROOT").is_none(),
+        "TRUENAS_ROS_REQUIRE_ROOT set but {why}"
+    );
+    eprintln!("SKIP {what}, since {why}");
+}
 
 /// What that child does, which is system calls and a read of `errno` alone. It keeps its socket alone of the
 /// descriptors that it was made with. It asks for a PID namespace and a time namespace for the children that it
 /// makes. Where it gets them it makes a child, since `/proc` shows a PID namespace for children once it holds a
-/// process (`pidns_for_children_get` in `kernel/pid_namespace.c`). It sends its report as one frame and waits for the
-/// reply, which follows the body handler, so that the server reads it while it lives. Returns 0, or the number of the
-/// step that failed.
-fn report_own_namespaces(socket: RawFd, addr: &libc::sockaddr_un) -> i32 {
+/// process (`pidns_for_children_get` in `kernel/pid_namespace.c`). It sends what `unshare(2)` answered as one frame
+/// and waits for the reply, which follows the body handler, so that the server reads it while it lives. Returns its
+/// exit status.
+fn peer_in_own_namespaces(socket: RawFd, addr: &libc::sockaddr_un) -> i32 {
     if !keep_only(socket) {
-        return 1;
+        return failed();
     }
     // SAFETY: unshare takes flags alone.
     let refused = match unsafe { libc::unshare(libc::CLONE_NEWPID | libc::CLONE_NEWTIME) } {
@@ -440,7 +471,7 @@ fn report_own_namespaces(socket: RawFd, addr: &libc::sockaddr_un) -> i32 {
         // SAFETY: the child only waits for the signal that ends it.
         let child = unsafe { fork_raw(0) };
         if child < 0 {
-            return 2;
+            return failed();
         }
         if child == 0 {
             loop {
@@ -449,42 +480,43 @@ fn report_own_namespaces(socket: RawFd, addr: &libc::sockaddr_un) -> i32 {
             }
         }
     }
-    let mut frame = [0u8; 4 + REPORT];
-    frame[..4].copy_from_slice(&(REPORT as u32).to_be_bytes());
-    frame[4..12].copy_from_slice(&(refused as u64).to_be_bytes());
-    for (at, link) in REPORTED.iter().enumerate() {
-        // SAFETY: stat is plain data; zeroed is a valid initial value.
-        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
-        // SAFETY: a NUL-ended path and storage for one `stat`.
-        if unsafe { libc::stat(link.as_ptr(), &mut stat) } != 0 {
-            return 3;
-        }
-        frame[12 + 8 * at..][..8].copy_from_slice(&stat.st_ino.to_be_bytes());
-    }
+    let mut frame = [0u8; 4 + UNSHARED];
+    frame[..4].copy_from_slice(&(UNSHARED as u32).to_be_bytes());
+    frame[4..].copy_from_slice(&(refused as u64).to_be_bytes());
     if !connect_raw(socket, addr) {
-        return 4;
+        return failed();
     }
     // SAFETY: the call reads the whole of `frame`.
-    if unsafe { libc::write(socket, frame.as_ptr().cast(), frame.len()) } != frame.len() as isize {
-        return 5;
+    let sent = unsafe { libc::write(socket, frame.as_ptr().cast(), frame.len()) };
+    if sent < 0 {
+        return failed();
     }
-    let mut reply = [0u8; 4 + REPORT];
+    if sent != frame.len() as isize {
+        return libc::EIO;
+    }
+    let mut reply = [0u8; 4 + UNSHARED];
     // SAFETY: the call writes no more than the whole of `reply`.
-    if unsafe { libc::read(socket, reply.as_mut_ptr().cast(), reply.len()) } <= 0 {
-        return 6;
+    match unsafe { libc::read(socket, reply.as_mut_ptr().cast(), reply.len()) } {
+        0 => NO_REPLY,
+        read if read < 0 => NO_REPLY | failed(),
+        _ => 0,
     }
-    0
 }
 
 /// A peer in a user namespace and a PID namespace of its own has the credentials of a peer beside the server, and its
-/// namespaces alone tell it apart. The server reads them under the numbers that the peer reads of itself in `/proc`,
+/// namespaces alone tell it apart. The server reads them under the numbers that `/proc` gives this process for them,
 /// at accept and again while the peer lives. The namespaces that the peer took for its children read apart from its
 /// own, and its time namespace reads as the server's.
 ///
-/// `unshare(2)` answers `EPERM` to a peer without `CAP_SYS_ADMIN` in its user namespace (`unshare_nsproxy_namespaces`
-/// in `kernel/nsproxy.c`), which a security module can keep from a process in a user namespace that an unprivileged
-/// process made. Such a peer takes no namespace for its children, and theirs read as its own. The test fails there
-/// under `TRUENAS_ROS_REQUIRE_ROOT`, which says that a root run must reach the namespaces for children.
+/// A security module can confine a process in a user namespace that an unprivileged process made. `unshare(2)` then
+/// answers `EPERM` to the peer, which is without `CAP_SYS_ADMIN` in its user namespace (`unshare_nsproxy_namespaces`
+/// in `kernel/nsproxy.c`). Such a peer takes no namespace for its children, and theirs read as its own. AppArmor also
+/// answers `EACCES` to a confined peer's `stat(2)` that ends on a namespace file, unless its profile attaches
+/// disconnected paths (`d_namespace_path` in `security/apparmor/path.c`). The peer reads no namespace of its own for
+/// that reason. This process reads them in `/proc` instead, which the kernel lets it do wherever it lets the server
+/// read them through a pidfd (`proc_ns_get_link` in `fs/proc/namespaces.c` and `pidfd_ioctl` in `fs/pidfs.c`).
+///
+/// The test leaves out what the peer or this process is refused, and fails instead under `TRUENAS_ROS_REQUIRE_ROOT`.
 #[test]
 fn a_peer_in_namespaces_of_its_own_is_told_from_one_beside_the_server() {
     let _alone = serving_alone();
@@ -504,9 +536,9 @@ fn a_peer_in_namespaces_of_its_own_is_told_from_one_beside_the_server() {
                 return Err(io::Error::last_os_error());
             }
             if pid == 0 {
-                let failed = report_own_namespaces(socket.as_raw_fd(), &addr);
-                // SAFETY: async-signal-safe exit with the failed step as the status.
-                unsafe { libc::_exit(failed) };
+                let status = peer_in_own_namespaces(socket.as_raw_fd(), &addr);
+                // SAFETY: async-signal-safe exit.
+                unsafe { libc::_exit(status) };
             }
             Ok(pid)
         },
@@ -515,41 +547,53 @@ fn a_peer_in_namespaces_of_its_own_is_told_from_one_beside_the_server() {
     let Some((seen, _, status)) = served else {
         return;
     };
+    let whole = "the peer in namespaces of its own";
     let status = match status {
         Ok(status) => status,
-        Err(e) => {
-            let why = format!("clone3 made no user and PID namespace: {e}");
-            assert!(
-                std::env::var_os("TRUENAS_ROS_REQUIRE_ROOT").is_none(),
-                "TRUENAS_ROS_REQUIRE_ROOT set but {why}"
-            );
-            eprintln!("SKIP the peer in namespaces of its own, since {why}");
-            return;
-        }
+        Err(e) => return left_out(whole, &format!("clone3 made no user and PID namespace: {e}")),
     };
-    assert!(
-        libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
-        "the peer failed ({status:#x})"
-    );
+    assert!(libc::WIFEXITED(status), "the peer was ended ({status:#x})");
+    let status = libc::WEXITSTATUS(status);
+    if status != 0 {
+        let errno = status & !NO_REPLY;
+        let why = match (status & NO_REPLY != 0, errno) {
+            (false, _) => format!("the peer failed before it sent its request: {}", Errno::from_raw(errno)),
+            (true, 0) => "the server closed the peer's connection with no reply".to_owned(),
+            (true, _) => format!("the peer read no reply: {}", Errno::from_raw(errno)),
+        };
+        assert!(refusal(errno), "{why}");
+        return left_out(whole, &why);
+    }
     let [seen] = &seen[..] else {
         panic!("the server saw {seen:?} of one request");
     };
-    assert_eq!(seen.request.len(), REPORT, "the peer's report");
-    let [refused, user, pid, pid_for_children, time, time_for_children] =
-        std::array::from_fn(|at| u64::from_be_bytes(seen.request[8 * at..][..8].try_into().unwrap()));
-    let took = match refused as i32 {
-        0 => true,
-        libc::EPERM => {
-            let why = "unshare gave the peer no namespace for its children: EPERM";
-            assert!(
-                std::env::var_os("TRUENAS_ROS_REQUIRE_ROOT").is_none(),
-                "TRUENAS_ROS_REQUIRE_ROOT set but {why}"
-            );
-            eprintln!("SKIP the namespaces that a peer takes for its children, since {why}");
-            false
-        }
-        errno => panic!("the peer's unshare failed: {}", Errno::from_raw(errno)),
+    let Ok(refused) = <[u8; UNSHARED]>::try_from(&seen.request[..]) else {
+        panic!("the peer's request was {:?}", seen.request);
     };
+    let refused = u64::from_be_bytes(refused) as i32;
+    let in_proc = seen.in_proc.as_ref().expect("unix_peercred gives every peer's pid");
+    let mut numbers = [0; 5];
+    for ((number, read), kind) in numbers.iter_mut().zip(in_proc).zip(IN_PROC) {
+        *number = match read {
+            Ok(inode) => *inode,
+            Err(e) if e.raw_os_error().is_some_and(refusal) => {
+                return left_out(
+                    whole,
+                    &format!("this process may not read the peer's {kind} namespace: {e}"),
+                );
+            }
+            Err(e) => panic!("/proc gave no {kind} namespace of the peer: {e}"),
+        };
+    }
+    let [user, pid, pid_for_children, time, time_for_children] = numbers;
+    let took = refused == 0;
+    if !took {
+        let why = format!(
+            "unshare gave the peer no namespace for its children: {}",
+            Errno::from_raw(refused)
+        );
+        left_out("the namespaces that a peer takes for its children", &why);
+    }
     assert_ne!(user, own_ns("user"), "the peer has a user namespace of its own");
     assert_ne!(pid, own_ns("pid"), "the peer has a PID namespace of its own");
     assert_eq!(time, own_ns("time"), "the peer keeps the server's time namespace");
