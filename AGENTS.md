@@ -126,6 +126,17 @@ reasoning lives.
   (`TAG_POSTED`).
 - A connection moves to another ring before its peer fetch and its accept
   handler run.
+- A peer's pidfd is read and closed before the accept handler runs, and a ring
+  has at most `PIDFD_FETCHES` of them in flight, because each is a descriptor
+  of the process where the socket is a direct one.
+- A pidfd fetch that the kernel refuses sheds its connection. One whose
+  process has been reaped delivers it with `ESRCH` in its cgroup and its
+  namespaces (`PeerProcess`).
+- A peer's process is read again by the number that pidfs gives it and not
+  through a kept pidfd, which would be a descriptor for each connection
+  (`PeerProcess::reread`).
+- `ENODATA` stands for a field of a peer's process that the server did not ask
+  for (`PeerProcess`).
 - Only a hand-off send that worked closes the sender's slot.
 - `WorkerPool::drop` waits one total deadline and then detaches
   (`ShutdownClock`).

@@ -779,7 +779,7 @@ fn unix_personality_peercred() {
     };
     let proto = Protocol {
         accept: |inc: Incoming<'_>| match inc.peer {
-            ClientAddr::Unix { cred: Some(c) } => Some(*c),
+            ClientAddr::Unix { cred: Some(c), .. } => Some(*c),
             _ => None,
         },
         header: length_prefix_header::<PeerCred>(PrefixWidth::U32, Endian::Big, false),

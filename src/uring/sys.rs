@@ -158,21 +158,6 @@ impl KernelTimespec {
     }
 }
 
-#[cfg(test)]
-mod relative_tests {
-    use super::KernelTimespec;
-    use std::time::Duration;
-
-    #[test]
-    fn a_relative_timespec_clamps_what_cannot_fit() {
-        let never = KernelTimespec::relative(Duration::new(u64::MAX, 999_999_999));
-        assert_eq!(never.tv_sec, i64::MAX, "`tv_sec` did not clamp");
-        assert_eq!(never.tv_nsec, 999_999_999);
-        let ordinary = KernelTimespec::relative(Duration::from_millis(1500));
-        assert_eq!((ordinary.tv_sec, ordinary.tv_nsec), (1, 500_000_000));
-    }
-}
-
 /// `struct io_uring_getevents_arg`, the [`IORING_ENTER_EXT_ARG`] argument. Only `ts` is used: the address of a relative
 /// [`KernelTimespec`]. The kernel copies both at entry, so they need only outlive the call.
 #[repr(C)]
@@ -759,5 +744,20 @@ mod tests {
         assert_eq!(&c.user_data as *const _ as usize - base, 0);
         assert_eq!(&c.res as *const _ as usize - base, 8);
         assert_eq!(&c.flags as *const _ as usize - base, 12);
+    }
+}
+
+#[cfg(test)]
+mod relative_tests {
+    use super::KernelTimespec;
+    use std::time::Duration;
+
+    #[test]
+    fn a_relative_timespec_clamps_what_cannot_fit() {
+        let never = KernelTimespec::relative(Duration::new(u64::MAX, 999_999_999));
+        assert_eq!(never.tv_sec, i64::MAX, "`tv_sec` did not clamp");
+        assert_eq!(never.tv_nsec, 999_999_999);
+        let ordinary = KernelTimespec::relative(Duration::from_millis(1500));
+        assert_eq!((ordinary.tv_sec, ordinary.tv_nsec), (1, 500_000_000));
     }
 }

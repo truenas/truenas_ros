@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn send_gather_and_advance() {
-    let mut c = Connection::new(ClientAddr::Unix { cred: None }, (), 2);
+    let mut c = Connection::new(ClientAddr::UNIX, (), 2);
     c.enqueue(vec![1; 10], SendKind::ReplyLast);
     c.enqueue(vec![2; 20], SendKind::Push);
     c.enqueue(vec![3; 30], SendKind::ReplyLast);
@@ -30,7 +30,7 @@ fn send_gather_and_advance() {
 
 #[test]
 fn vectored_reply_head_counts_as_one_reply_no_push() {
-    let mut c = Connection::new(ClientAddr::Unix { cred: None }, (), 2);
+    let mut c = Connection::new(ClientAddr::UNIX, (), 2);
     // A vectored reply: head + body as separate segments. The head is a non-final segment; it must not be tallied
     // as a push.
     assert!(c.enqueue_reply_segments(vec![vec![b'H'; 12].into(), vec![b'B'; 40].into(),]));
@@ -44,7 +44,7 @@ fn a_static_segment_is_armed_at_its_own_address() {
     // A `'static` segment is sent from where it lives: the armed iovec must point at the static bytes themselves,
     // proving no copy sits anywhere between enqueue and the gather.
     static BODY: &[u8] = b"the canned body, sent by reference";
-    let mut c = Connection::new(ClientAddr::Unix { cred: None }, (), 2);
+    let mut c = Connection::new(ClientAddr::UNIX, (), 2);
     assert!(c.enqueue_reply_segments(vec![vec![b'H'; 8].into(), BODY.into()]));
     assert_eq!(c.arm_send(), 8 + BODY.len());
     assert_eq!(c.send_iovs[1].iov_base as *const u8, BODY.as_ptr());
@@ -62,7 +62,7 @@ fn pooled_conn(claims: &[usize]) -> (Box<Connection<()>>, super::super::bodypool
         1 << 20,
         None,
     )));
-    let mut c = Connection::new(ClientAddr::Unix { cred: None }, (), 4);
+    let mut c = Connection::new(ClientAddr::UNIX, (), 4);
     c.body_pool = Some(std::rc::Rc::clone(&pool));
     let bufs = claims.iter().map(|&n| pool.borrow_mut().claim(n)).collect();
     (c, pool, bufs)
@@ -121,7 +121,7 @@ fn a_recycled_segment_queued_at_a_teardown_goes_home() {
 
 #[test]
 fn body_placement_bookkeeping() {
-    let mut c = Connection::new(ClientAddr::Unix { cred: None }, (), 8);
+    let mut c = Connection::new(ClientAddr::UNIX, (), 8);
     // Frame a 4-byte header + 30 already-buffered body bytes (a More-style over-read), then place the 100-byte
     // body.
     c.arm_recv(34, true);
@@ -162,7 +162,7 @@ fn body_placement_bookkeeping() {
 /// the body must be refused even inside the allocation.
 #[test]
 fn a_placed_cursor_is_bounded_by_the_body_not_its_buffer() {
-    let mut c = Connection::new(ClientAddr::Unix { cred: None }, (), 8);
+    let mut c = Connection::new(ClientAddr::UNIX, (), 8);
     c.set_frame(0, 100);
     // Reused pool storage, sized by a larger tenant.
     let want = c.arm_body_recv(Some((Vec::with_capacity(1024), Ticket::default())));
@@ -189,7 +189,7 @@ const MISSED_100: Ticket = Ticket {
 #[cfg(feature = "net-server")]
 #[test]
 fn a_delivered_bodys_ticket_rides_out_with_the_body() {
-    let mut c = Connection::new(ClientAddr::Unix { cred: None }, (), 8);
+    let mut c = Connection::new(ClientAddr::UNIX, (), 8);
     c.set_frame(0, 100);
     let want = c.arm_body_recv(Some((Vec::with_capacity(100), MISSED_100)));
     let ptr = c.recv_ptr() as *mut u8;
@@ -212,7 +212,7 @@ fn a_delivered_bodys_ticket_rides_out_with_the_body() {
 #[cfg(feature = "net-server")]
 #[test]
 fn teardown_forfeits_body_storage_with_its_ticket() {
-    let mut c = Connection::new(ClientAddr::Unix { cred: None }, (), 8);
+    let mut c = Connection::new(ClientAddr::UNIX, (), 8);
     c.set_frame(0, 100);
     // Armed and mid-receive: the peer disconnects here.
     let _want = c.arm_body_recv(Some((Vec::with_capacity(100), MISSED_100)));
@@ -231,7 +231,7 @@ fn teardown_forfeits_body_storage_with_its_ticket() {
 /// under that recv is freed as its `Request` drops, with the kernel still writing into it.
 #[test]
 fn a_redelivery_does_not_steal_the_armed_body_buffer() {
-    let mut c = Connection::new(ClientAddr::Unix { cred: None }, (), 8);
+    let mut c = Connection::new(ClientAddr::UNIX, (), 8);
     let want = arm_a_body_recv(&mut c);
     let armed = c.recv_ptr();
 
@@ -251,7 +251,7 @@ fn a_redelivery_does_not_steal_the_armed_body_buffer() {
 #[cfg(all(feature = "net-server", feature = "uring-fs"))]
 #[test]
 fn a_leased_redelivery_does_not_steal_the_armed_body_buffer() {
-    let mut c = Connection::new(ClientAddr::Unix { cred: None }, (), 8);
+    let mut c = Connection::new(ClientAddr::UNIX, (), 8);
     arm_a_body_recv(&mut c);
     let armed = c.recv_ptr();
 
@@ -287,7 +287,7 @@ fn body_only_delivery_hands_over_the_buffer() {
     // The http dance shape: the head was consumed with a previous delivery, the framer declared `Complete { 0,
     // body_len }`, and the whole extent is buffered. At or over the handoff threshold the accumulate buffer itself
     // moves out - ownership, not bytes.
-    let mut c = Connection::new(ClientAddr::Unix { cred: None }, (), 8);
+    let mut c = Connection::new(ClientAddr::UNIX, (), 8);
     c.arm_recv(100, true);
     let ptr = c.recv_ptr() as *mut u8;
     // SAFETY: recv_ptr points at the 100 reserved-but-uninit bytes.
@@ -344,7 +344,7 @@ fn body_only_delivery_hands_over_the_buffer() {
 
 #[test]
 fn deferred_request_gating() {
-    let mut c = Connection::new(ClientAddr::Unix { cred: None }, (), 8);
+    let mut c = Connection::new(ClientAddr::UNIX, (), 8);
     let a = c.begin_request();
     let b = c.begin_request();
     assert_ne!(a, b);
@@ -386,11 +386,12 @@ fn user_data_round_trip() {
             | Op::Maintain
             | Op::Handoff
             | Op::SendProbe
+            | Op::PeerPidfd
             | Op::Handed => {}
             #[cfg(feature = "net-client-udp")]
             Op::DgramRecv | Op::DgramSend => {}
         }
-        if cfg!(feature = "net-client-udp") { 24 } else { 22 }
+        if cfg!(feature = "net-client-udp") { 25 } else { 23 }
     };
     // Every decodable op value: `from_u8` must invert the discriminant (a renumbered enum with a stale table shows
     // up here), and the decoded set must cover every variant.
@@ -426,7 +427,7 @@ fn unknown_op_tag() {
 #[cfg(all(feature = "net-server", feature = "uring-fs"))]
 #[test]
 fn file_tail_diverts_reclaims_and_releases_in_order() {
-    let mut c = Connection::new(ClientAddr::Unix { cred: None }, (), 8);
+    let mut c = Connection::new(ClientAddr::UNIX, (), 8);
     let fd: std::os::fd::OwnedFd = std::fs::File::open("/dev/null").expect("open").into();
     let file = crate::uring_fs::File::new(crate::sync::Arc::new(fd));
 
@@ -485,7 +486,7 @@ fn dropping_a_stranded_body_returns_the_followers_bytes() {
         let fd: std::os::fd::OwnedFd = std::fs::File::open("/dev/null").expect("open").into();
         crate::uring_fs::File::new(crate::sync::Arc::new(fd))
     };
-    let mut c = Connection::new(ClientAddr::Unix { cred: None }, (), 8);
+    let mut c = Connection::new(ClientAddr::UNIX, (), 8);
     c.install_file_tail(dev_null(), 0, 20);
     // A push arrives mid-tail (released when the tail retires), then a second `ReplyFile`, then another push behind
     // *that* - which is what stays held once the tail hands on.
@@ -514,7 +515,7 @@ fn dropping_a_stranded_body_returns_the_followers_bytes() {
 #[cfg(all(feature = "net-server", feature = "uring-fs"))]
 #[test]
 fn a_short_read_continues_from_the_offset_it_reached() {
-    let mut c = Connection::new(ClientAddr::Unix { cred: None }, (), 8);
+    let mut c = Connection::new(ClientAddr::UNIX, (), 8);
     let fd: std::os::fd::OwnedFd = std::fs::File::open("/dev/null").expect("open").into();
     let file = crate::uring_fs::File::new(crate::sync::Arc::new(fd));
     // A range of 300 bytes starting 1000 in.
@@ -542,7 +543,7 @@ fn a_short_read_continues_from_the_offset_it_reached() {
 #[cfg(all(feature = "net-server", feature = "uring-fs"))]
 #[test]
 fn chunk_buffers_outlive_the_body_that_minted_them() {
-    let mut c = Connection::new(ClientAddr::Unix { cred: None }, (), 8);
+    let mut c = Connection::new(ClientAddr::UNIX, (), 8);
     let file = || {
         let fd: std::os::fd::OwnedFd = std::fs::File::open("/dev/null").expect("open").into();
         crate::uring_fs::File::new(crate::sync::Arc::new(fd))
@@ -699,7 +700,7 @@ fn draining_a_lease_with_no_claim_fails_closed_without_asserts() {
 #[cfg(feature = "net-server")]
 #[test]
 fn a_delivery_does_not_release_a_buffer_under_an_armed_recv() {
-    let mut c = Connection::new(ClientAddr::Unix { cred: None }, (), 8);
+    let mut c = Connection::new(ClientAddr::UNIX, (), 8);
     c.set_recv_pooled();
     let buf = Box::leak(vec![0u8; 64].into_boxed_slice());
     c.install_recv_buf(RecvClaim {
@@ -866,7 +867,7 @@ fn an_arm_reaching_past_its_buffer_is_outside_it() {
 /// guard bite.
 #[test]
 fn advancing_an_exact_partial_leaves_the_armed_end_where_it_was() {
-    let mut c = Connection::new(ClientAddr::Unix { cred: None }, (), 8);
+    let mut c = Connection::new(ClientAddr::UNIX, (), 8);
     c.recv_at = 100;
     c.recv_want = 400;
     let end = c.recv_at + c.recv_want;
@@ -882,7 +883,7 @@ fn advancing_an_exact_partial_leaves_the_armed_end_where_it_was() {
 #[cfg(not(debug_assertions))]
 #[test]
 fn advancing_past_the_armed_want_clamps_without_asserts() {
-    let mut c = Connection::new(ClientAddr::Unix { cred: None }, (), 8);
+    let mut c = Connection::new(ClientAddr::UNIX, (), 8);
     c.recv_at = 100;
     c.recv_want = 400;
     c.advance_exact_partial(4096);
@@ -895,7 +896,7 @@ fn advancing_past_the_armed_want_clamps_without_asserts() {
 #[test]
 #[should_panic(expected = "progress past the armed want")]
 fn advancing_past_the_armed_want_panics() {
-    let mut c = Connection::new(ClientAddr::Unix { cred: None }, (), 8);
+    let mut c = Connection::new(ClientAddr::UNIX, (), 8);
     c.recv_at = 100;
     c.recv_want = 400;
     c.advance_exact_partial(4096);
@@ -907,7 +908,7 @@ fn advancing_past_the_armed_want_panics() {
 #[cfg(all(feature = "net-server", feature = "uring-fs"))]
 #[test]
 fn a_chunk_outliving_its_tail_still_frees_its_buffer() {
-    let mut c = Connection::new(ClientAddr::Unix { cred: None }, (), 8);
+    let mut c = Connection::new(ClientAddr::UNIX, (), 8);
     let fd: std::os::fd::OwnedFd = std::fs::File::open("/dev/null").expect("open").into();
     let file = crate::uring_fs::File::new(crate::sync::Arc::new(fd));
     c.install_file_tail(file, 0, 4);
@@ -935,7 +936,7 @@ fn a_chunk_outliving_its_tail_still_frees_its_buffer() {
 #[cfg(all(feature = "net-server", feature = "uring-fs"))]
 #[test]
 fn a_redelivery_is_not_handed_a_write_lease() {
-    let mut c = Connection::new(ClientAddr::Unix { cred: None }, (), 8);
+    let mut c = Connection::new(ClientAddr::UNIX, (), 8);
     c.set_recv_pooled();
     let buf = Box::leak(vec![0u8; 64].into_boxed_slice());
     let base = buf.as_mut_ptr();
@@ -976,7 +977,7 @@ fn a_redelivery_is_not_handed_a_write_lease() {
 #[cfg(feature = "net-server")]
 #[test]
 fn a_mark_ends_with_its_message_and_not_at_a_redelivery() {
-    let mut c = Connection::new(ClientAddr::Unix { cred: None }, (), 2);
+    let mut c = Connection::new(ClientAddr::UNIX, (), 2);
     c.let_in = true;
     c.set_frame(0, 0);
     c.consume();

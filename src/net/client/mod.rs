@@ -419,7 +419,16 @@ where
             // Consuming it retires the flag, or the next call would wait for a completion already reaped.
             Some(Op::Deadline) => self.deadline_inflight = false,
             Some(Op::Cancel) | None => {}
-            Some(Op::Accept | Op::AcceptRetry | Op::Cred | Op::Peername | Op::Maintain | Op::Handoff | Op::Handed) => {
+            Some(
+                Op::Accept
+                | Op::AcceptRetry
+                | Op::Cred
+                | Op::Peername
+                | Op::PeerPidfd
+                | Op::Maintain
+                | Op::Handoff
+                | Op::Handed,
+            ) => {
                 unreachable!("client never issues {op:?}")
             }
         }

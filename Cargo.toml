@@ -16,7 +16,7 @@ keywords = ["linux", "syscall", "mount", "acl", "truenas"]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }
 
 [dependencies]
-libc = { version = "0.2.155", features = ["extra_traits"] }
+libc = { version = "0.2.174", features = ["extra_traits"] }
 bitflags = "2.6"
 # HTTP head tokenizer: sans-io, zero-dep, no runtime opinions (the same
 # parser hyper uses internally). The `http` codec tokenizes request heads
@@ -241,7 +241,7 @@ full = [
 [dev-dependencies]
 # Raw syscalls in the tests (sockets, pipes, fcntl). `libc` is already the
 # library's normal dependency, so this adds no new footprint.
-libc = { version = "0.2.155", features = ["extra_traits"] }
+libc = { version = "0.2.174", features = ["extra_traits"] }
 # kTLS integration test only: a real TLS client/server around the kernel-TLS
 # transport. The library itself pulls no TLS crate — the consumer brings one.
 openssl = "0.10"

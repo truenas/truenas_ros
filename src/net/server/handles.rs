@@ -362,12 +362,14 @@ pub struct ServerStats {
     pub accepted: u64,
     /// Connections rejected by the accept handler (`None`).
     pub rejected: u64,
-    /// Connections shed, for a full pool, out of range, arriving during shutdown, a failed credential fetch, or on a
-    /// kTLS listener the process out of file descriptors.
+    /// Connections shed, for a full pool, out of range, arriving during shutdown, a failed credential or pidfd fetch,
+    /// or on a kTLS listener the process out of file descriptors.
     ///
     /// A parked kTLS handshake holds two process descriptors, the furnished fd and the deferral's dup of it, so
     /// `RLIMIT_NOFILE` bounds handshakes in flight apart from `pool_size`. Both the install (`io_install_fixed_fd` ->
-    /// `receive_fd` -> `get_unused_fd_flags`) and the dup answer `EMFILE` by shedding, and nothing else reports it.
+    /// `receive_fd` -> `get_unused_fd_flags`) and the dup answer `EMFILE` by shedding, and nothing else reports it. A
+    /// `unix_peerpidfd` fetch opens one process descriptor (`pidfd_prepare` -> `get_unused_fd_flags`) and answers
+    /// `EMFILE` the same way.
     pub shed: u64,
     /// Transient accept errors (resource pressure) that triggered a backoff re-arm instead of terminating the server.
     pub accept_retries: u64,

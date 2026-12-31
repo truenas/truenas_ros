@@ -210,9 +210,10 @@ cfg.write_path("/etc/app.conf".as_ref(), opts)?;
 - A TrueNAS kernel, 6.18 or newer. The floor itself is assumed rather than
   probed - every io_uring operation this crate issues predates it - but
   behaviour that needs a later point release is probed and fails loudly rather
-  than degrading: a server configured for `unix_peercred` refuses to start
-  below 6.18.16 (the `AF_UNIX` cmd fix), `UringFs::new` probes `OPENAT2`, and
-  `SecretMem::available` reports whether `memfd_secret` is compiled in.
+  than degrading: a server configured for `unix_peercred` or `unix_peerpidfd`
+  refuses to start below 6.18.16 (the `AF_UNIX` cmd fix), `UringFs::new`
+  probes `OPENAT2`, and `SecretMem::available` reports whether `memfd_secret`
+  is compiled in.
 - Rust 1.100.1 or newer
 
 ## Testing
@@ -229,7 +230,7 @@ variable that CI arms, turning the skip back into a hard failure:
 | `TRUENAS_ROS_REQUIRE_PYTHON` | the `configparser` differential tests (`test/configparser_compat.rs`), which spawn the real Python `configparser` and assert byte-for-byte and behavioural parity |
 | `TRUENAS_ROS_REQUIRE_IO_URING` | the io_uring suites (`test/net_*.rs`, `test/uring_fs.rs`, `test/http_live.rs`), which otherwise skip when a ring cannot be created |
 | `TRUENAS_ROS_REQUIRE_KTLS` | the kernel-TLS tests, which need the `tls` module loaded *and* OpenSSL 3.2 or later, the first to key TLS 1.3 in the kernel both ways |
-| `TRUENAS_ROS_REQUIRE_PEERCRED` | `unix_peercred`, which needs Linux >= 6.18.16 |
+| `TRUENAS_ROS_REQUIRE_PEERCRED` | `unix_peercred` and `unix_peerpidfd`, which need Linux >= 6.18.16 |
 | `TRUENAS_ROS_REQUIRE_ZFS` | the ACL suites needing a provisioned ACL-typed ZFS dataset (`test/zfs.rs`) |
 | `TRUENAS_ROS_REQUIRE_SECRETMEM` | the `secrets` tests (`test/secrets.rs`), which need `CONFIG_SECRETMEM` |
 | `TRUENAS_ROS_REQUIRE_AUDIT` | the audit tests (`test/audit.rs`), which need a `NETLINK_AUDIT` socket |

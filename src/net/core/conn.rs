@@ -72,6 +72,9 @@ pub(crate) enum Op {
     /// A `SIOCOUTQ` socket `URING_CMD` for a send that its clock cut short (`Reactor::on_send_probe`). It is counted in
     /// `conn.ops`.
     SendProbe = 25,
+    /// A `SO_PEERPIDFD` fetch (`URING_CMD`) between accept and the accept handler, where `unix_peerpidfd` asks for a
+    /// field. It follows the `SO_PEERCRED` fetch where both are asked for.
+    PeerPidfd = 26,
     /// The completion another ring's `Handoff` posts here: `res` is the slot the kernel installed the connection in,
     /// and the slot field is the listener index (server-only). Its tag is
     /// [`TAG_POSTED`](crate::uring::user_data::TAG_POSTED), since nothing on this ring staged it.
@@ -107,6 +110,7 @@ impl Op {
             23 => Op::Maintain,
             24 => Op::Handoff,
             25 => Op::SendProbe,
+            26 => Op::PeerPidfd,
             crate::uring::user_data::TAG_POSTED => Op::Handed,
             _ => return None,
         })

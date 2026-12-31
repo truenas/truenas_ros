@@ -12,6 +12,8 @@ pub(crate) mod conn;
 #[cfg_attr(not(feature = "net-server"), allow(dead_code))]
 pub(crate) mod handles;
 #[cfg_attr(not(feature = "net-server"), allow(dead_code))]
+pub(crate) mod pidfd;
+#[cfg_attr(not(feature = "net-server"), allow(dead_code))]
 pub(crate) mod probe;
 pub(crate) mod protocol;
 #[cfg_attr(not(feature = "net-server"), allow(dead_code))]
@@ -23,6 +25,7 @@ pub(crate) mod table;
 
 #[cfg(feature = "net-server")]
 pub use bodypool::BodyRecycler;
+pub use pidfd::{PeerNamespace, PeerProcess, PeerProcessMask};
 pub use protocol::{
     Body, ClientAddr, CloseReason, Endian, Framing, PeerCred, PrefixWidth, SendBuf, ServerAddr, length_prefix_header,
 };

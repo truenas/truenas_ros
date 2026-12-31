@@ -331,6 +331,9 @@ mod control;
 #[path = "net_server/push.rs"]
 mod push;
 
+#[path = "net_server/peer_pidfd.rs"]
+mod peer_pidfd;
+
 #[path = "net_server/config.rs"]
 mod config;
 

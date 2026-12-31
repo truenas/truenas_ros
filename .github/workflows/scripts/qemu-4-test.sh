@@ -229,7 +229,8 @@ export TRUENAS_ROS_REQUIRE_JOURNAL=1
 # scratch filesystems in this VM report it: force the cutoff assertion to
 # RUN rather than let a degraded fixture pass green.
 export TRUENAS_ROS_REQUIRE_BTIME=1
-# unix_peercred needs the AF_UNIX io_uring getsockopt fix (kernel >= 6.18.16).
+# unix_peercred and unix_peerpidfd need the AF_UNIX io_uring getsockopt fix
+# (kernel >= 6.18.16), and one variable forces the tests of both.
 # We boot the TrueNAS <train>-nightly kernel (truenas/linux), whose uname -r
 # carries the full point release (e.g. 6.18.16-production+truenas), so read it
 # straight from there. Enforce once the booted kernel is new enough; else print

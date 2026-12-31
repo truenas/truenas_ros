@@ -21,16 +21,17 @@
 //! [`ShutdownHandle::shutdown`].
 //!
 //! A multishot accept writes every peer address into one shared buffer, so peer identity is fetched per connection
-//! (`SO_PEERNAME`, or `SO_PEERCRED` with `ServerConfig::unix_peercred`), and a failed fetch sheds the connection rather
-//! than deliver it with a wrong identity. A pool slot is taken at accept, before any authentication, and a connection
-//! offered while the pool is full is accepted and closed at once. A server facing untrusted peers sets the timeouts
-//! that apply, `idle_timeout`, `request_timeout`, `max_receipt_time`, `tls_handshake_timeout` and `send_timeout`, each
-//! documented on [`ServerConfig`].
+//! (`SO_PEERNAME`, or `SO_PEERCRED` with `ServerConfig::unix_peercred` and `SO_PEERPIDFD` with
+//! `ServerConfig::unix_peerpidfd`), and a failed fetch sheds the connection rather than deliver it with a wrong
+//! identity. A pool slot is taken at accept, before any authentication, and a connection offered while the pool is full
+//! is accepted and closed at once. A server facing untrusted peers sets the timeouts that apply, `idle_timeout`,
+//! `request_timeout`, `max_receipt_time`, `tls_handshake_timeout` and `send_timeout`, each documented on
+//! [`ServerConfig`].
 //!
 //! Requires io_uring with multishot accept and direct descriptors, and [`Server::bind`] fails with `ENOSYS`, `EPERM` or
-//! `EACCES` where io_uring is unavailable. TCP listeners need socket commands (Linux 6.7), `unix_peercred` needs them
-//! on `AF_UNIX` (Linux 6.18.16), and kTLS listeners need `IORING_OP_FIXED_FD_INSTALL` (Linux 6.8), each probed at
-//! construction.
+//! `EACCES` where io_uring is unavailable. TCP listeners need socket commands (Linux 6.7), `unix_peercred` and
+//! `unix_peerpidfd` need them on `AF_UNIX` (Linux 6.18.16), and kTLS listeners need `IORING_OP_FIXED_FD_INSTALL` (Linux
+//! 6.8), each probed at construction.
 //!
 //! # Example
 //!
@@ -84,6 +85,7 @@ mod wake;
 
 pub use crate::net::core::bodypool::BodyRecycler;
 pub use crate::net::core::handles::AcceptDeferral;
+pub use crate::net::core::pidfd::{PeerNamespace, PeerProcess, PeerProcessMask};
 pub use crate::net::core::protocol::{
     Body, ClientAddr, CloseReason, Endian, Framing, PeerCred, PrefixWidth, SendBuf, ServerAddr, length_prefix_header,
 };
@@ -130,7 +132,8 @@ use crate::errno::{self};
 use crate::error::Error;
 use crate::net::core::conn::{Op, unpack};
 use crate::net::core::handles::HandshakeOutcome;
-use crate::net::core::probe::{probe_ktls, probe_tcp_cmd, probe_unix_peercred};
+use crate::net::core::pidfd::OwnNamespaces;
+use crate::net::core::probe::{probe_ktls, probe_tcp_cmd, probe_unix_peercred, probe_unix_peerpidfd};
 use crate::net::core::reactor::{KernelPads, Reactor};
 use crate::net::core::sock;
 use crate::sync::Arc;
@@ -251,6 +254,13 @@ pub struct Server<U, AcceptFn, HeaderFn, BodyFn> {
     // key, set on push and cleared on pop, that holds this to one entry per connection.
     #[cfg(feature = "uring-fs")]
     parked_tails: std::collections::VecDeque<(u32, u64)>,
+    // The namespaces this process ran in when the server was built, which a peer's are compared with
+    // (`unix_peerpidfd`). Each peer's record shares them, for its later reads.
+    own_ns: std::sync::Arc<OwnNamespaces>,
+    // The `SO_PEERPIDFD` fetches in flight, held to `PIDFD_FETCHES`, and the slots whose fetch waits for one of them
+    // to complete, in arrival order. An entry whose slot no longer waits is skipped.
+    pidfd_fetches: u32,
+    pidfd_waiting: std::collections::VecDeque<u32>,
     // Server-only tuning: the pool/listen/socket knobs the engine does not read (the engine-read subset is projected
     // into `core.cfg`).
     cfg: ServerConfig,
@@ -379,9 +389,15 @@ where
 
         // Fail before binding on a kernel that cannot serve the per-connection peer fetches, which would otherwise shed
         // every connection at accept.
-        if cfg.unix_peercred && addrs.iter().any(|l| matches!(l.addr, ServerAddr::Unix(_))) {
+        let unix = addrs.iter().any(|l| matches!(l.addr, ServerAddr::Unix(_)));
+        if cfg.unix_peercred && unix {
             probe_unix_peercred(&mut engine.ring)?;
         }
+        let own_ns = if !cfg.unix_peerpidfd.is_empty() && unix {
+            probe_unix_peerpidfd(&mut engine.ring, cfg.unix_peerpidfd)?
+        } else {
+            std::sync::Arc::default()
+        };
         if addrs
             .iter()
             .any(|l| matches!(l.addr, ServerAddr::Tcp(_) | ServerAddr::Tcp6(_)))
@@ -525,6 +541,9 @@ where
             fs,
             #[cfg(feature = "uring-fs")]
             parked_tails: std::collections::VecDeque::new(),
+            own_ns,
+            pidfd_fetches: 0,
+            pidfd_waiting: std::collections::VecDeque::new(),
             core,
             #[cfg(feature = "net-server-readers")]
             readers: readers::Readers::default(),
@@ -746,6 +765,7 @@ where
             }
             // A peer-identity fetch - the slot's PendingPeer pad says which.
             Some(Op::Cred | Op::Peername) => self.on_peer_fetch(slot, generation, cqe.res)?,
+            Some(Op::PeerPidfd) => self.on_peer_pidfd(slot, generation, cqe.res)?,
             // A pre-close SHUTDOWN completed; submit the CLOSE that frees the slot. (Its result is irrelevant - see
             // `on_shutdown`.)
             Some(Op::Shutdown) => self.core.on_shutdown(slot, generation)?,

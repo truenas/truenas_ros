@@ -1,11 +1,12 @@
-//! The accept arc: multishot-accept completions, per-connection peer-identity fetches (`SO_PEERNAME` / `SO_PEERCRED`),
-//! the accept handler, connection installation - and the kTLS variant that furnishes a real fd and parks the slot
-//! across the consumer's handshake.
+//! The accept arc: multishot-accept completions, per-connection peer-identity fetches (`SO_PEERNAME`, `SO_PEERCRED`
+//! and `SO_PEERPIDFD`), the accept handler, connection installation - and the kTLS variant that furnishes a real fd and
+//! parks the slot across the consumer's handshake.
 
 use super::Server;
 use crate::errno::{self, Errno};
 use crate::net::core::conn::{Connection, Op, pack};
 use crate::net::core::handles::{AcceptDeferral, HandshakeOutcome, stat};
+use crate::net::core::pidfd::{PIDFD_FETCHES, read_process};
 use crate::net::core::probe::fill_getsockopt_cmd;
 use crate::net::core::protocol::{ClientAddr, Framing, PeerCred, ServerAddr};
 use crate::net::core::sock;
@@ -14,7 +15,7 @@ use crate::net::server::protocol::{Incoming, Request, Response};
 use crate::sync::Arc;
 use crate::uring::sys::*;
 use std::mem::size_of;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsFd, AsRawFd};
 use std::sync::atomic::Ordering;
 
 // The admission path runs the accept handler and, once a connection is installed, enters the pump - so this block
@@ -119,8 +120,9 @@ where
         match self.listeners[lidx as usize].addr {
             ServerAddr::Tcp(_) | ServerAddr::Tcp6(_) => self.submit_peername(slot, lidx),
             ServerAddr::Unix(_) if self.cfg.unix_peercred => self.submit_cred(slot, lidx),
+            ServerAddr::Unix(_) if !self.cfg.unix_peerpidfd.is_empty() => self.queue_pidfd(slot, lidx, None),
             // Unix stream peers are unnamed: nothing to fetch.
-            ServerAddr::Unix(_) => self.finish_accept(slot, ClientAddr::Unix { cred: None }, lidx),
+            ServerAddr::Unix(_) => self.finish_accept(slot, ClientAddr::UNIX, lidx),
         }
     }
 
@@ -363,6 +365,51 @@ where
         })
     }
 
+    /// Begin the `SO_PEERPIDFD` fetch of a just-accepted unix connection, or queue it where as many are in flight as
+    /// may be. `cred` is what the `SO_PEERCRED` fetch before it read.
+    fn queue_pidfd(&mut self, slot: u32, lidx: u32, cred: Option<PeerCred>) -> errno::Result<()> {
+        let waiting = PendingPeer::Pidfd {
+            listener: lidx,
+            cred,
+            pad: None,
+        };
+        self.core.table.begin_peer_fetch(slot, waiting);
+        if self.pidfd_fetches < PIDFD_FETCHES {
+            return self.submit_pidfd(slot);
+        }
+        self.pidfd_waiting.push_back(slot);
+        Ok(())
+    }
+
+    /// Fetch `SO_PEERPIDFD` for the unix connection whose fetch waits in `slot`, via a socket `URING_CMD` (kernel
+    /// support verified up front by the startup probe).
+    fn submit_pidfd(&mut self, slot: u32) -> errno::Result<()> {
+        let Some(optval) = self.core.table.arm_pidfd_fetch(slot) else {
+            return Ok(()); // nothing waits here
+        };
+        let generation = self.core.table.generation_low(slot);
+        self.core.stage(pack(Op::PeerPidfd, slot, generation), move |sqe| {
+            fill_getsockopt_cmd(sqe, libc::SO_PEERPIDFD, optval, size_of::<libc::c_int>() as u32);
+            sqe.fd = slot as i32;
+            sqe.flags = IOSQE_FIXED_FILE;
+        })?;
+        self.pidfd_fetches += 1;
+        Ok(())
+    }
+
+    /// A `SO_PEERPIDFD` fetch completed, and its place goes to the fetch that has waited longest. A fetch waits only
+    /// while as many are in flight as may be, so one that waits always has a completion to come, during a drain too.
+    pub(super) fn on_peer_pidfd(&mut self, slot: u32, generation: u32, res: i32) -> errno::Result<()> {
+        self.pidfd_fetches -= 1;
+        self.on_peer_fetch(slot, generation, res)?;
+        while self.pidfd_fetches < PIDFD_FETCHES
+            && let Some(next) = self.pidfd_waiting.pop_front()
+        {
+            self.submit_pidfd(next)?;
+        }
+        Ok(())
+    }
+
     /// Fetch `SO_PEERNAME` for a just-accepted TCP connection via a socket `URING_CMD` (kernel support verified up
     /// front by the startup probe): a per-connection peer address, immune to the buffer-sharing race a multishot
     /// accept's addr argument would have.
@@ -388,8 +435,9 @@ where
         })
     }
 
-    /// A peer-identity fetch (`SO_PEERCRED` or `SO_PEERNAME`) completed. Shed the connection on a failed fetch, or run
-    /// the accept handler with the peer identity. The stored [`PendingPeer`] variant says which fetch this was.
+    /// A peer-identity fetch (`SO_PEERCRED`, `SO_PEERPIDFD` or `SO_PEERNAME`) completed. Shed the connection on a
+    /// failed fetch, or run the accept handler with the peer identity. The stored [`PendingPeer`] variant says which
+    /// fetch this was.
     pub(super) fn on_peer_fetch(&mut self, slot: u32, generation: u32, res: i32) -> errno::Result<()> {
         // Check the generation BEFORE taking the state: a stale completion for a recycled slot must not clear the new
         // incarnation's pending fetch (matches `drain_handshake_outcomes`). Kernel completion -> compare only the low
@@ -400,6 +448,10 @@ where
         let Some(pending) = self.core.table.take_peer_fetch(slot) else {
             return Ok(()); // stale (reaped at teardown)
         };
+        if self.core.draining {
+            stat!(self.core, shed);
+            return self.core.submit_teardown(slot, 0, true);
+        }
         let (listener, peer) = match pending {
             PendingPeer::Cred { listener, pad } => {
                 if res != size_of::<libc::ucred>() as i32 {
@@ -408,12 +460,32 @@ where
                     stat!(self.core, shed);
                     return self.core.submit_teardown(slot, 0, true);
                 }
+                let cred = PeerCred {
+                    pid: pad.pid,
+                    uid: pad.uid,
+                    gid: pad.gid,
+                };
+                if !self.cfg.unix_peerpidfd.is_empty() {
+                    return self.queue_pidfd(slot, listener, Some(cred));
+                }
                 let peer = ClientAddr::Unix {
-                    cred: Some(PeerCred {
-                        pid: pad.pid,
-                        uid: pad.uid,
-                        gid: pad.gid,
-                    }),
+                    cred: Some(cred),
+                    process: None,
+                };
+                (listener, peer)
+            }
+            PendingPeer::Pidfd { listener, cred, pad } => {
+                // Fail closed, as the credential fetch does. The pidfd is read and closed here, before the accept
+                // handler runs.
+                let pidfd = pad.and_then(|mut pad| pad.take());
+                let Some(pidfd) = pidfd.filter(|_| res == size_of::<libc::c_int>() as i32) else {
+                    stat!(self.core, shed);
+                    return self.core.submit_teardown(slot, 0, true);
+                };
+                let process = read_process(pidfd.as_fd(), self.cfg.unix_peerpidfd, &self.own_ns);
+                let peer = ClientAddr::Unix {
+                    cred,
+                    process: Some(Box::new(process)),
                 };
                 (listener, peer)
             }
@@ -436,10 +508,6 @@ where
                 (listener, peer)
             }
         };
-        if self.core.draining {
-            stat!(self.core, shed);
-            return self.core.submit_teardown(slot, 0, true);
-        }
         self.finish_accept(slot, peer, listener)
     }
 }
