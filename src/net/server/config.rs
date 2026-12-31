@@ -6,6 +6,7 @@ use super::protocol::Response;
 #[cfg(doc)]
 use super::{PushHandle, Server};
 use crate::error::Error;
+use crate::net::core::pidfd::PeerProcessMask;
 use crate::net::core::protocol::ServerAddr;
 #[cfg(doc)]
 use crate::net::core::protocol::{Body, ClientAddr, CloseReason};
@@ -268,11 +269,20 @@ pub struct ServerConfig {
     /// `None` (the default) uses the system default. Ignored for `AF_UNIX`.
     pub tcp_user_timeout: Option<Duration>,
     /// For `AF_UNIX` listeners, fetch each peer's credentials (`SO_PEERCRED`, through an io_uring socket command)
-    /// before the accept handler runs, delivered as [`ClientAddr::Unix`]`{ cred: Some(..) }`. Needs socket commands on
-    /// `AF_UNIX` (Linux 6.18.16), which [`Server::with_config`] probes, failing with a validation error where they are
-    /// missing. A failed fetch sheds the connection rather than deliver it without credentials. Defaults to `false`,
-    /// since it costs a ring round trip per accept. Ignored for TCP.
+    /// before the accept handler runs, delivered as [`ClientAddr::Unix`]`{ cred: Some(..), .. }`. Needs socket commands
+    /// on `AF_UNIX` (Linux 6.18.16), which [`Server::with_config`] probes, failing with a validation error where they
+    /// are missing. A failed fetch sheds the connection rather than deliver it without credentials. Defaults to
+    /// `false`, since it costs a ring round trip per accept. Ignored for TCP.
     pub unix_peercred: bool,
+    /// For `AF_UNIX` listeners, what to read of each peer's process through its pidfd (`SO_PEERPIDFD`, through an
+    /// io_uring socket command) before the accept handler runs, delivered as [`ClientAddr::Unix`]`{ process: Some(..),
+    /// .. }`. Its namespaces tell a peer in another user or PID namespace from one beside the server where their
+    /// credentials read the same. Needs what `unix_peercred` needs and a kernel that answers what the mask asks for,
+    /// which [`Server::with_config`] probes as well. A failed fetch sheds the connection. The pidfd is closed before
+    /// the accept handler runs, and the server has at most 32 of them open at once. Defaults to empty, which fetches
+    /// nothing. A fetch costs a ring round trip per accept, and each namespace opens and closes a descriptor.
+    /// Ignored for TCP.
+    pub unix_peerpidfd: PeerProcessMask,
     /// Maximum bytes queued to send on one connection before a **push** ([`PushHandle::push`]) closes it as a slow
     /// consumer ([`CloseReason::SendBacklog`]). Request replies are not evicted by this bound - they are already
     /// limited by `max_in_flight_requests`. Default 8 MiB.
@@ -367,6 +377,7 @@ impl Default for ServerConfig {
             keepalive: None,
             tcp_user_timeout: None,
             unix_peercred: false,
+            unix_peerpidfd: PeerProcessMask::empty(),
             max_send_backlog: 8 * 1024 * 1024,
             max_send_coalesce: 8,
             body_placement_threshold: Some(64 * 1024),

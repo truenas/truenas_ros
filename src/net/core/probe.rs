@@ -5,10 +5,12 @@
 use crate::errno::Errno;
 use crate::error::Error;
 use crate::fd::owned_from_raw;
+use crate::net::core::pidfd::{OwnNamespaces, PeerProcessMask, PidfdPad, own_namespaces};
 use crate::uring::ring::Ring;
 use crate::uring::sys::*;
 use std::mem::size_of;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsFd, AsRawFd};
+use std::sync::Arc;
 
 /// Do the kernel's TLS TX **and** RX directions both hold keys on `fd`?
 ///
@@ -98,6 +100,60 @@ pub(crate) fn probe_unix_peercred(ring: &mut Ring) -> crate::Result<()> {
         } else {
             format!("optlen {res}")
         }
+    )))
+}
+
+/// Probe whether this kernel hands out a peer's pidfd through a socket `URING_CMD` and answers through it what `mask`
+/// asks for, and return the namespaces this process runs in.
+///
+/// The peer of a socketpair is the process that made it (`unix_socketpair` in `net/unix/af_unix.c`), so the pidfd
+/// fetched here is this process's own. The kernel lets a process inspect itself whatever its privileges
+/// (`__ptrace_may_access` in `kernel/ptrace.c`), so a refusal here comes from the kernel's build or its version.
+pub(crate) fn probe_unix_peerpidfd(ring: &mut Ring, mask: PeerProcessMask) -> crate::Result<Arc<OwnNamespaces>> {
+    let mut fds = [0i32; 2];
+    // SAFETY: `fds` is a valid out-array for the two descriptors.
+    Errno::result(unsafe {
+        libc::socketpair(
+            libc::AF_UNIX,
+            libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
+            0,
+            fds.as_mut_ptr(),
+        )
+    })?;
+    // SAFETY: socketpair returned two fresh owned fds (closed on all paths).
+    let pair = unsafe { (owned_from_raw(fds[0]), owned_from_raw(fds[1])) };
+
+    let mut pad = PidfdPad::new();
+    let optval = pad.addr();
+    ring.push_sqe(|sqe| {
+        fill_getsockopt_cmd(sqe, libc::SO_PEERPIDFD, optval, size_of::<libc::c_int>() as u32);
+        sqe.fd = pair.0.as_raw_fd();
+        sqe.user_data = u64::MAX; // reaped below; never reaches the loop
+    })?;
+    let res = loop {
+        if let Err(e) = ring.submit_and_wait(1) {
+            // Enter failed with the op state unknowable: keep the landing pad alive rather than risk a kernel write
+            // into freed memory.
+            std::mem::forget(pad);
+            return Err(e.into());
+        }
+        // `submit_and_wait` returns without a completion only on CQ backpressure - impossible on this idle ring - so
+        // this cannot spin.
+        if let Some(cqe) = ring.reap() {
+            break cqe.res;
+        }
+    };
+    let got = match pad.take() {
+        Some(pidfd) if res == size_of::<libc::c_int>() as i32 => match own_namespaces(pidfd.as_fd(), mask) {
+            Ok(own) => return Ok(Arc::new(own)),
+            Err(refused) => refused,
+        },
+        _ if res < 0 => Errno::from_raw(-res).to_string(),
+        _ => format!("optlen {res}"),
+    };
+    Err(Error::Validation(format!(
+        "unix_peerpidfd requires SO_PEERPIDFD through io_uring socket commands on AF_UNIX (Linux >= 6.18.16) and a \
+         kernel that answers what its mask asks for; probe got {got}"
     )))
 }
 

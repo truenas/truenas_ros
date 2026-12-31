@@ -418,7 +418,7 @@ fn unix_peercred_auth() {
     let proto = Protocol {
         // Authenticate: only our own uid gets in; keep the creds as state.
         accept: |inc: Incoming<'_>| match inc.peer {
-            ClientAddr::Unix { cred: Some(c) } => Some(*c),
+            ClientAddr::Unix { cred: Some(c), .. } => Some(*c),
             _ => None,
         },
         header: length_prefix_header::<PeerCred>(PrefixWidth::U32, Endian::Big, false),

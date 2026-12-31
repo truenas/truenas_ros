@@ -79,7 +79,7 @@ fn peer_of(addr: &ServerAddr) -> ClientAddr {
     match addr {
         ServerAddr::Tcp(v4) => ClientAddr::Inet(SocketAddr::V4(*v4)),
         ServerAddr::Tcp6(v6) => ClientAddr::Inet(SocketAddr::V6(*v6)),
-        ServerAddr::Unix(_) => ClientAddr::Unix { cred: None },
+        ServerAddr::Unix(_) => ClientAddr::UNIX,
     }
 }
 

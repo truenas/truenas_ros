@@ -6,9 +6,10 @@
 //! fields.
 
 use crate::net::core::conn::Connection;
-use crate::net::core::protocol::ClientAddr;
+use crate::net::core::pidfd::PidfdPad;
 #[cfg(feature = "net-client")]
 use crate::net::core::protocol::ServerAddr;
+use crate::net::core::protocol::{ClientAddr, PeerCred};
 #[cfg(feature = "net-client")]
 use crate::net::core::sock::SockAddr;
 use crate::uring::slots::SlotEntry;
@@ -22,6 +23,13 @@ use crate::uring::sys::KernelTimespec;
 pub(crate) enum PendingPeer {
     /// `SO_PEERCRED` for a unix connection (`unix_peercred`).
     Cred { listener: u32, pad: Box<libc::ucred> },
+    /// `SO_PEERPIDFD` for a unix connection (`unix_peerpidfd`), with the credentials an earlier fetch read. `pad` is
+    /// `None` while the fetch waits its turn, and nothing is in flight until it has one.
+    Pidfd {
+        listener: u32,
+        cred: Option<PeerCred>,
+        pad: Option<PidfdPad>,
+    },
     /// `SO_PEERNAME` for a TCP connection.
     Name {
         listener: u32,
@@ -239,6 +247,17 @@ impl<U> ConnTable<U> {
         match std::mem::replace(&mut e.state, SlotState::Empty) {
             SlotState::PeerFetch(pad) => Some(pad),
             _ => unreachable!(),
+        }
+    }
+
+    /// Give a `SO_PEERPIDFD` fetch that waits its turn a landing pad, and return the pad's address. `None` where the
+    /// slot holds no such fetch or the fetch has its pad already.
+    pub(crate) fn arm_pidfd_fetch(&mut self, slot: u32) -> Option<u64> {
+        match &mut self.slots.get_mut(slot as usize)?.state {
+            SlotState::PeerFetch(PendingPeer::Pidfd { pad: pad @ None, .. }) => {
+                Some(pad.insert(PidfdPad::new()).addr())
+            }
+            _ => None,
         }
     }
 
@@ -478,7 +497,7 @@ mod tests {
         assert!(t.take_tls_installing(1).is_none()); // second take is stale
 
         // Install + match + free bumps the generation and the live count.
-        let conn = crate::net::core::conn::Connection::new(ClientAddr::Unix { cred: None }, (), 2);
+        let conn = crate::net::core::conn::Connection::new(ClientAddr::UNIX, (), 2);
         t.install(0, conn);
         assert_eq!(t.active(), 1);
         assert!(t.has_free_slot(), "slot 1 is still Empty");
@@ -499,7 +518,7 @@ mod tests {
         // token packs only its low 32 bits. Force the generation past u32::MAX to model the ABA, a handle minted at
         // generation 5 against a slot now at (1<<32)|5.
         let mut t: ConnTable<()> = ConnTable::new(1);
-        let conn = crate::net::core::conn::Connection::new(ClientAddr::Unix { cred: None }, (), 1);
+        let conn = crate::net::core::conn::Connection::new(ClientAddr::UNIX, (), 1);
         t.install(0, conn);
         t.slots[0].generation = (1u64 << 32) | 5;
 

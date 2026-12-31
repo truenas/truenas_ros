@@ -12,7 +12,8 @@ pub mod server;
 pub mod client;
 
 pub use core::{
-    Body, ClientAddr, CloseReason, Endian, Framing, PeerCred, PrefixWidth, SendBuf, ServerAddr, length_prefix_header,
+    Body, ClientAddr, CloseReason, Endian, Framing, PeerCred, PeerNamespace, PeerProcess, PeerProcessMask, PrefixWidth,
+    SendBuf, ServerAddr, length_prefix_header,
 };
 
 #[cfg(feature = "net-client")]

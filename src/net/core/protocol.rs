@@ -2,6 +2,7 @@
 //! bodies, and the reusable length-prefix framer. No ring code lives here.
 
 use crate::errno::Errno;
+use crate::net::core::pidfd::PeerProcess;
 #[cfg(all(doc, feature = "net-server"))]
 use crate::net::server::{DeferPermit, Deferred, PushHandle, Response, Server};
 use std::borrow::Cow;
@@ -30,7 +31,18 @@ pub enum ClientAddr {
         /// The peer's credentials (`SO_PEERCRED`), fetched between accept and the accept handler when
         /// `ServerConfig::unix_peercred` is enabled -- the basis for local authentication. `None` when disabled.
         cred: Option<PeerCred>,
+        /// The peer's process, of which the server reads what `ServerConfig::unix_peerpidfd` asks for between accept
+        /// and the accept handler. `None` where it asks for nothing.
+        process: Option<Box<PeerProcess>>,
     },
+}
+
+impl ClientAddr {
+    /// A Unix-domain peer of which nothing was fetched.
+    pub(crate) const UNIX: ClientAddr = ClientAddr::Unix {
+        cred: None,
+        process: None,
+    };
 }
 
 /// Unix-domain peer credentials (`SO_PEERCRED`): the process on the other end of the socket as of `connect(2)`.

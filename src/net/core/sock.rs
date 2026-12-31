@@ -146,7 +146,7 @@ pub(crate) fn parse_peer(storage: &libc::sockaddr_storage, kind: &ServerAddr) ->
     match kind {
         // Unix stream clients are unnamed; credentials (if enabled) are fetched separately by the server before the
         // accept handler runs.
-        ServerAddr::Unix(_) => Some(ClientAddr::Unix { cred: None }),
+        ServerAddr::Unix(_) => Some(ClientAddr::UNIX),
         // A pad that does not parse as `AF_INET` or `AF_INET6`, such as a peer-name result a cgroup getsockopt BPF
         // program rewrote, yields `None` so the caller sheds rather than inventing a local identity for a remote peer.
         ServerAddr::Tcp(_) | ServerAddr::Tcp6(_) => parse_inet(storage).map(ClientAddr::Inet),
